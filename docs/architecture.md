@@ -1,135 +1,241 @@
 # Sigilo architecture
 
-Status: design draft, December 2026. Nothing here is implemented yet. Items marked **[open]** still need to be checked or decided.
+Status: design draft v0.2, December 2026. Nothing here is implemented yet. Items marked **[open]** still need to be checked or decided (section 18).
+
+Changes from v0.1 are summarized in section 21.
 
 ## 1. Goals
 
-- End-to-end encrypted one-to-one and group messaging with MLS ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420.html)), several devices per user.
-- A delivery service that doesn't learn who talks to whom: not in its database, not in its backups, not in its logs.
+- End-to-end encrypted one-to-one and group messaging with MLS ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420.html)), with several devices per user.
+- A delivery service that doesn't learn who talks to whom. Not in its database, backups or logs, and as little as possible while it runs.
 - Easy to put inside another product: the host app keeps its own identity provider, its own rules and its own UI.
-- One container to run the server side, with Postgres and NATS next to it.
+- Simple to run: one container plus Postgres.
 
 ## 2. Non-goals
 
-- Hiding traffic patterns from a global network observer (mixnets, cover traffic).
+- Hiding traffic patterns from a global network observer (mixnets, cover traffic). An optional hardened mode reduces what the operator sees live (section 13).
 - Browser clients. If the server sends the client code on every page load, it can send a malicious version. Sigilo targets native clients.
 - Federation between providers.
 
 ## 3. Threat model
 
-| Adversary | What Sigilo protects |
-| --- | --- |
-| Someone who steals the database or a backup, or makes a data request | Message content, and who talks to whom. They find encrypted messages in queues with opaque IDs |
-| The operator of the delivery service, reading what it stores | Same as above |
-| The operator watching the delivery service while it runs | Content. Account identity, once anonymous tokens are in (roadmap step 3). Not IP addresses or timing: correlating connections in real time is possible |
-| The directory operator | Content and conversations, except the first contact (section 6). It could try to add a device that the user doesn't own: key transparency and device approval exist to catch that (section 7) |
-| Another member of a group | Nothing beyond what MLS gives: members see what is sent to the group |
-| A stolen device | Its local database is encrypted with a key that the host app protects (section 8). Once the device is removed, MLS forward secrecy and post-compromise security apply |
+| Adversary | What Sigilo protects | What it doesn't |
+| --- | --- | --- |
+| Someone who steals the database or a backup, or makes a data request | Message content, who talks to whom, which device is in which group | How many queues exist and how much traffic each one had (sizes are padded) |
+| The operator reading what the delivery service stores | Same as above | Same as above |
+| The operator watching the delivery service live | Content. Identity: the delivery service never receives an account or device ID | IP addresses, timing, and **which connection reads which queues**. One connection's set of queues is a stable pseudonym, and two connections reading the same queue are in the same group (section 13) |
+| The directory operator | Content, and the groups people are in | Each time someone fetches another user's keys (section 14). It can't add a device to a user: devices are signed by the user's identity key (section 5) |
+| A member of a group | Nothing beyond MLS: members see what is sent to the group | A member can disrupt their own group (section 7) |
+| A stolen device | Its local database is encrypted with a key the host app protects (section 10). After the device is removed, MLS forward secrecy and post-compromise security apply | Whatever the device could already read |
 
 ## 4. Components
 
 | Component | Knows | Storage |
 | --- | --- | --- |
-| **Directory** | Users (from the host's identity provider), their devices and KeyPackages. Later, the key transparency log | Postgres |
-| **Token issuer** | Who asked for anonymous tokens, not where they are spent | Postgres (issuance counters only) |
-| **Delivery service** | Queues with opaque IDs, hashes of per-epoch capabilities, encrypted messages | NATS JetStream |
-| **Client SDK** | Everything, on the device | Local database, encrypted |
+| **Directory** | Users (from the host's identity provider), their identity keys, devices and KeyPackages. Later, the key transparency log | Postgres database A |
+| **Token issuer** | Who asked for anonymous tokens, not where they are spent | Postgres database A (counters only) |
+| **Delivery service** | Queues and mailboxes with opaque IDs, one public authorization key per queue, opaque envelopes, the latest encrypted GroupInfo per queue | Postgres database B (NATS JetStream later, section 16) |
+| **Client SDK** | Everything, on the device | Local SQLite, encrypted |
 
-The three server roles can run as one binary, with the role chosen by configuration. **The directory and the delivery service never share a database or logs**, and the delivery service never receives an identity.
+The three server roles can run as one binary, with the role chosen by configuration. **The directory and the delivery service never share a database, credentials or logs.** The delivery service has no notion of users: it doesn't accept the host's JWTs at all.
 
-## 5. How messages travel
+## 5. Identity and devices
 
-### First contact
+- **User identity key.** Each user has an Ed25519 identity key. It signs the credential of each of the user's devices, and it lives only on the user's trusted devices and in their encrypted backup. Clients pin a contact's identity key the first time they see it, and can compare it in person (QR or safety number). Key transparency comes later (section 17), but the credential format includes what it will need from the start.
+- **Device credentials.** Each MLS leaf carries a device credential: an opaque user ID, a device ID and the device's signature key, signed by the user identity key. Clients reject leaves whose chain doesn't verify. **The directory can't add a device to anyone**, because it doesn't have the user's identity key.
+- **Approving a new device.** An existing device signs the new device's credential after a QR code exchange. Without any device left, the recovery key restores the identity key from the backup (section 10).
+- **Self group.** Each user's devices form a private MLS group. It carries device approvals, settings, read state, and history transfer to a new device (section 10).
+- **Own devices add own devices.** When a user gets a new device, one of their existing devices adds it to every group they're in. Other members never fetch that user's new KeyPackages, so the directory doesn't learn who shares groups with that user.
 
-1. Alice's device asks the directory for Bob's devices and their KeyPackages. The directory asks the host's policy webhook whether Alice may contact Bob.
-2. Alice's device creates an MLS group. From the group's secret it derives the queue ID and the capability for the current epoch.
-3. Alice's device sends an MLS Welcome to the mailbox of each of Bob's devices. Mailbox IDs are opaque too.
+## 6. Transport envelope
 
-### Each message
+Everything the delivery service carries is an opaque envelope:
 
-The device encrypts the message with MLS and publishes it to the group's queue, presenting the capability for the current epoch. The delivery service stores only a hash of each capability. NATS JetStream gives the message a sequence number and pushes it over WebSocket to the connected devices. The message is deleted once every device has fetched it, or after a retention period. History lives on the devices and in the encrypted backup.
+```
+struct {
+  uint8  version;
+  uint8  kind;            // message, ephemeral, groupinfo
+  opaque ciphertext<V>;   // AEAD-encrypted MLSMessage, padded
+} Envelope;
+```
 
-### Membership changes
+- **Outer encryption.** The MLS message is encrypted again with a key exported from the group, so the delivery service doesn't see the MLS header (group ID, epoch, content type). Without it, the server would see how often membership changes. External commits, which MLS sends unencrypted, use the group's resync key instead (section 7).
+- **Padding.** Envelopes are padded to fixed sizes: powers of two from 256 bytes to 64 KiB. Anything bigger goes as an attachment.
+- **Encoding.** TLS presentation language (`tls_codec`), the same as MLS. Versioned, with GREASE values so that parsers stay tolerant of future fields.
+- **No compression before encryption.** Compressed sizes leak content.
 
-Adding or removing a member or a device is an MLS commit:
+## 7. Queues and ordering
 
-- **One commit per epoch.** The delivery service accepts only one commit per epoch. NATS JetStream's `Nats-Expected-Last-Subject-Sequence` header rejects a publish if someone wrote first. The losing device processes the winner and redoes its own change. **[open]** Confirm this works as expected with the Rust NATS client.
-- **Access moves with the epoch.** The commit carries the hash of the next epoch's capability, so a removed member loses access to the queue when the epoch changes.
+- **One queue per group**, with a random opaque ID. The delivery service gives each envelope a sequence number in that queue. That total order is the only consistency guarantee it provides.
+- **The first valid commit wins.** The delivery service doesn't look at commits, since it can't read them. Every client processes the queue in order and applies the first commit that is valid for its current epoch. Later commits for the same epoch are stale, and every honest client ignores them the same way. A device that sent a losing commit sees it lose and retries on the new epoch. This keeps the server simple, and invalid commits from a buggy or malicious member don't break the group. Membership rules, such as "only admins add members", live in the group's MLS application data, and every client checks them on each commit. Validation must be deterministic across SDK versions **[open]**.
+- **Cursors live on the client.** A device keeps the last sequence number it processed for each queue and asks for everything after it. The delivery service keeps no state per reader: no consumers, acknowledgments or read receipts. Otherwise it would store which devices read which queue.
+- **Retention is time-based only.** Envelopes expire after a configurable age (30 days by default), or sooner with a per-envelope TTL (section 12). "Delete when every device has fetched it" is out: it needs per-device state.
+- **Resync.** After each commit, the committer uploads the group's GroupInfo and ratchet tree, encrypted with the group's **resync key**. The delivery service keeps only the latest one per queue. A device that fell behind past retention downloads it and rejoins with an external commit (RFC 9420, section 12.4.3.2). The resync key is a secret in the group's application data. It rotates when someone is removed, so removed members can't rejoin. If a device missed that rotation, another member has to add it back.
 
-### A device that falls behind
+## 8. Queue authorization
 
-A device that was off for weeks may miss commits and stop understanding the group. It rejoins on its own with an MLS external commit (RFC 9420, section 12.4.3.2). This is the hardest part to get right, so it gets a chaos test suite from the start: devices that go offline, messages out of order, commits that collide.
+- Each queue has an Ed25519 **authorization key** derived from the group with the MLS exporter. The delivery service stores only the public key. Each publish or read request is signed over the request and a server-provided nonce. The server never sees a secret, so a database dump gives no access.
+- **Rotation.** When a commit removes a member, the committer registers the next authorization key, signed with the current one. The server keeps the previous key for a short grace period.
+- **The trade-off.** The server can't tell a valid commit from an invalid one, so a malicious member could rotate the key and lock the others out. The lockout is visible, and the group recovers by moving to a new queue. **[open]** Look for a scheme without this weakness during the design review (for example, accepting a rotation only together with a proof bound to the new epoch).
 
-### Removing a user
+## 9. KeyPackages and mailboxes
 
-The host app tells an admin's device to remove the user from the groups. The capabilities for the current epoch and the user's anonymous tokens are invalidated.
+- Each device uploads a batch of one-time KeyPackages plus one last-resort KeyPackage. The directory hands each one-time KeyPackage out once and asks the device to refill when the stock runs low.
+- **Exhaustion attacks.** The directory rate-limits fetches per requester, who is authenticated there. Once the stock is gone, it serves the last-resort KeyPackage.
+- **Welcome messages** go to a per-device mailbox with an opaque ID. Creating a mailbox or a queue costs an anonymous token (section 13).
 
-### Calls
+## 10. Keys on the device, backup and history
 
-The SDK exposes the MLS exporter. The host derives the media encryption key from it and uses its own SFU (for example, LiveKit's end-to-end encryption). The room name is derived from the exporter too, and the call invitation travels as an MLS message. The SFU access token can be requested with an anonymous token. [Discord's DAVE protocol](https://daveprotocol.com/) solves the same problem, and Sigilo will follow its lead. **[open]** Check whether DAVE's design fits LiveKit.
+- **Local database.** OpenMLS state and history live in SQLite (`openmls_sqlite_storage`), encrypted with a key the **host app provides**. A shared terminal can wrap it with a PIN plus a secret the host's server holds. A personal device can use the OS keychain.
+- **Backup.** It holds message history, the user identity key, settings, and the resync key of each group. It is encrypted with a **256-bit random recovery key** shown as words, so no password-based key derivation is needed. It is chunked, padded and stored in object storage under random IDs.
+- **MLS secret state is never backed up or restored.** Restoring old epoch secrets could reuse keys and nonces. A restored device always starts with fresh leaves and joins its groups again: by external commit when it still has the current resync key, otherwise through another member.
+- **History transfer.** A new device approved by an existing one receives the history directly through the self group (section 5), without the backup.
+- **New members** don't see earlier history, which is the MLS default. A host can let the inviter share the last N days as an encrypted bundle **[open]** whether that belongs in v1.
 
-## 6. What still leaks
+## 11. Calls
 
-- **First contact.** The directory learns, once, that Alice fetched Bob's keys. That is the price of letting the host apply rules such as "employees of company X can only message each other". Without that step, the host couldn't apply any rule.
-- **Groups created by the host.** If the host keeps a server-side list of group members (for example "Downtown branch"), the host knows it. The alternative is that only an admin's client manages the group.
-- **Live traffic.** While the delivery service runs, it sees connections, IP addresses, timing and volume. The guarantee is that none of this is stored.
-- **Rules inside a group are enforced by clients.** The server can't stop a member from doing something inside a group, because it doesn't know who the members are. It controls who can get keys, and nobody can be added without keys. A modified client could still break an in-group rule such as "only admins start calls".
+The SDK derives the media key from the MLS exporter, and the host's SFU (for example LiveKit with end-to-end encryption) carries the media. The key changes with every epoch, so someone who leaves stops hearing and someone who joins can't decrypt earlier media. Discord's [DAVE](https://daveprotocol.com/) does the same with MLS, and its design is the reference. The room name is derived from the exporter too, and the call invitation travels as an MLS message. **[open]** Check that per-epoch key rotation works with LiveKit's key provider without cutting media.
 
-## 7. Devices and trust
+## 12. Ephemeral data
 
-- Each user can have several devices, and clients show the list of a contact's devices.
-- A new device is approved by another device of the same user (QR code) or with the user's recovery key. The server alone can't add a device.
-- **Key transparency (roadmap step 4):** the directory publishes devices in an auditable log ([AKD](https://github.com/facebook/akd)). Each client checks inclusion proofs and monitors its own user's history. To avoid "split views", the log's roots are published somewhere external. **[open]** Where to publish them.
+- **Ephemeral signals** (typing, read receipts, presence) are MLS application messages sent with a short TTL (`kind = ephemeral`). The delivery service drops them after seconds. Clients don't store them.
+- **Disappearing messages** are a per-group setting kept in the group's application data. Clients delete expired messages, and the envelopes carry the same TTL on the server.
 
-## 8. Keys on the device and backup
+## 13. Abuse control and live linkability
 
-- The SDK's local database is encrypted with a key that the **host app provides**. Sigilo doesn't decide how that key is protected. A shared terminal can wrap it with a PIN plus a secret held by the host's server. A personal device can use the OS keychain.
-- **Backup:** encrypted with a recovery key that only the user has. Without that key and without any surviving device, history is lost. That's on purpose.
+- **Anonymous tokens** ([Privacy Pass](https://www.rfc-editor.org/rfc/rfc9578.html); the Rust `privacypass` crate exists) pay for creating resources: queues, mailboxes and attachment uploads. Everything else is limited per queue: rate, envelope size, total stored bytes. The delivery service needs no account to apply any of this.
+- **What anonymous tokens don't fix.** One device reads all its queues over one connection, so the set of queues it reads is a stable pseudonym, and the IP address identifies it anyway. Tokens on connections would add little, which is why they cost a resource instead.
+- **Hardened mode (optional).** One connection per queue, through a relay that hides the IP address ([Oblivious HTTP, RFC 9458](https://www.rfc-editor.org/rfc/rfc9458.html), or Tor), with batched polling instead of push. It costs latency, battery and connections. It's for deployments that consider the live operator a threat.
 
-## 9. Anonymous tokens
+## 14. What still leaks
 
-The token issuer gives authenticated users anonymous tokens ([Privacy Pass, RFC 9576-9578](https://www.rfc-editor.org/rfc/rfc9578.html)). The delivery service accepts them without being able to link them to whoever asked for them. Tokens are used to open connections, to rate-limit, and to request call access. **[open]** Check the state of the Rust `privacypass` crate.
+- **Key fetches.** Every time Alice fetches Bob's KeyPackages, the directory learns "Alice → Bob": at first contact and each time she adds him to a group, but not which group. The host's policy needs that request to be authenticated. New devices don't add to this (section 5).
+- **Groups the host manages.** If the host keeps a server-side member list (for example "Downtown branch"), the host knows it. The alternative is that only an admin's client manages the group.
+- **Live traffic** (section 13).
+- **Sizes and counts.** Padded sizes, number of envelopes per queue and when they arrive.
 
-## 10. Extension points
+## 15. Extension points
 
 | Extension point | What the host provides |
 | --- | --- |
 | Identity | An OIDC provider. The directory and the token issuer check its JWTs against its JWKS |
 | Policy | A webhook: "may A fetch B's keys?", "may A create groups?". Without one, everyone may contact everyone |
 | Key storage on the device | The key for the SDK's local database |
-| Storage | Postgres, NATS JetStream, any S3-compatible object store for encrypted attachments |
+| Storage | Postgres. Object storage that speaks S3 for attachments and backups |
 | Calls | The SFU. The SDK provides the key material |
 
-## 11. Building blocks
+## 16. Storage backends
+
+- **Postgres first.**
+  - A per-queue counter, incremented in the same transaction as the insert, gives the order.
+  - `LISTEN`/`NOTIFY` wakes the gateways.
+  - Envelopes go in daily partitions, so retention is dropping old partitions.
+  - It's one dependency that every host already knows how to run and back up.
+- **NATS JetStream later**, behind the same storage trait, for deployments that outgrow Postgres. It already has per-message TTL, scheduling and atomic batches. Clients wouldn't talk to NATS directly: the gateway sits in front, so NATS never sees client addresses.
+- The **gateway** (Rust: axum + tokio) terminates WebSocket. It checks envelope format, signatures and limits, and keeps no per-client state beyond the open connection.
+
+## 17. Cryptography choices
+
+| Choice | Decision | Why |
+| --- | --- | --- |
+| MLS ciphersuite | A hybrid post-quantum ciphersuite: X-Wing (ML-KEM-768 + X25519) with Ed25519 signatures, from `draft-ietf-mls-pq-ciphersuites` (supported by OpenMLS behind a feature flag) | Messages recorded today can't be decrypted by a future quantum computer. The ciphersuite is hard to change once groups exist. Signatures stay classical: they can't be broken retroactively, and ML-DSA keys are large. **[open]** The draft's code points may still change |
+| Message content | The MIMI content format (`draft-ietf-mimi-content`) | A standard body format costs nothing now and keeps interoperability possible later **[open]** stability of the draft |
+| Key transparency | Follow the IETF KEYTRANS protocol (`draft-ietf-keytrans-protocol`). If it isn't stable in time, use AKD | A standard over one company's format |
+| Hashes and AEADs | Those of the ciphersuite, through `openmls_libcrux_crypto` (libcrux, with formally verified primitives) | One crypto stack |
+
+## 18. Open questions
+
+1. Queue key rotation without the insider lockout (section 8).
+2. Deterministic commit validation across SDK versions, with policy semantics versioned in the group context (section 7).
+3. Stability of the PQ ciphersuite code points, and the migration path (MLS ReInit) when the RFC is published.
+4. Stability of the MIMI content format.
+5. Sharing history with new members (section 10).
+6. Whether the hardened mode should be the default for some deployments (section 13).
+7. Per-epoch call key rotation with LiveKit (section 11).
+
+## 19. Security invariants
+
+Each one becomes an automated test or a CI check:
+
+1. The delivery service's API has no field for a user or device identity.
+2. Nothing the delivery service stores links two queues or two mailboxes: no per-reader state, no identity, no shared keys.
+3. No log line, metric label or trace attribute contains a queue ID, mailbox ID, IP address or token. Test: run the integration suite with canary IDs and search every output for them.
+4. The directory and the delivery service use different databases and credentials.
+5. MLS secret state is never written to the backup.
+6. A leaf whose device credential isn't signed by the user identity key is rejected.
+7. After a removal, the removed device can neither read nor write the queue.
+8. Every envelope size is one of the padding sizes.
+9. Every parser that touches network input is fuzzed.
+10. Dependencies only use licenses from the allowlist. Copyleft dependencies would block the commercial license.
+
+## 20. Engineering practices
+
+- **Code:** `#![forbid(unsafe_code)]` in Sigilo's crates; secrets in `zeroize`/`secrecy` types; constant-time comparisons; `clippy -D warnings`; pinned toolchain and a stated MSRV.
+- **Tests:**
+  - unit and property tests (`proptest`) for the client state machine;
+  - **deterministic simulation** of devices, network and server with `turmoil`, to reproduce reordering, partitions, devices that sleep for weeks and colliding commits;
+  - MLS interoperability test vectors;
+  - fuzzing (`cargo-fuzz`) of every network parser;
+  - integration tests against real Postgres;
+  - benchmarks of commit cost per group size.
+- **Formal models** before the external review: TLA+ for ordering and resync; ProVerif or Tamarin for queue authorization and token unlinkability.
+- **Supply chain:** `cargo-deny` (licenses, advisories, duplicate versions), `cargo-vet`, Renovate. Signed tags. The container image is signed with cosign, carries SLSA provenance and an SBOM, and aims at reproducible builds.
+- **Observability without metadata:** counters and histograms with no ID labels; logs with an allowlist of fields; no IP addresses, including in the reverse proxy.
+- **Decisions** are recorded as short ADRs in `docs/adr/`.
+
+## 21. Roadmap
+
+0. **Specification v0 and design review.** Write the envelope, API and key derivations in `spec/`, and have an external cryptographer review this design before the code. It is the cheapest moment to fix it.
+1. **Core.**
+   - First a walking skeleton: two devices, one group, Postgres, end to end.
+   - Then the formats that are hard to change later: envelope, user identity key and device credentials, PQ ciphersuite, content format.
+   - Directory with the policy webhook; first-valid-commit ordering; resync; self group.
+   - Simulation, fuzzing and canary tests from the start.
+2. **Devices and media:** host-provided key storage, backup and history transfer, attachments, calls, ephemeral signals and disappearing messages.
+3. **Abuse control without identity:** anonymous tokens for creating resources, per-queue limits, optional hardened mode.
+4. **Verifiable:** key transparency, reproducible builds, the formal models.
+5. **Code audit**, then 1.0.
+
+Optional later: the NATS JetStream backend, the Kotlin/Swift bindings.
+
+**What changed from v0.1:**
+- The delivery service no longer uses NATS consumers or deletes messages "once every device fetched them". Both would store which devices read which queue.
+- It no longer enforces one commit per epoch, so it doesn't need to see the epoch.
+- Device approval is now cryptographic, through the user identity key, instead of a promise.
+- New since v0.1: outer encryption and padding; Postgres first; the post-quantum ciphersuite; ephemeral TTLs; the security invariants.
+- Anonymous tokens moved from "every connection" to "creating resources", because one connection's set of queues already identifies it.
+
+## 22. Building blocks
 
 | Piece | License | Role |
 | --- | --- | --- |
-| [OpenMLS](https://github.com/openmls/openmls) | MIT | MLS, on the client and for parsing headers on the server |
-| [NATS JetStream](https://docs.nats.io/nats-concepts/jetstream) | Apache-2.0 | Queues, ordering, WebSocket, retention |
-| [AKD](https://github.com/facebook/akd) | MIT or Apache-2.0 | Key transparency |
-| Privacy Pass | IETF standard | Anonymous tokens |
+| [OpenMLS](https://github.com/openmls/openmls) (with `openmls_libcrux_crypto`, `openmls_sqlite_storage`) | MIT | MLS on the client |
+| Postgres | PostgreSQL license | Directory and queues |
+| [NATS JetStream](https://docs.nats.io/nats-concepts/jetstream) (later) | Apache-2.0 | Queues at scale |
+| [`privacypass`](https://crates.io/crates/privacypass) | MIT | Anonymous tokens |
+| [AKD](https://github.com/facebook/akd) or a KEYTRANS implementation | MIT or Apache-2.0 | Key transparency |
+| [`turmoil`](https://crates.io/crates/turmoil) | MIT | Deterministic simulation |
 
-Every dependency has to be compatible with Sigilo's dual license (AGPL-3.0 and commercial). Permissive licenses are.
+## 23. Prior art
 
-## 12. Prior art
-
-- **[Air](https://github.com/phnx-im/air)** by Phoenix R&D, the authors of OpenMLS: an MLS messenger whose server keeps pseudonymous queues. It's the closest design. Sigilo takes ideas from it, not code: Air is AGPL and its copyright belongs to Phoenix R&D.
+- **[Air](https://github.com/phnx-im/air)** by Phoenix R&D, the authors of OpenMLS: an MLS messenger whose server keeps pseudonymous queues and splits what the delivery and queuing services know. It's the closest design. Sigilo takes ideas from it, not code: Air is AGPL and its copyright belongs to Phoenix R&D.
 - **[DAVE](https://daveprotocol.com/)** by Discord: MLS for call keys, audited by Trail of Bits.
 - **[Marmot](https://github.com/marmot-protocol/marmot)**: MLS over Nostr relays.
 - **[SimpleX](https://github.com/simplex-chat/simplexmq)**: the strongest metadata protection among open messengers, without MLS.
+- **The MLS architecture ([RFC 9750](https://www.rfc-editor.org/rfc/rfc9750.html))** on delivery services and ordering.
 
-## 13. Planned layout
+## 24. Planned layout
 
 ```
 spec/            wire protocol and API, versioned (CC BY 4.0)
 crates/
-  server/        directory + token issuer + delivery service (one binary, roles by config)
+  server/        directory + token issuer + gateway + delivery (one binary, roles by config)
   client/        Rust SDK on OpenMLS
   client-tauri/  Tauri plugin
   client-ffi/    Kotlin and Swift bindings (uniffi), later
-  proto/         shared types
+  proto/         envelope and shared types
 deploy/          Dockerfile and an example compose file
-tests/           chaos tests
+sim/             deterministic simulation (turmoil)
+fuzz/            fuzz targets
+docs/adr/        architecture decision records
 ```
-
-The container image will be minimal (distroless), built for amd64 and arm64, signed with cosign and shipped with an SBOM.
