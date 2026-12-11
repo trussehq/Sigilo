@@ -14,18 +14,18 @@ Most self-hosted chat servers record who is in each conversation and who sent ea
 
 | Part | Knows | Doesn't know |
 | --- | --- | --- |
-| Delivery service: stored data, backups, logs | Encrypted messages in queues with opaque IDs | Who owns each queue, who talks to whom |
-| Delivery service: while running | Connections, IP addresses, timing, volume | Which account is behind each connection, once anonymous tokens are in (roadmap step 3) |
-| Directory | Users, their devices and public keys | Messages, groups, whether a conversation continues |
+| Delivery service: stored data, backups, logs | Padded, encrypted envelopes in queues with opaque IDs | Who owns each queue, who talks to whom, which device reads which queue |
+| Delivery service: while running | Connections, IP addresses, timing, and which connection reads which queues | Account or device identity: it never receives one |
+| Directory | Users, their devices and public keys, and when someone fetches someone else's keys | Messages, groups, whether a conversation continues |
 
-The directory learns one fact about conversations: when Alice first fetches Bob's public keys to start talking to him. That's also where your application applies its own rules about who may contact whom.
+The directory learns when Alice fetches Bob's public keys: when she starts talking to him, and when she adds him to a group, but not which group. That's also where your application applies its own rules about who may contact whom. The full list of what still leaks is in [docs/architecture.md](docs/architecture.md#14-what-still-leaks).
 
 ## Pieces
 
-- **Directory:** users, devices and their MLS KeyPackages. Later it also keeps a key transparency log, so clients can detect a device that nobody approved.
-- **Token issuer:** anonymous tokens ([Privacy Pass](https://www.rfc-editor.org/rfc/rfc9578.html)). Clients use them to connect to the delivery service without saying who they are.
-- **Delivery service:** queues with opaque IDs on [NATS JetStream](https://docs.nats.io/nats-concepts/jetstream), access by per-epoch capability, one MLS commit per epoch, and per-device mailboxes for MLS Welcome messages.
-- **Client SDK (Rust):** groups, transport, recovery when a device falls behind, and encrypted backup with a recovery key.
+- **Directory:** users, their identity keys, devices and MLS KeyPackages. Each device is signed by its user's identity key, so the directory can't add one. Later it also keeps a key transparency log.
+- **Token issuer:** anonymous tokens ([Privacy Pass](https://www.rfc-editor.org/rfc/rfc9578.html)) that pay for creating queues, mailboxes and uploads, so abuse can be limited without knowing who is behind a request.
+- **Delivery service:** a total order of opaque envelopes per queue, on Postgres. It never parses MLS: clients apply the first valid commit, and devices that fall behind rejoin from an encrypted GroupInfo.
+- **Client SDK (Rust):** groups, transport, recovery, a post-quantum hybrid ciphersuite, and history through backup or device-to-device transfer.
 
 All three server roles can run as one binary in one container. The directory and the delivery service never share a database or logs.
 
@@ -36,18 +36,19 @@ All three server roles can run as one binary in one container. The directory and
 | Identity | Who the user is. Any OIDC provider works: the directory checks its JWTs against the provider's JWKS |
 | Policy | A webhook that answers "may A fetch B's keys?" and "may A create groups?" |
 | Key storage on the device | How the SDK's local database key is protected, for example with a PIN plus a secret your server holds |
-| Storage | Postgres for the directory, NATS JetStream for the queues, any S3-compatible store for attachments |
+| Storage | Postgres (two databases: directory and delivery), any S3-compatible store for attachments and backups |
 | Calls | The SDK exposes the MLS exporter, so you can derive media keys for your own SFU (for example LiveKit) |
 
 The full design is in [docs/architecture.md](docs/architecture.md).
 
 ## Roadmap
 
-1. **Core:** delivery service, client SDK, directory, one-to-one and group chat. Nothing stored reveals who talks to whom.
-2. **Devices:** key storage provided by the host app, encrypted backup, calls.
-3. **Anonymity while running:** anonymous tokens for connections and for call access.
-4. **Verifiable:** key transparency and reproducible builds.
-5. **External security review**, then the first release.
+0. **Specification and design review:** an external cryptographer reviews the design before any code.
+1. **Core:** delivery service, client SDK, directory, one-to-one and group chat, user identity keys, a post-quantum ciphersuite. Nothing stored reveals who talks to whom.
+2. **Devices and media:** key storage provided by the host app, backup and history transfer, attachments, calls, disappearing messages.
+3. **Abuse control without identity:** anonymous tokens, per-queue limits, an optional hardened mode.
+4. **Verifiable:** key transparency, reproducible builds, formal models.
+5. **Code audit**, then 1.0.
 
 ## Out of scope
 
