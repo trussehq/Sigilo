@@ -1,6 +1,6 @@
 # Sigilo architecture
 
-Status: design draft v0.2, December 2026. Nothing here is implemented yet. Items marked **[open]** still need to be checked or decided (section 18).
+Status: design draft v0.2, December 2026. Nothing here is implemented yet. Items marked **[open]** still need to be checked or decided (section 18). The wire protocol is specified in [spec/](../spec/README.md) (v0); where the two differ, the spec is newer.
 
 Changes from v0.1 are summarized in section 21.
 
@@ -49,7 +49,7 @@ The three server roles can run as one binary, with the role chosen by configurat
 
 ## 6. Transport envelope
 
-Everything the delivery service carries is an opaque envelope:
+Everything the delivery service carries is an opaque envelope (exact layout in [spec/03](../spec/03-envelope.md)):
 
 ```
 struct {
@@ -60,7 +60,7 @@ struct {
 ```
 
 - **Outer encryption.** The MLS message is encrypted again with a key exported from the group, so the delivery service doesn't see the MLS header (group ID, epoch, content type). Without it, the server would see how often membership changes. External commits, which MLS sends unencrypted, use the group's resync key instead (section 7).
-- **Padding.** Envelopes are padded to fixed sizes: powers of two from 256 bytes to 64 KiB. Anything bigger goes as an attachment.
+- **Padding.** Envelopes are padded to fixed sizes, powers of two from 256 bytes. Application content above 48 KiB goes as an attachment; the larger buckets, up to 1 MiB, exist for commits and Welcomes of large groups, where post-quantum keys add about 1.2 KB per node.
 - **Encoding.** TLS presentation language (`tls_codec`), the same as MLS. Versioned, with GREASE values so that parsers stay tolerant of future fields.
 - **No compression before encryption.** Compressed sizes leak content.
 
@@ -70,7 +70,7 @@ struct {
 - **The first valid commit wins.** The delivery service doesn't look at commits, since it can't read them. Every client processes the queue in order and applies the first commit that is valid for its current epoch. Later commits for the same epoch are stale, and every honest client ignores them the same way. A device that sent a losing commit sees it lose and retries on the new epoch. This keeps the server simple, and invalid commits from a buggy or malicious member don't break the group. Membership rules, such as "only admins add members", live in the group's MLS application data, and every client checks them on each commit. Validation must be deterministic across SDK versions **[open]**.
 - **Cursors live on the client.** A device keeps the last sequence number it processed for each queue and asks for everything after it. The delivery service keeps no state per reader: no consumers, acknowledgments or read receipts. Otherwise it would store which devices read which queue.
 - **Retention is time-based only.** Envelopes expire after a configurable age (30 days by default), or sooner with a per-envelope TTL (section 12). "Delete when every device has fetched it" is out: it needs per-device state.
-- **Resync.** After each commit, the committer uploads the group's GroupInfo and ratchet tree, encrypted with the group's **resync key**. The delivery service keeps only the latest one per queue. A device that fell behind past retention downloads it and rejoins with an external commit (RFC 9420, section 12.4.3.2). The resync key is a secret in the group's application data. It rotates when someone is removed, so removed members can't rejoin. If a device missed that rotation, another member has to add it back.
+- **Resync.** After each commit, the committer uploads the group's GroupInfo and ratchet tree, encrypted with the group's **resync key**. The delivery service keeps only the latest one per queue. A device that fell behind past retention downloads it and rejoins with an external commit (RFC 9420, section 12.4.3.2). The resync key comes from the group's **rotation secret**, which the members export at each epoch that removes someone, and which new members receive inside their Welcome ([spec/02](../spec/02-key-derivation.md), [spec/04](../spec/04-group-state.md)). So it rotates when someone is removed, and removed members can't rejoin. If a device missed that rotation, another member has to add it back.
 
 ## 8. Queue authorization
 

@@ -1,0 +1,214 @@
+# 5. Delivery service API
+
+The delivery service stores and forwards envelopes. It has no notion of users or devices: no request carries an identity, and the host's JWTs aren't accepted (architecture, section 4).
+
+## 5.1 Resources
+
+| Resource | Identified by | Created with | Authorized by |
+| --- | --- | --- | --- |
+| **Queue** | `queue_id`, 16 random bytes | An anonymous token | The queue authorization key (02, section 2.6) |
+| **GroupInfo slot** | The queue's `queue_id` | With the queue | The queue authorization key |
+| **Mailbox** | `mailbox_id`, 16 random bytes | An anonymous token | The mailbox key (section 5.7), to read; anyone may post |
+| **Attachment** | `attachment_id`, 16 random bytes | An anonymous token | Knowing the `attachment_id` (section 5.8) |
+
+## 5.2 Transport
+
+- One WebSocket connection per client, over TLS 1.3, at `/v0/ws`. Every frame is a binary message carrying one TLS-encoded `ClientFrame` or `ServerFrame`.
+- On connect, the server sends `Hello`:
+
+  ```
+  struct {
+    uint8  version;          // 0
+    opaque nonce[32];        // random, fresh per connection
+    uint32 max_frame_size;
+  } Hello;
+  ```
+
+- Every client request has a `request_id`, a `uint64` that starts at 1 and grows by one per request on the connection. The server answers each one with a `Response` that echoes it. Push frames (section 5.4) have `request_id = 0`.
+- Envelopes inside frames are `opaque envelope<V>` holding the bytes of 03.
+
+```
+enum {
+  reserved(0),
+  create_queue(1), publish(2), fetch(3), subscribe(4), unsubscribe(5),
+  put_group_info(6), get_group_info(7), rotate_queue_key(8),
+  create_mailbox(9), post_welcome(10), fetch_mailbox(11), delete_mailbox(12),
+  create_attachment(13),
+  (255)
+} RequestType;
+
+struct {
+  uint64      request_id;
+  RequestType request_type;
+  opaque      body<V>;           // the request struct of section 5.4 to 5.8
+  opaque      signature<V>;      // section 5.3; empty where no key applies
+} ClientFrame;
+```
+
+## 5.3 Signed requests
+
+Requests on a queue are signed with the queue authorization key, and reads of a mailbox with the mailbox key:
+
+```
+struct {
+  opaque      nonce[32];         // from Hello
+  uint64      request_id;
+  RequestType request_type;
+  opaque      body<V>;
+} SignedRequestTBS;
+
+signature = SigiloSignWithLabel(key, "request", SignedRequestTBS)
+```
+
+The server checks the signature against the stored public key and rejects a `request_id` that isn't the next one on the connection. The connection nonce and the `request_id` keep a captured signature from being replayed on another connection or twice on this one. The server never sees a secret, so a dump of its database gives no access to any queue.
+
+## 5.4 Queues
+
+```
+struct {
+  opaque token<V>;                       // 07
+  opaque queue_id[16];
+  SignaturePublicKey auth_public_key;
+} CreateQueue;                           // not signed: the token pays
+
+struct {
+  opaque queue_id[16];
+  opaque envelope<V>;                    // message, ephemeral or external_commit
+  uint32 expires_in;                     // seconds; 0 means the queue's retention
+} Publish;                               // signed
+// response: uint64 seq
+
+struct {
+  opaque queue_id[16];
+  uint64 after_seq;
+  uint16 max;
+} Fetch;                                 // signed
+// response: QueueItem items<V>, or cursor_expired with the oldest seq kept
+
+struct {
+  uint64 seq;
+  uint64 received_at;                    // seconds, rounded to the minute
+  opaque envelope<V>;
+} QueueItem;
+
+struct {
+  opaque queue_id[16];
+  uint64 after_seq;
+} Subscribe;                             // signed; Unsubscribe has the same body
+```
+
+- `seq` is assigned in the same transaction that stores the envelope: per queue it starts at 1, grows by one and has no gaps. That total order is the only consistency guarantee of the service.
+- `Subscribe` first sends what is stored after `after_seq` and then pushes new items as `QueueItem` frames until `Unsubscribe` or disconnect.
+- **Retention.** An envelope is deleted when its age passes the queue's retention (30 days by default, set by the operator) or its `expires_in`, whichever is first. `ephemeral` envelopes are kept at most `ephemeral_ttl` (60 seconds by default) and only pushed to subscribers; `Fetch` doesn't return them after that.
+- The server keeps no state per reader: no acknowledgments, no read positions, no list of subscribers beyond the open connections.
+
+## 5.5 GroupInfo slot
+
+```
+struct {
+  opaque queue_id[16];
+  opaque envelope<V>;      // kind group_info
+} PutGroupInfo;            // signed; replaces the previous one
+
+struct {
+  opaque queue_id[16];
+} GetGroupInfo;            // signed
+// response: the envelope, or not_found
+```
+
+## 5.6 Rotating the queue key
+
+At each rotation epoch (04, section 4.4) the queue gets a new authorization key:
+
+```
+struct {
+  opaque queue_id[16];
+  SignaturePublicKey new_auth_public_key;
+} RotateQueueKeyTBS;
+
+struct {
+  RotateQueueKeyTBS tbs;
+  opaque rotation_signature<V>;   // SigiloSignWithLabel(current key, "queue key rotation", tbs)
+} RotateQueueKey;                 // also signed as a request with the current key
+```
+
+- The committer sends it once its commit has won (04, section 4.5). If it doesn't (it went offline), any other member who processed the commit MAY send it: every member computes the same new key. A rotation to the key already registered succeeds without changes.
+- The server keeps the previous key valid for `rotation_grace` (10 minutes by default), so requests in flight still pass.
+- **The weakness.** The server can't tell whether a rotation matches a valid commit, so a malicious member can rotate to a key only they know and lock the others out. The lockout is visible to everyone. Recovery is in 04, section 4.7 **[open]**.
+
+## 5.7 Mailboxes
+
+```
+struct {
+  opaque token<V>;
+  opaque mailbox_id[16];
+  SignaturePublicKey mailbox_public_key;   // a random Ed25519 key of the device, used only here
+} CreateMailbox;                           // not signed: the token pays
+
+struct {
+  opaque mailbox_id[16];
+  opaque envelope<V>;                      // kind welcome
+} PostWelcome;                             // not signed; rate-limited per mailbox
+
+struct {
+  opaque mailbox_id[16];
+  uint64 after_seq;
+  uint16 max;
+} FetchMailbox;                            // signed with the mailbox key
+
+struct {
+  opaque mailbox_id[16];
+} DeleteMailbox;                           // signed with the mailbox key
+```
+
+Mailbox items expire like queue items. The mailbox key isn't derived from the device's MLS keys, so the delivery service can't link the mailbox to a leaf.
+
+## 5.8 Attachments
+
+```
+struct {
+  opaque token<V>;
+  opaque attachment_id[16];
+  uint64 size;              // padded size, a power of two
+  uint32 expires_in;
+} CreateAttachment;
+// response: an upload URL and a download URL, both pre-signed for the object storage
+```
+
+The content is encrypted by the client with a fresh key sent inside the group's message, and padded to a power of two. The format of that encryption is outside v0.
+
+## 5.9 Errors and limits
+
+```
+enum {
+  ok(0), malformed(1), bad_signature(2), unknown_queue(3), unknown_mailbox(4),
+  bad_token(5), token_spent(6), id_taken(7), envelope_rejected(8),
+  cursor_expired(9), not_found(10), rate_limited(11), quota_exceeded(12),
+  (255)
+} Status;
+
+struct {
+  uint64 request_id;
+  Status status;
+  opaque body<V>;           // the response struct, or details for the error
+} Response;
+```
+
+- An unsigned request and a signed one fail the same way when the queue or mailbox doesn't exist and when the signature is wrong (`bad_signature`), so the server doesn't reveal which IDs exist.
+- Limits are per queue or mailbox, never per connection or client: envelopes per minute, total stored bytes, `PostWelcome` per hour. The operator sets them.
+
+## 5.10 What the delivery service MUST NOT do
+
+These are tested (architecture, section 19):
+
+1. Accept any field that names a user or a device.
+2. Store anything that links two queues or two mailboxes: no per-reader state, no shared keys, no connection logs.
+3. Write a queue ID, mailbox ID, attachment ID, token or IP address to a log line, a metric label or a trace attribute.
+4. Share a database, credentials or logs with the directory.
+
+## 5.11 Open questions
+
+1. Insider lockout (section 5.6).
+2. `received_at` rounded to the minute: useful for clients to show "sent at", but it's more timing information in the database. Clients could use the sender's timestamp inside MLS instead.
+3. Whether `PostWelcome` should cost a token to stop mailbox flooding.
+4. Push for mobile devices without leaking queue IDs to the push provider (later, with the bindings).

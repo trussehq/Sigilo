@@ -1,0 +1,112 @@
+# 1. Identity and device credentials
+
+Sigilo's identities are signed by the user, not vouched for by the server. The directory stores identity keys and credentials, but it can't produce a valid one: it doesn't hold any user's identity key.
+
+## 1.1 Identifiers
+
+| Identifier | Size | Chosen by | Known to |
+| --- | --- | --- | --- |
+| `user_id` | 16 bytes, random | The directory, when the host user first registers | The directory, and the members of the user's groups (it's in the credential) |
+| `device_id` | 16 bytes, random | The device | Same as `user_id` |
+| Host subject (the `sub` of the host's JWT) | Whatever the host uses | The host | The directory only. It never appears in MLS or in the delivery service |
+
+The directory keeps the mapping between the host subject and `user_id`. No other component stores it.
+
+## 1.2 User identity key
+
+- Each user has one **identity key**, an Ed25519 key pair (the signature scheme of the group's ciphersuite).
+- The private key lives on the user's trusted devices (section 1.5) and in their encrypted backup. It never reaches a server.
+- The public key is published in the directory (06, section 6.3), next to the `user_id`.
+- Clients **pin** a contact's identity key the first time they see it. A change is shown to the user as a security warning, like a changed safety number. Users can compare a contact's identity key in person, as a QR code or as a 60-digit safety number **[open]**: the exact safety-number derivation, probably the one of Signal's fingerprint format applied to the identity key and `user_id`.
+
+## 1.3 Device credential
+
+Each MLS leaf carries a credential of the type `sigilo_device` (value `0xF5A0`, from the private-use range of the MLS Credential Types registry **[open]** register a value with IANA):
+
+```
+struct {
+  opaque user_id[16];
+  opaque device_id[16];
+  SignaturePublicKey identity_key;
+  uint64 issued_at;          // seconds since the Unix epoch
+  opaque signature<V>;
+} SigiloDeviceCredential;
+
+struct {
+  opaque user_id[16];
+  opaque device_id[16];
+  SignaturePublicKey identity_key;
+  SignaturePublicKey device_signature_key;
+  uint64 issued_at;
+} DeviceCredentialTBS;
+```
+
+- `signature = SigiloSignWithLabel(identity_key, "device credential", DeviceCredentialTBS)` (02, section 2.5).
+- `device_signature_key` is the `signature_key` of the `LeafNode` that carries the credential. It isn't repeated in the credential: the verifier takes it from the leaf, so a credential can't be moved to another leaf.
+
+A client MUST reject a leaf, a KeyPackage or a GroupInfo signer whose credential fails any of these checks:
+
+1. `credential_type` is `sigilo_device`.
+2. `signature` verifies under `identity_key` over a `DeviceCredentialTBS` built from the credential's fields and the leaf's `signature_key`.
+3. `identity_key` is the one the client has pinned for `user_id`, or, the first time, the one the directory returned for `user_id` (it's pinned from then on).
+4. The device isn't revoked (section 1.6).
+
+Every leaf MUST list `sigilo_device` in its capabilities, and every group MUST require it with the `required_capabilities` extension, so a member with another credential type can't be added.
+
+## 1.4 Approving a new device
+
+A new device `N` of a user who already has a device `A`:
+
+1. `N` signs in to the host, registers with the directory (06, section 6.2) and learns its `user_id`. It generates its MLS signature key pair and a `device_id`.
+2. `N` shows a QR code with:
+
+   ```
+   struct {
+     uint8 version;             // 0
+     opaque user_id[16];
+     opaque device_id[16];
+     SignaturePublicKey device_signature_key;
+   } DeviceApprovalRequest;
+   ```
+
+3. `A` scans it and checks that `user_id` is its own. The user confirms on `A`. `A` builds and signs `N`'s `SigiloDeviceCredential` and uploads it to the directory.
+4. `N` downloads its credential, generates KeyPackages with it and uploads them (06, section 6.5).
+5. `A` adds `N` to the user's self group (section 1.5), and then to every other group the user is in (section 1.7).
+
+`N` MUST take the identity key to pin from **its own leaf in the self group's Welcome**, not from the directory. The Welcome comes end to end from `A`, so a directory that returned a forged identity key to `N` can't make `N` accept it: `A` would never add a leaf whose credential isn't signed by the real identity key.
+
+If the user has no device left, the recovery key opens the backup, which holds the identity private key, and the restored device signs its own credential. The backup format is outside v0.
+
+## 1.5 Self group
+
+- Each user's devices form a **self group**: an ordinary Sigilo group (with its own queue) whose policy allows only leaves with the creator's `user_id` (04, section 4.3). A client MUST reject a commit to its self group that adds a leaf with another `user_id`.
+- It carries device approvals, settings, read state and, later, history transfer.
+- **Trusted devices.** When approving `N`, the user says whether `N` is a personal device or a shared terminal. Only to a personal device MAY another device send the identity private key, in a self-group application message. A shared terminal keeps only its own credential, so it can't approve devices. **[open]** the message format; it isn't on the wire of any server.
+
+## 1.6 Revoking a device
+
+A trusted device revokes another by publishing to the directory:
+
+```
+struct {
+  opaque user_id[16];
+  opaque device_id[16];
+  uint64 revoked_at;
+} DeviceRevocationTBS;
+```
+
+signed with `SigiloSignWithLabel(identity_key, "device revocation", DeviceRevocationTBS)`. The directory serves the revocations with the device list (06, section 6.4). Then a device of the same user removes the revoked leaf from every group it is in.
+
+A client MUST reject a new leaf whose device appears in a revocation it has seen. **[open]** how fast clients learn revocations of their contacts' devices: today, when they fetch the device list; key transparency (later) makes it auditable.
+
+## 1.7 Own devices add own devices
+
+When a user gets a new device, one of their existing devices adds it to each of their groups with an ordinary `Add` commit. Other members never fetch that user's new KeyPackages, so the directory doesn't learn who shares groups with that user. The other members' clients accept the `Add` because the new leaf's credential chains to the identity key they already pinned for that `user_id`.
+
+## 1.8 Open questions
+
+1. Safety-number derivation (section 1.2).
+2. Registering `sigilo_device` and the extension types of 04 with IANA, or keeping them in the private-use range.
+3. Format of the identity-key transfer to a trusted device (section 1.5).
+4. Propagation of revocations to contacts before key transparency exists (section 1.6).
+5. Whether `issued_at` should be paired with an expiry, so a device that stops refreshing its credential drops out.
