@@ -1,0 +1,177 @@
+//! What the tests that need the delivery service and the directory both have in common.
+
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+
+use axum::http::StatusCode;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use ed25519_dalek::{pkcs8::EncodePrivateKey, SigningKey};
+use hmac::{Hmac, Mac};
+use jsonwebtoken::{jwk::JwkSet, Algorithm, EncodingKey, Header};
+use serde_json::json;
+use sha2::Sha256;
+use sigilo_client::{Connection, Device, Directory, Error, Received};
+use sqlx::PgPool;
+
+/// The tests share one database, and both services create their tables when they start.
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// The host: it signs the JWTs and the removals.
+pub struct Host {
+    pub signing: SigningKey,
+    pub hmac_key: Vec<u8>,
+    pub removal_key: SigningKey,
+}
+
+impl Host {
+    pub fn new() -> Self {
+        Self {
+            signing: SigningKey::from_bytes(&rand::random()),
+            hmac_key: rand::random::<[u8; 32]>().to_vec(),
+            removal_key: SigningKey::from_bytes(&rand::random()),
+        }
+    }
+
+    pub fn jwks(&self) -> JwkSet {
+        serde_json::from_value(json!({ "keys": [{
+            "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": "k1",
+            "x": B64.encode(self.signing.verifying_key().as_bytes()),
+        }]}))
+        .unwrap()
+    }
+
+    pub fn token(&self, subject: &str, strong: bool) -> String {
+        let mut claims = json!({ "sub": subject, "aud": "sigilo", "exp": now() + 3600 });
+        if strong {
+            claims["auth_time"] = json!(now());
+            claims["amr"] = json!(["pwd", "mfa"]);
+        }
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        jsonwebtoken::encode(
+            &header,
+            &claims,
+            &EncodingKey::from_ed_der(self.signing.to_pkcs8_der().unwrap().as_bytes()),
+        )
+        .unwrap()
+    }
+
+    /// The host asks the directory to remove a user.
+    pub async fn remove(&self, directory_url: &str, subject: &str) {
+        let body = json!({ "subject": subject }).to_string();
+        let at = now();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.hmac_key).unwrap();
+        mac.update(format!("{at}.{body}").as_bytes());
+        let hex: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        let response = reqwest::Client::new()
+            .post(format!("{directory_url}/v0/host/removals"))
+            .header("sigilo-signature", format!("t={at},v1={hex}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+pub struct Services {
+    pub delivery: String,
+    pub directory: String,
+    pub host: Host,
+}
+
+pub async fn services() -> Services {
+    let _starting = STARTING.lock().await;
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database).await.unwrap();
+    let host = Host::new();
+    let delivery = sigilo_server::app(pool.clone()).await.unwrap();
+    let config =
+        sigilo_directory::Config::new("sigilo".into(), host.jwks(), host.hmac_key.clone(), host.removal_key.clone());
+    let directory = sigilo_directory::app(pool, config).await.unwrap();
+    let mut urls = Vec::new();
+    for (router, scheme, path) in [(delivery, "ws", "/v0/ws"), (directory, "http", "")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        urls.push(format!("{scheme}://{}{path}", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    }
+    Services { delivery: urls[0].clone(), directory: urls[1].clone(), host }
+}
+
+/// A person with one phone, registered with the directory.
+pub struct Person {
+    pub subject: String,
+    pub user_id: [u8; 16],
+    pub identity: SigningKey,
+    pub directory: Directory,
+    pub connection: Connection,
+    pub device: Device,
+    pub mailbox: [u8; 16],
+    pub path: PathBuf,
+    pub key: [u8; 32],
+    pub _dir: tempfile::TempDir,
+}
+
+impl Person {
+    pub async fn new(services: &Services, name: &str) -> Self {
+        let subject = format!("{name}-{}", B64.encode(rand::random::<[u8; 6]>()));
+        let directory = Directory::new(&services.directory, &services.host.token(&subject, false));
+        let user_id = directory.register().await.unwrap();
+        let identity = SigningKey::from_bytes(&rand::random());
+        directory.set_identity(&identity.verifying_key(), false).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, key) = (dir.path().join("device.db"), rand::random());
+        let mut device = Device::create(&path, &key, &identity, user_id).unwrap();
+        directory.register_device(&device.registration(), Some("telefono")).await.unwrap();
+        let mut connection = Connection::connect(&services.delivery).await.unwrap();
+        let mailbox = device.create_mailbox(&mut connection).await.unwrap();
+        device.upload_key_packages(&directory, mailbox, 3).await.unwrap();
+        Self { subject, user_id, identity, directory, connection, device, mailbox, path, key, _dir: dir }
+    }
+
+    /// Another device of the same person, with the same identity key.
+    pub async fn another_device(&self, services: &Services, host_device: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, key) = (dir.path().join("device.db"), rand::random());
+        let mut device = Device::create(&path, &key, &self.identity, self.user_id).unwrap();
+        let directory = Directory::new(&services.directory, &services.host.token(&self.subject, false));
+        directory.register_device(&device.registration(), Some(host_device)).await.unwrap();
+        let mut connection = Connection::connect(&services.delivery).await.unwrap();
+        let mailbox = device.create_mailbox(&mut connection).await.unwrap();
+        device.upload_key_packages(&directory, mailbox, 3).await.unwrap();
+        Self {
+            subject: self.subject.clone(),
+            user_id: self.user_id,
+            identity: self.identity.clone(),
+            directory,
+            connection,
+            device,
+            mailbox,
+            path,
+            key,
+            _dir: dir,
+        }
+    }
+
+    pub async fn join(&mut self) -> Vec<u8> {
+        self.device.join(&mut self.connection, self.mailbox).await.unwrap().pop().expect("a Welcome")
+    }
+
+    pub async fn receive(&mut self, group: &[u8]) -> Result<Vec<Received>, Error> {
+        self.device.receive(&mut self.connection, group).await
+    }
+
+    pub async fn send(&mut self, group: &[u8], text: &[u8]) {
+        self.device.send(&mut self.connection, group, text).await.unwrap();
+    }
+}
+
+pub fn from(sender: [u8; 16], content: &[u8]) -> Received {
+    Received { sender, content: content.to_vec() }
+}

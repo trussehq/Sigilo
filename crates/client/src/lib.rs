@@ -21,12 +21,13 @@ use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
 use rusqlite::{params, OptionalExtension};
+pub use sigilo_proto::mls::DeviceApprovalRequest;
 use sigilo_proto::{
     crypto::queue_auth_key,
     crypto::{resync_secret, sign_with_label},
     envelope::{self, Kind},
     frames::{self, RequestType, Status},
-    mls::{self, CommitData, RemovalProof, Revocation},
+    mls::{self, CommitData, ReAdd, RemovalProof, Revocation, SelfMessage, SELF_READD},
 };
 use store::Provider;
 
@@ -51,6 +52,9 @@ pub enum Error {
     IdentityChanged([u8; 16]),
     /// This device was removed from the group (spec/04 §4.5): it can't send or read there anymore.
     Removed,
+    /// The queue's key changed while this device was away and it can't read the group any more:
+    /// [`Device::ask_to_be_added_again`] asks the user's other devices to put it back (spec/04 §4.6).
+    KeyOutdated,
     /// This client won't do it: the reason.
     Refused(&'static str),
 }
@@ -476,6 +480,30 @@ impl Device {
         connection: &mut Connection,
         settings: &Settings,
     ) -> Result<GroupId, Error> {
+        self.create_group_inner(connection, settings, false).await
+    }
+
+    /// Makes this user's self group (spec/01 §1.5), where only the user's own devices can be.
+    pub async fn create_self_group(&mut self, connection: &mut Connection) -> Result<GroupId, Error> {
+        if self.self_group()?.is_some() {
+            return Err(Error::Refused("this user already has a self group"));
+        }
+        let id = self.create_group_inner(connection, &Settings::default(), true).await?;
+        self.db.execute("INSERT INTO self_group VALUES (1, ?)", [&id])?;
+        Ok(id)
+    }
+
+    /// The group of this user's own devices, once it exists or this device has joined it.
+    pub fn self_group(&self) -> Result<Option<GroupId>, Error> {
+        Ok(self.db.query_row("SELECT group_id FROM self_group", [], |r| r.get(0)).optional()?)
+    }
+
+    async fn create_group_inner(
+        &mut self,
+        connection: &mut Connection,
+        settings: &Settings,
+        self_group: bool,
+    ) -> Result<GroupId, Error> {
         let queue = mls::Queue { queue_id: rand::random(), knock_key: rand::random() };
         let required = RequiredCapabilitiesExtension::new(
             &[mls::EXT_QUEUE, mls::EXT_POLICY].map(ExtensionType::Unknown),
@@ -489,8 +517,8 @@ impl Device {
             remove_members: mls::PolicyActor::Admins,
             change_settings: mls::PolicyActor::Admins,
             disappearing_seconds: 0,
-            self_group: 0,
-            only_users: VLBytes::new(Vec::new()),
+            self_group: u8::from(self_group),
+            only_users: VLBytes::new(if self_group { self.user_id.to_vec() } else { Vec::new() }),
             host_removal_key: VLBytes::new(settings.host_removal_key.clone()),
             max_leaves: mls::DEFAULT_MAX_LEAVES,
         };
@@ -626,6 +654,8 @@ impl Device {
                     self.resync(connection, group).await?;
                     continue;
                 }
+                // The server only knows keys this device doesn't have: the queue's key changed while it was away.
+                Err(Error::Server(Status::BadSignature)) => return Err(Error::KeyOutdated),
                 Err(e) => return Err(e),
             };
             let items = frames::Items::tls_deserialize_exact(body).map_err(Error::transport)?.items;
@@ -727,9 +757,7 @@ impl Device {
                 .ok()
                 .filter(|(k, _)| *k == Kind::GroupInfo)
         });
-        let (_, info) = opened.ok_or(Error::Refused(
-            "the group changed while this device was away: ask another device of the user to add it again",
-        ))?;
+        let (_, info) = opened.ok_or(Error::KeyOutdated)?;
         let MlsMessageBodyIn::GroupInfo(info) =
             MlsMessageIn::tls_deserialize_exact(info).map_err(Error::mls)?.extract()
         else {
@@ -1020,8 +1048,17 @@ impl Device {
             // Adding doesn't rotate, so the secret the new members need already exists (spec/04 §4.5).
             let rotation =
                 mls::Rotation { rotation_epoch: 0, rotation_secret: VLBytes::new(row.rotation_secret.clone()) };
-            let bundle = mls
-                .commit_builder()
+            // A device that is already in the group gets its new leaf in the place of the old one (spec/04 §4.6).
+            let wanted: Vec<_> =
+                packages.iter().filter_map(|p| device_credential(p.leaf_node().credential())).collect();
+            let replaced: Vec<LeafNodeIndex> = devices(mls)
+                .into_iter()
+                .filter(|(_, c)| wanted.iter().any(|w| (w.user_id, w.device_id) == (c.user_id, c.device_id)))
+                .map(|(i, _)| i)
+                .collect();
+            let builder = mls.commit_builder();
+            let builder = if replaced.is_empty() { builder } else { builder.propose_removals(replaced) };
+            let bundle = builder
                 .propose_adds(packages)
                 .load_psks(provider.storage())
                 .map_err(Error::mls)?
@@ -1152,21 +1189,72 @@ impl Device {
             .ok_or(Error::Refused("the Welcome has no rotation secret"))?;
         // Leaves already in the tree may be old: no lifetime check (spec/04 §4.5).
         // Building verifies the GroupInfo's signature, and with it `rotation`.
-        let group = JoinBuilder::new(provider, processed)
+        let staged = JoinBuilder::new(provider, processed)
             .skip_lifetime_validation()
+            .replace_old_group()
             .build()
-            .map_err(Error::mls)?
-            .into_group(provider)
             .map_err(Error::mls)?;
+        let id = staged.group_context().group_id().as_slice().to_vec();
+        let extension = |kind| staged.group_context().extensions().unknown(kind).map(|e| e.0.clone());
+        let queue = extension(mls::EXT_QUEUE)
+            .and_then(|e| mls::Queue::tls_deserialize_exact(&e).ok())
+            .ok_or(Error::Refused("the group has no queue"))?;
+        let policy = extension(mls::EXT_POLICY)
+            .and_then(|e| mls::Policy::tls_deserialize_exact(&e).ok())
+            .ok_or(Error::Refused("the group has no policy"))?;
+        // A group this device is in already is only taken over by a Welcome from the same user's other
+        // devices, and it's the same queue (spec/04 §4.6).
+        let known: Option<Vec<u8>> =
+            self.db.query_row("SELECT queue_id FROM groups WHERE group_id = ?", [&id], |r| r.get(0)).optional()?;
+        if let Some(known) = &known {
+            let from_user = staged
+                .welcome_sender()
+                .ok()
+                .and_then(|leaf| valid_leaf(leaf.credential(), leaf.signature_key().as_slice()))
+                .is_some_and(|sender| sender.user_id == self.user_id);
+            if !from_user || known.as_slice() != queue.queue_id {
+                return Err(Error::Refused("a Welcome for a group this device is in, not from its user"));
+            }
+        }
+        let pinned =
+            self.db.query_row("SELECT count(*) FROM pins WHERE user_id = ?", [self.user_id], |r| r.get::<_, i64>(0))?
+                != 0;
+        if policy.self_group == 1 {
+            // A self group is this user's alone (spec/01 §1.5).
+            let own = self.user_id.as_slice();
+            let alone = policy.admins.as_slice() == own
+                && policy.only_users.as_slice() == own
+                && staged
+                    .members()
+                    .all(|m| device_credential(&m.credential).is_some_and(|c| c.user_id == self.user_id));
+            if !alone || self.self_group()?.is_some_and(|g| g != id) {
+                return Err(Error::Refused("that isn't this user's self group"));
+            }
+            // The identity key to pin is the one in this device's own leaf, which came from a device of the user
+            // and not from the directory (spec/01 §1.4).
+            if !pinned {
+                let leaf = staged
+                    .own_leaf_node()
+                    .and_then(|l| valid_leaf(l.credential(), l.signature_key().as_slice()))
+                    .ok_or(Error::Refused("invalid device credential"))?;
+                self.db
+                    .execute("INSERT INTO pins VALUES (?, ?)", params![self.user_id, leaf.identity_key.as_slice()])?;
+            }
+            self.db.execute("INSERT OR REPLACE INTO self_group VALUES (1, ?)", [&id])?;
+        } else if !pinned {
+            // Until the self group says who this user is, a Welcome could pin anything. The user's other devices
+            // add this one again when it has joined (spec/01 §1.7).
+            return Err(Error::Refused("this device hasn't joined its user's self group yet"));
+        }
+        if known.is_some() {
+            self.load(provider, &id)?.delete(provider.storage()).map_err(Error::mls)?;
+            self.db.execute("DELETE FROM outer_secrets WHERE group_id = ?", [&id])?;
+            self.db.execute("DELETE FROM groups WHERE group_id = ?", [&id])?;
+        }
+        let group = staged.into_group(provider).map_err(Error::mls)?;
         for member in group.members() {
             self.accept(&member.credential, &member.signature_key)?;
         }
-        let queue = group
-            .extensions()
-            .unknown(mls::EXT_QUEUE)
-            .and_then(|e| mls::Queue::tls_deserialize_exact(&e.0).ok())
-            .ok_or(Error::Refused("the group has no queue"))?;
-        let id = group.group_id().as_slice().to_vec();
         self.db.execute(
             "INSERT INTO groups (group_id, queue_id, knock_key, rotation_secret) VALUES (?, ?, ?, ?)",
             params![id, queue.queue_id, queue.knock_key, rotation.rotation_secret.as_slice()],
@@ -1327,12 +1415,25 @@ impl Device {
         group: &[u8],
         user_id: [u8; 16],
     ) -> Result<Vec<Received>, Error> {
+        self.add_missing(directory, connection, group, user_id, None).await
+    }
+
+    /// [`Device::add_user`], limited to the devices in `only` if given.
+    async fn add_missing(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+        group: &[u8],
+        user_id: [u8; 16],
+        only: Option<&[[u8; 16]]>,
+    ) -> Result<Vec<Received>, Error> {
         self.sync(connection, group).await?;
         let (listed, _) = self.verified_contact(directory, user_id).await?;
         let view = self.view(group)?;
         let missing: Vec<[u8; 16]> = listed
             .iter()
             .map(|c| c.device_id)
+            .filter(|id| only.is_none_or(|only| only.contains(id)))
             .filter(|id| !view.members.iter().any(|(_, m)| m.user_id == user_id && m.device_id == *id))
             .collect();
         if missing.is_empty() {
@@ -1435,5 +1536,181 @@ impl Device {
         }
         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('removals_cursor', ?)", [last as i64])?;
         Ok(())
+    }
+}
+
+/// A user's own devices (spec/01 §1.4, §1.5 and §1.7).
+impl Device {
+    /// A new device of `user_id`, with no credential yet: makes its signature key and returns what it shows
+    /// as a QR code for one of the user's other devices to scan (spec/01 §1.4). Asking again returns the same
+    /// request, so a restart in the middle doesn't lose it.
+    pub fn request_approval(path: &Path, key: &[u8; 32], user_id: [u8; 16]) -> Result<DeviceApprovalRequest, Error> {
+        let db = store::open(path, key)?;
+        if db.query_row("SELECT count(*) FROM device", [], |r| r.get::<_, i64>(0))? != 0 {
+            return Err(Error::Refused("this database already has a device"));
+        }
+        let waiting: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = db
+            .query_row("SELECT user_id, device_id, signature_public_key FROM enrollment", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let (device_id, public) = match waiting {
+            Some((user, device, public)) if user == user_id => (array(device)?, public),
+            Some(_) => return Err(Error::Refused("this database is waiting to be approved by another user")),
+            None => {
+                let crypto = CryptoProvider::new().map_err(Error::mls)?;
+                let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(Error::mls)?;
+                let device_id: [u8; 16] = rand::random();
+                let tx = db.unchecked_transaction()?;
+                signer.store(Provider::new(&crypto, &db).storage()).map_err(Error::mls)?;
+                tx.execute("INSERT INTO enrollment VALUES (1, ?, ?, ?)", params![user_id, device_id, signer.public()])?;
+                tx.commit()?;
+                (device_id, signer.public().to_vec())
+            }
+        };
+        Ok(DeviceApprovalRequest { version: 0, user_id, device_id, device_signature_key: VLBytes::new(public) })
+    }
+
+    /// Approves the device that showed `request`: signs its credential with the user's identity key and gives it
+    /// to the directory (spec/01 §1.4 step 3). The user confirmed on this device that it's theirs.
+    pub async fn approve_device(
+        &self,
+        directory: &Directory,
+        identity: &SigningKey,
+        request: &DeviceApprovalRequest,
+    ) -> Result<(), Error> {
+        if request.version != 0 || request.user_id != self.user_id {
+            return Err(Error::Refused("that device is of another user"));
+        }
+        let pinned: Vec<u8> =
+            self.db.query_row("SELECT identity_key FROM pins WHERE user_id = ?", [self.user_id], |r| r.get(0))?;
+        if pinned != identity.verifying_key().to_bytes() {
+            return Err(Error::Refused("that isn't this user's identity key"));
+        }
+        let key = request.device_signature_key.as_slice();
+        let credential = mls::DeviceCredential::issue(identity, request.user_id, request.device_id, key, now());
+        let bytes = credential.tls_serialize_detached().map_err(Error::mls)?;
+        directory.register_device(&(bytes, key.to_vec()), None).await
+    }
+
+    /// The device that showed a request gets its credential from the directory and becomes a device (spec/01
+    /// §1.4 step 4). It pins no identity key yet: that comes from the self group's Welcome.
+    pub async fn finish_enrollment(path: &Path, key: &[u8; 32], directory: &Directory) -> Result<Self, Error> {
+        let db = store::open(path, key)?;
+        let (user_id, device_id, public): (Vec<u8>, Vec<u8>, Vec<u8>) = db
+            .query_row("SELECT user_id, device_id, signature_public_key FROM enrollment", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?
+            .ok_or(Error::Refused("this database hasn't asked to be approved"))?;
+        let (user_id, device_id) = (array::<16>(user_id)?, array::<16>(device_id)?);
+        let listed = directory
+            .contact(user_id)
+            .await?
+            .devices
+            .into_iter()
+            .find(|d| d.credential.device_id == device_id)
+            .ok_or(Error::Refused("this device hasn't been approved yet"))?;
+        if listed.credential.user_id != user_id || listed.signature_key != public || !listed.credential.verify(&public)
+        {
+            return Err(Error::Refused("the credential doesn't match this device"));
+        }
+        let credential = listed.credential.tls_serialize_detached().map_err(Error::mls)?;
+        let tx = db.unchecked_transaction()?;
+        tx.execute("INSERT INTO device VALUES (1, ?, ?, ?)", params![user_id, public, credential])?;
+        tx.execute("DELETE FROM enrollment", [])?;
+        tx.commit()?;
+        drop(db);
+        Self::open(path, key)
+    }
+
+    /// Puts the user's devices that are in the self group and missing from a group back into it: a new device,
+    /// or one that was off when its Welcome expired (spec/01 §1.7). Returns the groups where it couldn't yet,
+    /// for want of a KeyPackage or because another commit won; try again later.
+    pub async fn add_own_devices(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+    ) -> Result<Vec<GroupId>, Error> {
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        self.sync(connection, &own).await?;
+        let wanted: Vec<[u8; 16]> = self.view(&own)?.members.iter().map(|(_, c)| c.device_id).collect();
+        let (mut pending, user) = (Vec::new(), self.user_id);
+        for group in self.groups()? {
+            if group == own || !self.group_row(&group)?.active {
+                continue;
+            }
+            match self.add_missing(directory, connection, &group, user, Some(&wanted)).await {
+                Ok(_) | Err(Error::Removed) => {}
+                Err(Error::Refused(_)) => pending.push(group),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(pending)
+    }
+
+    /// This device can't read `group` (it got [`Error::KeyOutdated`]): asks the user's other devices, through
+    /// the self group, to put it back (spec/04 §4.6). Its KeyPackages in the directory have to be fresh.
+    pub async fn ask_to_be_added_again(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        let message = ReAdd { group_id: VLBytes::new(group.to_vec()), device_id: self.device_id() };
+        self.send(connection, &own, &message.message()).await
+    }
+
+    /// Reads the self group and does what the user's other devices ask of this one: for now, putting a device
+    /// that lost a group back in it. Returns the groups where it did.
+    ///
+    /// shortcut: a request this device can't do right now (no KeyPackage, a commit that lost) is read once and
+    /// dropped; the device that asked asks again when it still can't read. Two devices answering the same
+    /// request make two commits, and the second Welcome replaces the first.
+    pub async fn answer_other_devices(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+    ) -> Result<Vec<GroupId>, Error> {
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        let mut done = Vec::new();
+        for message in self.receive(connection, &own).await? {
+            let readd = SelfMessage::tls_deserialize_exact(&message.content)
+                .ok()
+                .filter(|m| m.kind == SELF_READD)
+                .and_then(|m| ReAdd::tls_deserialize_exact(m.body.as_slice()).ok());
+            let Some(readd) = readd else { continue };
+            match self.re_add(directory, connection, readd.group_id.as_slice(), readd.device_id, &own).await {
+                Ok(()) => done.push(readd.group_id.as_slice().to_vec()),
+                Err(Error::Refused(_) | Error::Removed) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    async fn re_add(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+        group: &[u8],
+        device_id: [u8; 16],
+        own: &[u8],
+    ) -> Result<(), Error> {
+        if group == own || device_id == self.device_id() {
+            return Err(Error::Refused("that isn't a group to put a device back in"));
+        }
+        self.sync(connection, group).await?;
+        // The device has to be one of the user's, in the self group and not revoked.
+        let (listed, _) = self.verified_contact(directory, self.user_id).await?;
+        if !self.view(own)?.members.iter().any(|(_, c)| c.device_id == device_id)
+            || !listed.iter().any(|c| c.device_id == device_id)
+        {
+            return Err(Error::Refused("that isn't a device of this user"));
+        }
+        // shortcut: claiming spends a one-time KeyPackage of each of the user's devices.
+        let package = directory
+            .claim(self.user_id)
+            .await?
+            .into_iter()
+            .find(|kp| self.device_of(kp) == Some(device_id))
+            .ok_or(Error::Refused("no usable KeyPackage for that device"))?;
+        self.add_many(connection, group, &[package]).await.map(drop)
     }
 }

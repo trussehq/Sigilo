@@ -1,0 +1,146 @@
+//! A user's own devices (spec/01 §1.4, §1.5 and §1.7): approving a new one, the self group, and putting a
+//! device back in a group it lost.
+
+mod common;
+
+use common::*;
+use ed25519_dalek::SigningKey;
+use sigilo_client::{Connection, Device, DeviceApprovalRequest, Directory, Error};
+
+/// A second device of `phone`'s user, approved from the phone as in spec/01 §1.4 and added to the self group.
+async fn enroll(services: &Services, phone: &mut Person) -> Person {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, key) = (dir.path().join("device.db"), rand::random::<[u8; 32]>());
+    let request = Device::request_approval(&path, &key, phone.user_id).unwrap();
+    // Asking again, as after a restart, gives the same request.
+    assert_eq!(Device::request_approval(&path, &key, phone.user_id).unwrap(), request);
+    // The QR code carries bytes.
+    let request = DeviceApprovalRequest::from_bytes(&request.to_bytes()).unwrap();
+
+    // Until the phone approves it, the new device has no credential.
+    let directory = Directory::new(&services.directory, &services.host.token(&phone.subject, false));
+    assert!(matches!(Device::finish_enrollment(&path, &key, &directory).await, Err(Error::Refused(_))));
+    phone.device.approve_device(&phone.directory, &phone.identity, &request).await.unwrap();
+    let mut device = Device::finish_enrollment(&path, &key, &directory).await.unwrap();
+
+    let mut connection = Connection::connect(&services.delivery).await.unwrap();
+    let mailbox = device.create_mailbox(&mut connection).await.unwrap();
+    device.upload_key_packages(&directory, mailbox, 3).await.unwrap();
+    let own = phone.device.self_group().unwrap().unwrap();
+    phone.device.add_user(&phone.directory, &mut phone.connection, &own, phone.user_id).await.unwrap();
+    let mut tablet = Person {
+        subject: phone.subject.clone(),
+        user_id: phone.user_id,
+        identity: phone.identity.clone(),
+        directory,
+        connection,
+        device,
+        mailbox,
+        path,
+        key,
+        _dir: dir,
+    };
+    // The only Welcome it has is the self group's, and from it the device pins its user's identity key.
+    assert_eq!(tablet.device.join(&mut tablet.connection, tablet.mailbox).await.unwrap(), std::slice::from_ref(&own));
+    assert_eq!(tablet.device.self_group().unwrap(), Some(own));
+    tablet
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_new_device_is_approved_and_ends_up_in_every_group_of_its_user() {
+    let services = services().await;
+    let (mut ana, mut bruno) = (Person::new(&services, "ana").await, Person::new(&services, "bruno").await);
+    let own = ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    assert_eq!(ana.device.self_group().unwrap(), Some(own.clone()));
+    assert!(ana.device.create_self_group(&mut ana.connection).await.is_err());
+    let group = ana.device.create_group(&mut ana.connection).await.unwrap();
+    ana.device.add_user(&ana.directory, &mut ana.connection, &group, bruno.user_id).await.unwrap();
+    let bruno_group = bruno.join().await;
+
+    // Only the user's own devices belong to a self group, and nobody else's approval counts.
+    let bruno_own = bruno.device.create_self_group(&mut bruno.connection).await.unwrap();
+    let refused = bruno.device.add_user(&bruno.directory, &mut bruno.connection, &bruno_own, ana.user_id).await;
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+    let request = Device::request_approval(&bruno.path.with_extension("new"), &[1; 32], bruno.user_id).unwrap();
+    let refused = ana.device.approve_device(&ana.directory, &ana.identity, &request).await;
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+    let request = Device::request_approval(&ana.path.with_extension("new"), &[2; 32], ana.user_id).unwrap();
+    let wrong_key = SigningKey::from_bytes(&rand::random());
+    let refused = ana.device.approve_device(&ana.directory, &wrong_key, &request).await;
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+
+    let mut tablet = enroll(&services, &mut ana).await;
+
+    // The phone brings the tablet into the group Bruno is in; Bruno sees an ordinary Add.
+    assert_eq!(ana.device.add_own_devices(&ana.directory, &mut ana.connection).await.unwrap(), Vec::<Vec<u8>>::new());
+    let tablet_group = tablet.join().await;
+    assert_eq!(tablet_group, group);
+    bruno.receive(&bruno_group).await.unwrap();
+    ana.send(&group, b"hola desde el telefono").await;
+    tablet.send(&group, b"hola desde la tablet").await;
+    assert_eq!(
+        bruno.receive(&bruno_group).await.unwrap(),
+        [from(ana.user_id, b"hola desde el telefono"), from(ana.user_id, b"hola desde la tablet"),]
+    );
+    assert_eq!(tablet.receive(&group).await.unwrap(), [from(ana.user_id, b"hola desde el telefono")]);
+
+    // Nothing is missing any more.
+    assert_eq!(ana.device.add_own_devices(&ana.directory, &mut ana.connection).await.unwrap(), Vec::<Vec<u8>>::new());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_that_lost_a_group_while_it_was_off_is_put_back_by_another_device_of_its_user() {
+    let services = services().await;
+    let mut ana = Person::new(&services, "ana").await;
+    let (mut bruno, mut carla, mut dora) = (
+        Person::new(&services, "bruno").await,
+        Person::new(&services, "carla").await,
+        Person::new(&services, "dora").await,
+    );
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    let group = ana.device.create_group(&mut ana.connection).await.unwrap();
+    for other in [&bruno, &carla, &dora] {
+        ana.device.add_user(&ana.directory, &mut ana.connection, &group, other.user_id).await.unwrap();
+    }
+    let mut tablet = enroll(&services, &mut ana).await;
+    ana.device.add_own_devices(&ana.directory, &mut ana.connection).await.unwrap();
+    let tablet_group = tablet.join().await;
+    let (_, _, dora_group) = (bruno.join().await, carla.join().await, dora.join().await);
+    tablet.receive(&tablet_group).await.unwrap();
+    dora.receive(&dora_group).await.unwrap();
+
+    // The tablet is off. Two people leave in a row: the delivery service only keeps one key before the
+    // newest, so the tablet's key is now one it doesn't know.
+    for leaver in [bruno.user_id, carla.user_id] {
+        ana.device.remove(&mut ana.connection, &group, leaver, None).await.unwrap();
+        // Dora is online and keeps up.
+        dora.receive(&dora_group).await.unwrap();
+    }
+    assert!(matches!(tablet.receive(&tablet_group).await, Err(Error::KeyOutdated)));
+
+    // It asks, through the self group, and its user's phone puts it back with a new leaf.
+    tablet.device.upload_key_packages(&tablet.directory, tablet.mailbox, 3).await.unwrap();
+    tablet.device.ask_to_be_added_again(&mut tablet.connection, &tablet_group).await.unwrap();
+    let done = ana.device.answer_other_devices(&ana.directory, &mut ana.connection).await.unwrap();
+    assert_eq!(done, std::slice::from_ref(&group));
+    assert_eq!(tablet.join().await, group);
+
+    dora.receive(&dora_group).await.unwrap();
+    ana.send(&group, b"de vuelta").await;
+    tablet.send(&group, b"estoy").await;
+    assert_eq!(
+        dora.receive(&dora_group).await.unwrap(),
+        [from(ana.user_id, b"de vuelta"), from(ana.user_id, b"estoy")]
+    );
+    assert_eq!(tablet.receive(&group).await.unwrap(), [from(ana.user_id, b"de vuelta")]);
+    dora.send(&dora_group, b"bienvenida").await;
+    assert_eq!(tablet.receive(&group).await.unwrap(), [from(dora.user_id, b"bienvenida")]);
+
+    // The ones who left are still out.
+    for left in [&mut bruno, &mut carla] {
+        let read = left.receive(&group).await;
+        assert!(matches!(read, Err(Error::Removed | Error::KeyOutdated)), "{read:?}");
+    }
+}

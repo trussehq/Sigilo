@@ -65,6 +65,13 @@ CREATE TABLE IF NOT EXISTS device (
 );
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pins (user_id BLOB PRIMARY KEY, identity_key BLOB NOT NULL);
+-- the user's self group (spec/01 §1.5)
+CREATE TABLE IF NOT EXISTS self_group (only_row INTEGER PRIMARY KEY CHECK (only_row = 1), group_id BLOB NOT NULL);
+-- a device that showed its QR code and waits for its credential (spec/01 §1.4); its signature key is in OpenMLS's tables
+CREATE TABLE IF NOT EXISTS enrollment (
+    only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+    user_id BLOB NOT NULL, device_id BLOB NOT NULL, signature_public_key BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mailboxes (
     mailbox_id BLOB PRIMARY KEY, seed BLOB NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
 );

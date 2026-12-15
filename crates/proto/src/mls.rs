@@ -72,6 +72,52 @@ impl DeviceCredential {
     }
 }
 
+/// What a new device shows as a QR code, for another device of the same user to approve it (spec/01 §1.4).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct DeviceApprovalRequest {
+    pub version: u8,
+    pub user_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub device_signature_key: VLBytes,
+}
+
+impl DeviceApprovalRequest {
+    /// The bytes of the QR code.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.tls_serialize_detached().expect("in-memory serialization")
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        use tls_codec::Deserialize;
+        Self::tls_deserialize_exact(bytes).ok()
+    }
+}
+
+/// An application message of the self group (spec/01 §1.5): what it is, and its body.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct SelfMessage {
+    pub kind: u8,
+    pub body: VLBytes,
+}
+
+/// [`SelfMessage::kind`] of a [`ReAdd`].
+pub const SELF_READD: u8 = 1;
+
+/// `device_id` can't read the group any more, because the queue's key changed while it was away: another
+/// device of the user, one that is up to date in the group, puts it back with a new leaf (spec/04 §4.6).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct ReAdd {
+    pub group_id: VLBytes,
+    pub device_id: [u8; 16],
+}
+
+impl ReAdd {
+    pub fn message(&self) -> Vec<u8> {
+        let body = VLBytes::new(self.tls_serialize_detached().expect("in-memory serialization"));
+        SelfMessage { kind: SELF_READD, body }.tls_serialize_detached().expect("in-memory serialization")
+    }
+}
+
 #[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
 pub struct Queue {
     pub queue_id: [u8; 16],
@@ -261,6 +307,24 @@ impl RemovalProof {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_messages_and_approval_requests_round_trip() {
+        use tls_codec::Deserialize;
+        let readd = ReAdd { group_id: VLBytes::new(vec![1, 2, 3]), device_id: [4; 16] };
+        let message = SelfMessage::tls_deserialize_exact(readd.message()).unwrap();
+        assert_eq!(message.kind, SELF_READD);
+        assert_eq!(ReAdd::tls_deserialize_exact(message.body.as_slice()).unwrap(), readd);
+        assert!(SelfMessage::tls_deserialize_exact([9u8]).is_err());
+        let request = DeviceApprovalRequest {
+            version: 0,
+            user_id: [1; 16],
+            device_id: [2; 16],
+            device_signature_key: VLBytes::new(vec![3; 32]),
+        };
+        let bytes = request.tls_serialize_detached().unwrap();
+        assert_eq!(DeviceApprovalRequest::tls_deserialize_exact(&bytes).unwrap(), request);
+    }
 
     #[test]
     fn proofs_verify_only_for_their_leaf_and_key() {

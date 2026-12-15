@@ -85,7 +85,26 @@ If the user has no device left, the recovery key opens the backup, which holds t
 ## 1.5 Self group
 
 - Each user's devices form a **self group**: an ordinary Sigilo group (with its own queue) whose policy allows only leaves with the creator's `user_id` (04, section 4.3). A client MUST reject a commit to its self group that adds a leaf with another `user_id`.
-- It carries device approvals, settings, read state and, later, history transfer.
+- A device joins the self group only from a Welcome whose group says `self_group = 1`, whose only admin and only user is its own `user_id`, and whose leaves are all of that user. A device has one self group; it refuses a second. A Welcome for any other group is refused until the device has joined the self group, because until then it has no identity key pinned for its own user (section 1.4); the user's other devices add it to those groups afterwards (section 1.7).
+- It carries device approvals, settings, read state and, later, history transfer. Its application messages are
+
+  ```
+  struct {
+    uint8 kind;
+    opaque body<V>;
+  } SelfMessage;
+  ```
+
+  with `kind` 1 = `ReAdd`, whose body is
+
+  ```
+  struct {
+    opaque group_id<V>;
+    opaque device_id[16];
+  } ReAdd;
+  ```
+
+  A device that can't read `group_id` any more (04, section 4.6) sends it; any other device of the user that is in `group_id` and sees `device_id` in the self group, not revoked, answers it. Two answers make two commits, and the device keeps the later Welcome. A request that can't be answered at once (no KeyPackage, a lost commit) isn't kept: the device asks again.
 - **Trusted devices.** When approving `N`, the user says whether `N` is a personal device or a shared terminal. Only to a personal device MAY another device send the identity private key, in a self-group application message. A shared terminal keeps only its own credential, so it can't approve devices. It adds to the backup but can't read it (09): it receives the box ID and public key, never the recovery key. A terminal that is set up by typing the recovery key, because the user has no other device, MUST wipe it and the identity key once its credential is signed. A compromised terminal could capture both at that moment, so approving it from another device (section 1.4) is preferred. **[open]** the message format; it isn't on the wire of any server.
 
 ## 1.6 Revoking a device and removing a user
@@ -130,5 +149,5 @@ When a user gets a new device, one of their existing devices adds it to each of 
 
 1. Safety-number derivation (section 1.2).
 2. Registering `sigilo_device` and the extension types of 04 with IANA, or keeping them in the private-use range.
-3. Format of the identity-key transfer to a trusted device (section 1.5).
+3. Format of the identity-key transfer to a trusted device (section 1.5), and how to keep it from shared terminals: every device in the self group reads every message of it, so the key can't travel as a self-group message if terminals are in the group. Either the terminals are in a second self group that has no trusted-device messages, or the key is sealed to the one receiving device's own encryption key before it goes in. Today the application hands the identity key to the SDK when it approves a device; the SDK never stores it.
 4. Propagation of revocations to contacts before key transparency exists (section 1.6).
