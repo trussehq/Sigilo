@@ -180,9 +180,16 @@ pub struct BoxRestored {
     pub identity: SigningKey,
     /// The groups it is back in.
     pub groups: Vec<GroupId>,
-    /// The queues of groups it couldn't come back to: none of the secrets in the box opens them, or they have no
-    /// GroupInfo. Someone of the group has to add this device again.
-    pub skipped: Vec<[u8; 16]>,
+    /// The groups it couldn't come back to: none of the secrets in the box opens their queue, or they have no
+    /// GroupInfo. Someone of the group has to add this device again: [`Device::request_to_join`].
+    pub skipped: Vec<SkippedGroup>,
+}
+
+/// A group a restore couldn't come back to, with what it takes to ask its members (spec/04 §4.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedGroup {
+    pub queue_id: [u8; 16],
+    pub knock_key: [u8; 32],
 }
 
 impl Device {
@@ -479,6 +486,7 @@ impl Device {
         for queue_id in queues {
             // The newest secret first: the one that opens the queue is the current one (spec/09 §9.6).
             let mut bodies = candidates.remove(&queue_id).unwrap_or_default();
+            let knock_key = bodies.first().map(|b| b.knock_key).unwrap_or_default();
             bodies.sort_by_key(|b| std::cmp::Reverse(b.rotation_epoch));
             let mut joined = None;
             for body in bodies {
@@ -509,7 +517,7 @@ impl Device {
                     device.sync(connection, &group).await?;
                     groups.push(group);
                 }
-                None => skipped.push(queue_id),
+                None => skipped.push(SkippedGroup { queue_id, knock_key }),
             }
         }
         Ok(BoxRestored { device, identity, groups, skipped })

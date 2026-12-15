@@ -213,7 +213,7 @@ async fn a_group_whose_secret_moved_on_is_left_for_its_members_to_add_again() {
     let (restored, _connection, _dir) = restore(&services, &access, Some(ana.device.device_id())).await;
     // The self group comes back; the other one is for a member to add this device to again.
     assert_eq!(restored.groups.len(), 1);
-    assert_eq!(restored.skipped, vec![queue]);
+    assert_eq!(restored.skipped.iter().map(|g| g.queue_id).collect::<Vec<_>>(), vec![queue]);
 }
 
 #[tokio::test]

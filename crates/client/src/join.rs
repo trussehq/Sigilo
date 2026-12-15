@@ -1,0 +1,208 @@
+//! Join requests (spec/04 §4.8): a device that can't get back into a group by itself knocks on the group's queue,
+//! and a member whose user says so adds it.
+
+use super::*;
+
+/// A device that asked to be added to a group, waiting for its members' user to answer. The client shows its user
+/// who is asking and which devices the request replaces, and doesn't add anything until the user says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinRequestInfo {
+    pub group: GroupId,
+    pub user_id: [u8; 16],
+    pub device_id: [u8; 16],
+    /// The devices of that user it asks to take out, each with a revocation the user signed.
+    pub replaces: Vec<[u8; 16]>,
+}
+
+/// A request as the database keeps it: group, user, device and revocations.
+type Row = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// The `JoinRequest` struct of spec/04 §4.8: a KeyPackage, and then the revocations.
+fn parse(content: &[u8]) -> Option<(Vec<u8>, Vec<Revocation>)> {
+    let mut rest = content;
+    KeyPackageIn::tls_deserialize(&mut rest).ok()?;
+    let key_package = content[..content.len() - rest.len()].to_vec();
+    let revocations = Vec::<Revocation>::tls_deserialize(&mut rest).ok()?;
+    rest.is_empty().then_some((key_package, revocations))
+}
+
+impl Device {
+    /// Asks a group to add this device, when it can't get back by itself (spec/04 §4.8): the group's `queue_id` and
+    /// `knock_key` are those of the box ([`BoxRestored::skipped`]), `mailbox` is this device's own, where the Welcome
+    /// will come, and `revocations` are the user's devices it replaces, signed with the identity key
+    /// ([`Revocation::sign`]). It costs a token. The answer comes through the group: [`Device::join`].
+    pub async fn request_to_join(
+        &mut self,
+        connection: &mut Connection,
+        mailbox: [u8; 16],
+        queue_id: [u8; 16],
+        knock_key: &[u8; 32],
+        revocations: &[Revocation],
+    ) -> Result<(), Error> {
+        let content =
+            [self.key_package(mailbox)?, revocations.to_vec().tls_serialize_detached().map_err(Error::mls)?].concat();
+        let sealed = envelope::seal(&self.crypto, Kind::JoinRequest, knock_key, &queue_id, rand::random(), &content)
+            .map_err(Error::mls)?;
+        self.knock(connection, queue_id, &sealed).await
+    }
+
+    /// The requests waiting for an answer.
+    pub fn join_requests(&self) -> Result<Vec<JoinRequestInfo>, Error> {
+        let mut statement =
+            self.db.prepare("SELECT group_id, user_id, device_id, revocations FROM join_requests ORDER BY rowid")?;
+        let rows: Vec<Row> =
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+        rows.into_iter()
+            .map(|(group, user, device, revocations)| {
+                let revocations = Vec::<Revocation>::tls_deserialize_exact(revocations).map_err(Error::mls)?;
+                Ok(JoinRequestInfo {
+                    group,
+                    user_id: array(user)?,
+                    device_id: array(device)?,
+                    replaces: revocations.iter().map(|r| r.device_id).collect(),
+                })
+            })
+            .collect()
+    }
+
+    /// The user said no: the request is dropped.
+    pub fn decline_join_request(&self, group: &[u8], device_id: [u8; 16]) -> Result<(), Error> {
+        self.db.execute("DELETE FROM join_requests WHERE group_id = ? AND device_id = ?", params![group, device_id])?;
+        Ok(())
+    }
+
+    /// The user said yes. It checks again, takes out the devices the request replaces in a commit of their own
+    /// (spec/04 §4.5, rule 4), and adds the device in another. Nothing is added to a group without this call.
+    /// If another member got there first, the device is in already and the request is dropped.
+    pub async fn accept_join_request(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+        group: &[u8],
+        device_id: [u8; 16],
+    ) -> Result<(), Error> {
+        let pending: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT user_id, key_package, revocations FROM join_requests WHERE group_id = ? AND device_id = ?",
+                params![group, device_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (user_id, key_package, revocations) = pending.ok_or(Error::Refused("no such join request"))?;
+        let user_id: [u8; 16] = array(user_id)?;
+        let revocations = Vec::<Revocation>::tls_deserialize_exact(revocations).map_err(Error::mls)?;
+        self.sync(connection, group).await?;
+        let (_, known) = self.verified_contact(directory, user_id).await?;
+        let view = self.view(group)?;
+        if view.members.iter().any(|(_, c)| c.device_id == device_id) {
+            return self.decline_join_request(group, device_id);
+        }
+        if known.iter().any(|r| r.device_id == device_id)
+            || !self.vet_join(group, &view.members, &key_package).is_some_and(|c| c.user_id == user_id)
+        {
+            self.decline_join_request(group, device_id)?;
+            return Err(Error::Refused("that request doesn't hold any more"));
+        }
+        let mut proofs = Vec::new();
+        for revocation in revocations.iter().filter(|r| r.user_id == user_id) {
+            let Some((leaf, credential)) = view.members.iter().find(|(_, c)| c.device_id == revocation.device_id)
+            else {
+                continue;
+            };
+            let proof = RemovalProof::revocation(leaf.u32(), revocation);
+            if !proof.verify(credential, &[]) {
+                self.decline_join_request(group, device_id)?;
+                return Err(Error::Refused("a revocation in the request doesn't verify"));
+            }
+            proofs.push((*leaf, proof));
+        }
+        self.remove_with_proofs(connection, group, proofs).await?;
+        self.add_many(connection, group, &[key_package]).await?;
+        self.db
+            .execute("DELETE FROM emptied_by_revocation WHERE group_id = ? AND user_id = ?", params![group, user_id])?;
+        self.decline_join_request(group, device_id)
+    }
+
+    /// The three checks of spec/04 §4.8 on the KeyPackage of a request, with what this device knows. Returns the
+    /// credential it carries if they hold.
+    fn vet_join(
+        &self,
+        group: &[u8],
+        members: &[(LeafNodeIndex, mls::DeviceCredential)],
+        key_package: &[u8],
+    ) -> Option<mls::DeviceCredential> {
+        let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
+            .ok()?
+            .validate(&self.crypto, ProtocolVersion::Mls10)
+            .ok()?;
+        let leaf = key_package.leaf_node();
+        if !mls::xwing_keys_ok(key_package.hpke_init_key(), leaf.encryption_key()) {
+            return None;
+        }
+        // 1. The identity key this device already pinned for that user, never one it sees for the first time.
+        let credential = valid_leaf(leaf.credential(), leaf.signature_key().as_slice())?;
+        let pinned: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT identity_key FROM pins WHERE user_id = ?", [credential.user_id], |r| r.get(0))
+            .optional()
+            .ok()?;
+        if pinned?.as_slice() != credential.identity_key.as_slice() {
+            return None;
+        }
+        // 2. The user has a leaf in the group, or this device took the last one out only for a revoked device.
+        let emptied: i64 = self
+            .db
+            .query_row(
+                "SELECT count(*) FROM emptied_by_revocation WHERE group_id = ? AND user_id = ?",
+                params![group, credential.user_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if members.iter().all(|(_, c)| c.user_id != credential.user_id) && emptied == 0 {
+            return None;
+        }
+        // 3. The device isn't revoked and, as far as this device knows, was never in the group.
+        let known = |sql: &str, key: &[u8]| -> Option<bool> {
+            let count: i64 = self.db.query_row(sql, params![key, credential.device_id], |r| r.get(0)).ok()?;
+            Some(count != 0)
+        };
+        let gone = known("SELECT count(*) FROM group_devices WHERE group_id = ? AND device_id = ?", group)?
+            || known("SELECT count(*) FROM revoked_devices WHERE user_id = ? AND device_id = ?", &credential.user_id)?
+            || members.iter().any(|(_, c)| c.device_id == credential.device_id);
+        (!gone).then_some(credential)
+    }
+
+    /// Keeps a join request that passes the checks and that this device's user may answer under the group's policy:
+    /// everybody else's is ignored (spec/04 §4.8).
+    pub(crate) fn stash_join_request(&self, group: &[u8], mls: &MlsGroup, content: &[u8]) -> Result<(), Error> {
+        let Some((key_package, revocations)) = parse(content) else { return Ok(()) };
+        let members = devices(mls);
+        let may_add = mls
+            .extensions()
+            .unknown(mls::EXT_POLICY)
+            .and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
+            .is_some_and(|p| {
+                p.add_members == mls::PolicyActor::Everyone
+                    || p.admins.as_slice().as_chunks::<16>().0.contains(&self.user_id)
+            });
+        let Some(credential) = self.vet_join(group, &members, &key_package).filter(|_| may_add) else {
+            return Ok(());
+        };
+        if revocations.iter().any(|r| r.user_id != credential.user_id) {
+            return Ok(());
+        }
+        self.db.execute(
+            "INSERT OR REPLACE INTO join_requests (group_id, user_id, device_id, key_package, revocations) \
+             VALUES (?, ?, ?, ?, ?)",
+            params![
+                group,
+                credential.user_id,
+                credential.device_id,
+                key_package,
+                revocations.tls_serialize_detached().map_err(Error::mls)?
+            ],
+        )?;
+        Ok(())
+    }
+}

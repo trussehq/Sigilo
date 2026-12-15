@@ -8,6 +8,7 @@ mod backup;
 mod connection;
 mod directory;
 mod issuer;
+mod join;
 mod store;
 
 use std::{
@@ -18,12 +19,13 @@ use std::{
 use ::tls_codec::{Deserialize, Serialize, VLBytes};
 pub use backup::{
     add_box_writer, delete_box, delete_box_entries_of, new_recovery_key, read_box, recovery_access, remove_box_writer,
-    BoxItem, BoxRestored,
+    BoxItem, BoxRestored, SkippedGroup,
 };
 pub use connection::Connection;
 pub use directory::{Contact, Directory, HostRemoval, Listed};
 use ed25519_dalek::SigningKey;
 pub use issuer::{Issuer, IssuerKeyInfo};
+pub use join::JoinRequestInfo;
 
 /// Room for an attachment in the object storage (spec/05 §5.8).
 #[derive(Debug, Clone)]
@@ -39,7 +41,7 @@ use openmls_traits::{crypto::OpenMlsCrypto, types::HpkeCiphertext};
 use rusqlite::{params, OptionalExtension};
 pub use sigilo_proto::{
     backup::{BoxEntryType, BoxReadAccess, BoxWriteAccess},
-    mls::{DeviceApprovalRequest, IdentityRequest},
+    mls::{DeviceApprovalRequest, IdentityRequest, Revocation},
 };
 use sigilo_proto::{
     crypto::queue_auth_key,
@@ -47,8 +49,8 @@ use sigilo_proto::{
     envelope::{self, Kind},
     frames::{self, RequestType, Status},
     mls::{
-        self, CommitData, IdentityKeyFor, ReAdd, RemovalProof, Revocation, SelfMessage, SELF_IDENTITY_KEY,
-        SELF_IDENTITY_REQUEST, SELF_READD,
+        self, CommitData, IdentityKeyFor, ReAdd, RemovalProof, SelfMessage, SELF_IDENTITY_KEY, SELF_IDENTITY_REQUEST,
+        SELF_READD,
     },
 };
 use store::Provider;
@@ -458,6 +460,9 @@ impl Device {
         let epoch = group.epoch().as_u64() as i64;
         let secret = self.export(group, "Sigilo v0 outer", &queue.queue_id)?;
         let id = group.group_id().as_slice();
+        for (_, device) in devices(group) {
+            self.db.execute("INSERT OR IGNORE INTO group_devices VALUES (?, ?)", params![id, device.device_id])?;
+        }
         self.db.execute("INSERT OR REPLACE INTO outer_secrets VALUES (?, ?, ?)", params![id, epoch, secret])?;
         self.db.execute(
             "DELETE FROM outer_secrets WHERE group_id = ? AND epoch <= ?",
@@ -1035,7 +1040,19 @@ impl Device {
         let opened = secrets.iter().find_map(|secret| {
             envelope::open(&self.crypto, secret, &row.queue.queue_id, item.envelope.as_slice()).ok()
         });
-        let Some((Kind::Message | Kind::ExternalCommit, message)) = opened else { return Err(Failure::Skip) };
+        let message = match opened {
+            Some((Kind::Message | Kind::ExternalCommit, message)) => message,
+            Some(_) => return Err(Failure::Skip),
+            // Nobody in the group sealed it: a device outside knocked (spec/04 §4.8). It is kept for the user to
+            // answer, or ignored, and either way the cursor moves on.
+            None => {
+                let knock =
+                    envelope::open(&self.crypto, &row.queue.knock_key, &row.queue.queue_id, item.envelope.as_slice());
+                let Ok((Kind::JoinRequest, request)) = knock else { return Err(Failure::Skip) };
+                self.stash_join_request(group, &self.load(provider, group)?, &request)?;
+                return Ok(Applied::Skipped);
+            }
+        };
         let mut mls = self.load(provider, group)?;
         // Our own commit is recognized by its bytes, never by what MLS says (spec/04 §4.5).
         if row.pending_commit.as_deref() == Some(message.as_slice()) {
@@ -1266,16 +1283,19 @@ impl Device {
         group: &[u8],
         revocation: &Revocation,
     ) -> Result<Vec<Received>, Error> {
-        self.change(connection, group, |this, provider, mls, _| {
-            let (leaf, _) = devices(mls)
-                .into_iter()
-                .find(|(_, c)| (c.user_id, c.device_id) == (revocation.user_id, revocation.device_id))
-                .ok_or(Error::Refused("that device isn't in the group"))?;
-            let proof = RemovalProof::revocation(leaf.u32(), revocation);
-            let aad = CommitData { proofs: vec![proof] }.tls_serialize_detached().map_err(Error::mls)?;
-            this.stage_removal(provider, mls, vec![leaf], aad)
-        })
-        .await
+        let received = self
+            .change(connection, group, |this, provider, mls, _| {
+                let (leaf, _) = devices(mls)
+                    .into_iter()
+                    .find(|(_, c)| (c.user_id, c.device_id) == (revocation.user_id, revocation.device_id))
+                    .ok_or(Error::Refused("that device isn't in the group"))?;
+                let proof = RemovalProof::revocation(leaf.u32(), revocation);
+                let aad = CommitData { proofs: vec![proof] }.tls_serialize_detached().map_err(Error::mls)?;
+                this.stage_removal(provider, mls, vec![leaf], aad)
+            })
+            .await?;
+        self.note_emptied(group, &[revocation.user_id])?;
+        Ok(received)
     }
 
     fn stage_removal(
@@ -1535,6 +1555,12 @@ impl Device {
                 signature: VLBytes::new(signature),
             })
             .collect();
+        for revocation in &revocations {
+            self.db.execute(
+                "INSERT OR IGNORE INTO revoked_devices VALUES (?, ?)",
+                params![user_id, revocation.device_id],
+            )?;
+        }
         let devices = contact
             .devices
             .into_iter()
@@ -1633,12 +1659,33 @@ impl Device {
         if proofs.is_empty() {
             return Ok(Vec::new());
         }
-        self.change(connection, group, |this, provider, mls, _| {
-            let leaves = proofs.iter().map(|(leaf, _)| *leaf).collect();
-            let data = CommitData { proofs: proofs.into_iter().map(|(_, proof)| proof).collect() };
-            this.stage_removal(provider, mls, leaves, data.tls_serialize_detached().map_err(Error::mls)?)
-        })
-        .await
+        // The users a revocation takes a leaf from; a host removal doesn't count (spec/04 §4.8).
+        let members = self.view(group)?.members;
+        let mut revoked: Vec<[u8; 16]> = proofs
+            .iter()
+            .filter(|(_, proof)| proof.kind == mls::RemovalProofType::Revocation)
+            .filter_map(|(leaf, _)| members.iter().find(|(i, _)| i == leaf).map(|(_, c)| c.user_id))
+            .collect();
+        revoked.dedup();
+        let received = self
+            .change(connection, group, |this, provider, mls, _| {
+                let leaves = proofs.iter().map(|(leaf, _)| *leaf).collect();
+                let data = CommitData { proofs: proofs.into_iter().map(|(_, proof)| proof).collect() };
+                this.stage_removal(provider, mls, leaves, data.tls_serialize_detached().map_err(Error::mls)?)
+            })
+            .await?;
+        self.note_emptied(group, &revoked)?;
+        Ok(received)
+    }
+
+    /// Remembers the users who no longer have a leaf in `group` after this device removed their devices for being
+    /// revoked: their other devices may ask to come back (spec/04 §4.8, check 2).
+    fn note_emptied(&self, group: &[u8], users: &[[u8; 16]]) -> Result<(), Error> {
+        let members = self.view(group)?.members;
+        for user in users.iter().filter(|u| members.iter().all(|(_, c)| c.user_id != **u)) {
+            self.db.execute("INSERT OR IGNORE INTO emptied_by_revocation VALUES (?, ?)", params![group, user])?;
+        }
+        Ok(())
     }
 
     /// Asks the directory for the revocations of every user in the group and removes the revoked devices

@@ -1,0 +1,256 @@
+//! Join requests (spec/04 §4.8): a device that can't get back into a group by itself knocks, and a member adds it
+//! once its user says so.
+
+mod common;
+
+use common::*;
+use sigilo_client::{
+    new_recovery_key, recovery_access, BoxReadAccess, BoxRestored, Connection, Device, Error, Revocation,
+};
+
+struct Restored {
+    restored: BoxRestored,
+    connection: Connection,
+    mailbox: [u8; 16],
+    _dir: tempfile::TempDir,
+}
+
+/// Brings `access`'s box back on a new device, and gives it a mailbox for the Welcome it will ask for.
+async fn restore(services: &Services, access: &BoxReadAccess) -> Restored {
+    let dir = tempfile::tempdir().unwrap();
+    let mut connection = Connection::connect(&services.delivery).await.unwrap();
+    let mut restored =
+        Device::restore(&dir.path().join("device.db"), &rand::random(), &mut connection, access, None).await.unwrap();
+    let mailbox = restored.device.create_mailbox(&mut connection).await.unwrap();
+    Restored { restored, connection, mailbox, _dir: dir }
+}
+
+/// Ana (the admin), Bruno and Carla in a group; Bruno and Carla each keep a box. Then Ana takes Carla out, which
+/// rotates the queue key, so that nobody's box has the current secret.
+struct Scene {
+    services: Services,
+    ana: Person,
+    bruno: Person,
+    group: Vec<u8>,
+    bruno_box: BoxReadAccess,
+    carla_box: BoxReadAccess,
+}
+
+async fn scene() -> Scene {
+    let services = services().await;
+    let (mut ana, mut bruno, mut carla) = (
+        Person::new(&services, "ana").await,
+        Person::new(&services, "bruno").await,
+        Person::new(&services, "carla").await,
+    );
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    let group = ana.device.create_group(&mut ana.connection).await.unwrap();
+    ana.device.add_user(&ana.directory, &mut ana.connection, &group, bruno.user_id).await.unwrap();
+    ana.device.add_user(&ana.directory, &mut ana.connection, &group, carla.user_id).await.unwrap();
+    bruno.join().await;
+    carla.join().await;
+    let mut boxes = Vec::new();
+    for person in [&mut bruno, &mut carla] {
+        person.device.keep_identity_key(&person.identity).unwrap();
+        let access = recovery_access(&new_recovery_key()).unwrap();
+        person.device.create_box(&mut person.connection, &access).await.unwrap();
+        person.device.back_up(&mut person.connection).await.unwrap();
+        boxes.push(access);
+    }
+    ana.device.remove(&mut ana.connection, &group, carla.user_id, None).await.unwrap();
+    // Bruno's group moves on with the new key; his box still has the old one.
+    bruno.receive(&group).await.unwrap();
+    let carla_box = boxes.pop().unwrap();
+    Scene { services, ana, bruno, group, bruno_box: boxes.pop().unwrap(), carla_box }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_the_box_can_not_bring_back_asks_and_a_member_adds_it_when_the_user_says_so() {
+    let mut s = scene().await;
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    let skipped = new.restored.skipped.clone();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].queue_id, s.ana.device.queue_id(&s.group).unwrap());
+    let id = new.restored.device.device_id();
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, skipped[0].queue_id, &skipped[0].knock_key, &[])
+        .await
+        .unwrap();
+
+    // Only a member that may add users keeps it, and shows it: Bruno's other device may not, under this policy.
+    s.bruno.receive(&s.group).await.unwrap();
+    assert!(s.bruno.device.join_requests().unwrap().is_empty());
+    s.ana.receive(&s.group).await.unwrap();
+    let requests = s.ana.device.join_requests().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!((requests[0].user_id, requests[0].device_id), (s.bruno.user_id, id));
+    assert!(requests[0].replaces.is_empty());
+    // Nothing was added: the user hasn't answered.
+    assert!(new.restored.device.join(&mut new.connection, new.mailbox).await.unwrap().is_empty());
+
+    s.ana.device.accept_join_request(&s.ana.directory, &mut s.ana.connection, &s.group, id).await.unwrap();
+    assert!(s.ana.device.join_requests().unwrap().is_empty());
+    assert_eq!(new.restored.device.join(&mut new.connection, new.mailbox).await.unwrap(), vec![s.group.clone()]);
+
+    // Everybody talks again, and the group saw an ordinary Add.
+    new.restored.device.send(&mut new.connection, &s.group, b"ya estoy").await.unwrap();
+    assert_eq!(s.ana.receive(&s.group).await.unwrap(), vec![from(s.bruno.user_id, b"ya estoy")]);
+    s.ana.send(&s.group, b"bienvenido").await;
+    assert_eq!(
+        new.restored.device.receive(&mut new.connection, &s.group).await.unwrap(),
+        vec![from(s.ana.user_id, b"bienvenido")]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn the_user_can_say_no_and_nothing_is_added() {
+    let mut s = scene().await;
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    let queue = new.restored.skipped[0].clone();
+    let id = new.restored.device.device_id();
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.device.join_requests().unwrap().len(), 1);
+
+    s.ana.device.decline_join_request(&s.group, id).unwrap();
+    assert!(s.ana.device.join_requests().unwrap().is_empty());
+    let refused = s.ana.device.accept_join_request(&s.ana.directory, &mut s.ana.connection, &s.group, id).await;
+    assert!(matches!(refused, Err(Error::Refused("no such join request"))), "{refused:?}");
+    assert!(new.restored.device.join(&mut new.connection, new.mailbox).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn the_devices_a_request_replaces_go_out_first_in_a_commit_of_their_own() {
+    let mut s = scene().await;
+    // Bruno's phone was stolen: his identity key signs its revocation, and the new device carries it.
+    let revocation = Revocation::sign(&s.bruno.identity, s.bruno.user_id, s.bruno.device.device_id(), 1_700_000_000);
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    let queue = new.restored.skipped[0].clone();
+    let id = new.restored.device.device_id();
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[revocation])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    let requests = s.ana.device.join_requests().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].replaces, vec![s.bruno.device.device_id()]);
+
+    s.ana.device.accept_join_request(&s.ana.directory, &mut s.ana.connection, &s.group, id).await.unwrap();
+    // The stolen phone is out; the new one is in.
+    let phone = s.bruno.receive(&s.group).await;
+    assert!(matches!(phone, Err(Error::Removed)), "{phone:?}");
+    assert_eq!(new.restored.device.join(&mut new.connection, new.mailbox).await.unwrap(), vec![s.group.clone()]);
+    new.restored.device.send(&mut new.connection, &s.group, b"con otro telefono").await.unwrap();
+    assert_eq!(s.ana.receive(&s.group).await.unwrap(), vec![from(s.bruno.user_id, b"con otro telefono")]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_user_whose_last_device_was_taken_out_for_being_revoked_can_ask_again() {
+    let mut s = scene().await;
+    let revocation = Revocation::sign(&s.bruno.identity, s.bruno.user_id, s.bruno.device.device_id(), 1_700_000_000);
+    s.ana.device.remove_revoked(&mut s.ana.connection, &s.group, &revocation).await.unwrap();
+
+    // Bruno has no leaf now, and Ana took the last one out for a revoked device: that is the exception.
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    let queue = new.restored.skipped[0].clone();
+    let id = new.restored.device.device_id();
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.device.join_requests().unwrap().len(), 1);
+    s.ana.device.accept_join_request(&s.ana.directory, &mut s.ana.connection, &s.group, id).await.unwrap();
+    assert_eq!(new.restored.device.join(&mut new.connection, new.mailbox).await.unwrap(), vec![s.group.clone()]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn requests_that_fail_a_check_are_ignored() {
+    let mut s = scene().await;
+
+    // Carla was taken out of the group, not revoked: her new device has the knock key and nothing else.
+    let mut carla = restore(&s.services, &s.carla_box).await;
+    let queue = carla.restored.skipped[0].clone();
+    carla
+        .restored
+        .device
+        .request_to_join(&mut carla.connection, carla.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+
+    // Someone with Bruno's user ID and an identity key of their own.
+    let dir = tempfile::tempdir().unwrap();
+    let mut mallory = Device::create(
+        &dir.path().join("device.db"),
+        &rand::random(),
+        &ed25519_dalek::SigningKey::from_bytes(&rand::random()),
+        s.bruno.user_id,
+    )
+    .unwrap();
+    let mut connection = Connection::connect(&s.services.delivery).await.unwrap();
+    let mailbox = mallory.create_mailbox(&mut connection).await.unwrap();
+    mallory.request_to_join(&mut connection, mailbox, queue.queue_id, &queue.knock_key, &[]).await.unwrap();
+
+    // A request for a device the group has: Bruno's own phone, asking again.
+    let mailbox = s.bruno.mailbox;
+    s.bruno
+        .device
+        .request_to_join(&mut s.bruno.connection, mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+
+    // A request sealed with a key that isn't the knock key.
+    let mut c = Connection::connect(&s.services.delivery).await.unwrap();
+    mallory.request_to_join(&mut c, mailbox, queue.queue_id, &[7; 32], &[]).await.unwrap();
+
+    s.ana.receive(&s.group).await.unwrap();
+    assert!(s.ana.device.join_requests().unwrap().is_empty(), "{:?}", s.ana.device.join_requests());
+    // Ana's own group still works.
+    s.ana.send(&s.group, b"sigo").await;
+    assert_eq!(s.bruno.receive(&s.group).await.unwrap(), vec![from(s.ana.user_id, b"sigo")]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_that_was_in_the_group_and_was_taken_out_is_not_asked_for_again() {
+    use sigilo_client::{read_box, BoxEntryType};
+    use sigilo_proto::backup::BoxGroupBody;
+    use tls_codec::DeserializeBytes;
+
+    let mut s = scene().await;
+    // Bruno's tablet is added to the group, writes its secrets to the box, and Ana takes it out.
+    let mut tablet = s.bruno.another_device(&s.services, "tablet").await;
+    s.ana.device.add_user(&s.ana.directory, &mut s.ana.connection, &s.group, s.bruno.user_id).await.unwrap();
+    assert_eq!(tablet.join().await, s.group);
+    let tablet_id = tablet.device.device_id();
+    s.ana.device.remove(&mut s.ana.connection, &s.group, s.bruno.user_id, Some(tablet_id)).await.unwrap();
+
+    // Bruno's phone, that has the read key, finds the group's address in the box.
+    let items = read_box(&mut s.bruno.connection, &s.bruno_box).await.unwrap();
+    let body = items
+        .iter()
+        .filter(|i| i.entry_type == BoxEntryType::Group)
+        .find_map(|i| BoxGroupBody::tls_deserialize_exact_bytes(&i.body).ok())
+        .unwrap();
+    assert_eq!(body.queue_id, s.ana.device.queue_id(&s.group).unwrap());
+    tablet
+        .device
+        .request_to_join(&mut tablet.connection, tablet.mailbox, body.queue_id, &body.knock_key, &[])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    assert!(s.ana.device.join_requests().unwrap().is_empty(), "{:?}", s.ana.device.join_requests());
+}

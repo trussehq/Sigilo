@@ -91,6 +91,24 @@ CREATE TABLE IF NOT EXISTS box_written (
     entry_type INTEGER NOT NULL, slot BLOB NOT NULL, entry_id BLOB NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY (entry_type, slot)
 );
+-- join requests waiting for the user's answer (spec/04 §4.8)
+CREATE TABLE IF NOT EXISTS join_requests (
+    group_id BLOB NOT NULL, user_id BLOB NOT NULL, device_id BLOB NOT NULL,
+    key_package BLOB NOT NULL, revocations BLOB NOT NULL,
+    PRIMARY KEY (group_id, user_id, device_id)
+);
+-- users whose last leaf in a group this device removed only because a device was revoked
+CREATE TABLE IF NOT EXISTS emptied_by_revocation (
+    group_id BLOB NOT NULL, user_id BLOB NOT NULL, PRIMARY KEY (group_id, user_id)
+);
+-- every device this device has seen as a leaf of a group
+CREATE TABLE IF NOT EXISTS group_devices (
+    group_id BLOB NOT NULL, device_id BLOB NOT NULL, PRIMARY KEY (group_id, device_id)
+);
+-- devices a verified revocation named
+CREATE TABLE IF NOT EXISTS revoked_devices (
+    user_id BLOB NOT NULL, device_id BLOB NOT NULL, PRIMARY KEY (user_id, device_id)
+);
 CREATE TABLE IF NOT EXISTS mailboxes (
     mailbox_id BLOB PRIMARY KEY, seed BLOB NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
 );

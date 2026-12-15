@@ -1,0 +1,56 @@
+# Implementation status
+
+What the code does today against the specification, and what it leaves for later. The specification describes the finished design; this page says how far the repository is from it. Items marked *shortcut* also carry a `shortcut:` comment in the code, next to the line that takes it.
+
+## Done
+
+| Area | Spec | Notes |
+| --- | --- | --- |
+| Groups, commits, validity rules, resync by external commit | 04 | OpenMLS 0.9.2, X-Wing suite |
+| Queues, GroupInfo slot, queue key rotation, mailboxes, Welcomes | 05 | Postgres |
+| Subscribe and push | 05 | Postgres `LISTEN/NOTIFY` between instances |
+| Limits per queue and mailbox | 05 §5.9 | Sliding window; reads and subscribers counted per instance |
+| Directory, revocations, host removals, key mirror | 06 | |
+| Own devices: approval, self group, identity key transfer, re-adding | 01 | |
+| Anonymous tokens, issuer, wallet | 07 | Privacy Pass type 0x0002 |
+| Policy webhook | 06, 07 | HMAC-signed |
+| Attachments (the pre-signed URLs) | 05 §5.8 | The content format is outside v0 |
+| Backup box: server, entries, restore, revocation of writers | 09 | |
+| Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
+
+## Not done yet
+
+**Backup (09)**
+- The recovery key as words, and reading it back: the SDK hands over 32 bytes and the app shows them (09 §9.1).
+- Changing the recovery key (09 §9.6).
+- `history`, `file` and `settings` entries, and the handover of the history writer (09 §9.3). *shortcut*
+- How `BoxWriteAccess` and `BoxReadAccess` travel between a user's devices through the self group: the message format is still open (09 §9.1). The SDK keeps and registers them, and doesn't send them.
+- Which writer key belongs to which device is the app's to know: the box doesn't say (`delete_box_entries_of` takes a device ID, `remove_box_writer` a key).
+- `Device::restore` takes over the device it is told to. Whether that device is lost, and not stolen or in use, is for the app to decide (04 §4.6).
+- A group whose queue key rotated after the last entry isn't rejoined by a restore: it is left in `skipped` and the device asks with a join request.
+
+**Join requests (04 §4.8)**
+- A request that arrives is kept when `receive` reads it. Nothing tells the app: it asks `join_requests()` after receiving.
+- Check 3 ("never in the group") is as far as this client knows: the devices it has seen as leaves, and the revocations it has verified.
+
+**Delivery service**
+- A real S3-compatible `ObjectStore` with pre-signed URLs. Only the interface and the tests' store exist; the programs start without one, so attachments and boxes answer `not_found`. *shortcut*
+- `ephemeral` envelopes: `Publish` doesn't accept them yet (05 §5.4).
+- Read and subscription limits are per instance, so they grow with the number of instances.
+- An object whose deletion fails stays in the storage until the operator's lifecycle rule removes it. *shortcut*
+
+**Tokens (07)**
+- Nothing proves the issuer gives everyone the same key if the issuer and the directory both lie. It needs a party neither controls, such as a transparency log (07 §7.4).
+
+**Groups (04)**
+- Leaving a group (04 §4.9, item 5).
+- A device that sent an external commit doesn't check that it won (04 §4.9, item 6). *shortcut*
+- Two rotations before anyone registers the first lose the middle secret. *shortcut*
+- A revoked device keeps receiving until a member runs `remove_revoked_devices`. *shortcut*
+
+**Dependencies**
+- Seven advisories are ignored in `deny.toml`, each with its reason. The two in `libcrux-kem` are mitigated by checking key lengths; a real fix needs OpenMLS 0.10 and its crypto provider 0.5, both release candidates today.
+
+**Outside the code**
+- External review of the design and the code, before any release meant for production.
+- The licence holder, the contributor agreement and the trademark.

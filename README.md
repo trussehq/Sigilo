@@ -4,7 +4,7 @@
 
 Sigilo is a delivery service plus a client SDK for group messaging over [MLS (RFC 9420)](https://www.rfc-editor.org/rfc/rfc9420.html), built on [OpenMLS](https://github.com/openmls/openmls). It is built to go inside other products. You run the server next to your app, your app talks to it through the SDK, and the server delivers encrypted messages without learning who is in each conversation.
 
-> **Status: early development. Do not use in production.** There's a first skeleton: devices create a group, add each other and exchange messages through the delivery service. Much of the specification isn't implemented yet, and it hasn't had its external security review, which we will publish before the first release we consider usable.
+> **Status: early development. Do not use in production.** There's a first skeleton: devices create a group, add each other and exchange messages through the delivery service. What is implemented and what isn't is in [docs/implementation-status.md](docs/implementation-status.md). It hasn't had its external security review, which we will publish before the first release we consider usable.
 
 ## Trying it
 
