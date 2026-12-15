@@ -225,11 +225,21 @@ async fn a_queue_holds_so_many_bytes_and_gets_the_room_back_when_items_expire() 
         }
     }
     assert!(room, "the room never came back");
-    let stored: i64 = sqlx::query_scalar("SELECT stored_bytes FROM queues WHERE queue_id = $1")
-        .bind(&full.id[..])
-        .fetch_one(&pool().await)
-        .await
-        .unwrap();
+    // The three didn't have to expire in the same second, so the fourth may have gone in when only one was swept:
+    // wait for the others, and then all that is left is the envelope just sent.
+    let pool = pool().await;
+    let mut stored = i64::MAX;
+    for _ in 0..20 {
+        stored = sqlx::query_scalar("SELECT stored_bytes FROM queues WHERE queue_id = $1")
+            .bind(&full.id[..])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if stored == 256 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     assert_eq!(stored, 256);
 }
 

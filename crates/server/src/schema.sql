@@ -5,11 +5,6 @@ CREATE TABLE IF NOT EXISTS queues (
     auth_key bytea NOT NULL,
     last_seq bigint NOT NULL DEFAULT 0
 );
--- the key before the last rotation, valid for a while (spec/05 §5.6)
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_auth_key bytea;
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_valid_until bigint NOT NULL DEFAULT 0;
--- the highest sequence number the retention sweep has deleted (spec/05 §5.4)
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS purged_seq bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS group_infos (
     queue_id bytea PRIMARY KEY REFERENCES queues ON DELETE CASCADE,
     envelope bytea NOT NULL
@@ -27,7 +22,6 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     auth_key bytea NOT NULL,
     last_seq bigint NOT NULL DEFAULT 0
 );
-ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS purged_seq bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS mailbox_items (
     mailbox_id bytea NOT NULL REFERENCES mailboxes ON DELETE CASCADE,
     seq bigint NOT NULL,
@@ -67,10 +61,6 @@ DO $$ BEGIN
             COALESCE((SELECT sum(octet_length(envelope)) FROM mailbox_items WHERE mailbox_id = m.mailbox_id), 0);
     END IF;
 END $$;
--- The window before the current one, for the sliding count.
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_count int NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS knock_prev_count int NOT NULL DEFAULT 0;
-ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS prev_count int NOT NULL DEFAULT 0;
 -- Backup boxes (spec/09 §9.5). An entry keeps its order and which writer key wrote it, and no time; a box keeps the
 -- day of its last write, for the idle expiry.
 CREATE TABLE IF NOT EXISTS boxes (
@@ -94,10 +84,32 @@ CREATE TABLE IF NOT EXISTS box_entries (
     PRIMARY KEY (box_id, seq),
     UNIQUE (box_id, entry_id)
 );
--- An item meant to be gone soon, an ephemeral envelope or a knock, doesn't make a reader's cursor expire when it
--- goes (spec/05 §5.4); and ephemeral envelopes have a window of their own.
-ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS transient boolean NOT NULL DEFAULT false;
-ALTER TABLE mailbox_items ADD COLUMN IF NOT EXISTS transient boolean NOT NULL DEFAULT false;
-ALTER TABLE queues ADD COLUMN IF NOT EXISTS eph_win bigint NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS eph_win_count int NOT NULL DEFAULT 0,
-    ADD COLUMN IF NOT EXISTS eph_prev_count int NOT NULL DEFAULT 0;
+-- The columns added after a table was first made, each only when it is missing. `ADD COLUMN IF NOT EXISTS` takes
+-- the table's heaviest lock even when there is nothing to add, and a server starting up that way can deadlock with
+-- one that is already serving.
+--   purged_seq: the highest sequence number the retention sweep has deleted (spec/05 §5.4)
+--   prev_auth_key, prev_valid_until: the key before the last rotation, valid for a while (spec/05 §5.6)
+--   prev_count, knock_prev_count: the window before the current one, for the sliding count (spec/05 §5.9)
+--   transient: an item meant to be gone soon, an ephemeral envelope or a knock, doesn't make a reader's cursor
+--     expire when it goes (spec/05 §5.4); eph_*: ephemeral envelopes have a window of their own
+DO $$ DECLARE c record; BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('queues', 'prev_auth_key', 'bytea'),
+        ('queues', 'prev_valid_until', 'bigint NOT NULL DEFAULT 0'),
+        ('queues', 'purged_seq', 'bigint NOT NULL DEFAULT 0'),
+        ('mailboxes', 'purged_seq', 'bigint NOT NULL DEFAULT 0'),
+        ('queues', 'prev_count', 'int NOT NULL DEFAULT 0'),
+        ('queues', 'knock_prev_count', 'int NOT NULL DEFAULT 0'),
+        ('mailboxes', 'prev_count', 'int NOT NULL DEFAULT 0'),
+        ('queue_items', 'transient', 'boolean NOT NULL DEFAULT false'),
+        ('mailbox_items', 'transient', 'boolean NOT NULL DEFAULT false'),
+        ('queues', 'eph_win', 'bigint NOT NULL DEFAULT 0'),
+        ('queues', 'eph_win_count', 'int NOT NULL DEFAULT 0'),
+        ('queues', 'eph_prev_count', 'int NOT NULL DEFAULT 0')
+    ) AS t (tbl, col, def) LOOP
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_name = c.tbl AND column_name = c.col) THEN
+            EXECUTE format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS %I %s', c.tbl, c.col, c.def);
+        END IF;
+    END LOOP;
+END $$;
