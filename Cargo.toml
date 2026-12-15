@@ -13,6 +13,7 @@ publish = false
 sigilo-proto = { path = "crates/proto" }
 sigilo-server = { path = "crates/server" }
 sigilo-client = { path = "crates/client" }
+sigilo-directory = { path = "crates/directory" }
 openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "0.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = "0.6"
@@ -32,6 +33,7 @@ sqlx = { version = "0.8", default-features = false, features = ["postgres", "run
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
 base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 hmac = "0.12"
 sha2 = "0.10"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }

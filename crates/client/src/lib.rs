@@ -5,6 +5,7 @@
 //! and the rest of the policy, resync, the directory.
 
 mod connection;
+mod directory;
 mod store;
 
 use std::{
@@ -14,6 +15,7 @@ use std::{
 
 use ::tls_codec::{Deserialize, Serialize, VLBytes};
 pub use connection::Connection;
+pub use directory::{Contact, Directory, HostRemoval, Listed};
 use ed25519_dalek::SigningKey;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -42,6 +44,11 @@ pub enum Error {
     Transport(String),
     Mls(String),
     Store(String),
+    /// The directory answered with this HTTP status and reason.
+    Directory(u16, String),
+    /// The identity key the directory serves for this user isn't the one pinned: the user's contacts must
+    /// be told, and [`Device::trust_new_identity`] accepts it once they have (spec/01 §1.2).
+    IdentityChanged([u8; 16]),
     /// This device was removed from the group (spec/04 §4.5): it can't send or read there anymore.
     Removed,
     /// This client won't do it: the reason.
@@ -461,6 +468,14 @@ impl Device {
     }
 
     pub async fn create_group(&mut self, connection: &mut Connection) -> Result<GroupId, Error> {
+        self.create_group_with(connection, &Settings::default()).await
+    }
+
+    pub async fn create_group_with(
+        &mut self,
+        connection: &mut Connection,
+        settings: &Settings,
+    ) -> Result<GroupId, Error> {
         let queue = mls::Queue { queue_id: rand::random(), knock_key: rand::random() };
         let required = RequiredCapabilitiesExtension::new(
             &[mls::EXT_QUEUE, mls::EXT_POLICY].map(ExtensionType::Unknown),
@@ -476,7 +491,7 @@ impl Device {
             disappearing_seconds: 0,
             self_group: 0,
             only_users: VLBytes::new(Vec::new()),
-            host_removal_key: VLBytes::new(Vec::new()),
+            host_removal_key: VLBytes::new(settings.host_removal_key.clone()),
             max_leaves: mls::DEFAULT_MAX_LEAVES,
         };
         let context = Extensions::from_vec(vec![
@@ -768,15 +783,15 @@ impl Device {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((welcome, mailbox)) = pending else { return Ok(()) };
-        let request = frames::PostWelcome {
-            mailbox_id: array(mailbox)?,
-            envelope: VLBytes::new(envelope::seal_welcome(&welcome).map_err(Error::mls)?),
-        };
-        // A mailbox that's gone won't come back: don't retry forever.
-        match connection.request(RequestType::PostWelcome, &request, None).await {
-            Ok(_) | Err(Error::Server(Status::UnknownMailbox)) => {}
-            Err(e) => return Err(e),
+        let Some((welcome, mailboxes)) = pending else { return Ok(()) };
+        let envelope = VLBytes::new(envelope::seal_welcome(&welcome).map_err(Error::mls)?);
+        for mailbox in mailboxes.as_chunks::<16>().0 {
+            let request = frames::PostWelcome { mailbox_id: *mailbox, envelope: envelope.clone() };
+            // A mailbox that's gone won't come back: don't retry forever.
+            match connection.request(RequestType::PostWelcome, &request, None).await {
+                Ok(_) | Err(Error::Server(Status::UnknownMailbox)) => {}
+                Err(e) => return Err(e),
+            }
         }
         self.db
             .execute("UPDATE groups SET pending_welcome = NULL, pending_mailbox = NULL WHERE group_id = ?", [group])?;
@@ -940,7 +955,7 @@ impl Device {
             }
             self.db.execute(
                 "UPDATE groups SET pending_commit = ?, pending_welcome = ?, pending_mailbox = ? WHERE group_id = ?",
-                params![staged.commit, staged.welcome, staged.mailbox, group],
+                params![staged.commit, staged.welcome, staged.mailboxes, group],
             )?;
             Ok(())
         })?;
@@ -953,11 +968,11 @@ impl Device {
         }
     }
 
-    fn staged(bundle: &CommitMessageBundle, aad: Vec<u8>, mailbox: Option<[u8; 16]>) -> Result<Staged, Error> {
+    fn staged(bundle: &CommitMessageBundle, aad: Vec<u8>, mailboxes: Vec<u8>) -> Result<Staged, Error> {
         Ok(Staged {
             commit: bundle.commit().tls_serialize_detached().map_err(Error::mls)?,
             welcome: bundle.to_welcome_msg().map(|w| w.tls_serialize_detached().map_err(Error::mls)).transpose()?,
-            mailbox,
+            mailboxes,
             aad,
         })
     }
@@ -969,29 +984,45 @@ impl Device {
         group: &[u8],
         key_package: &[u8],
     ) -> Result<Vec<Received>, Error> {
-        let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
-            .map_err(Error::mls)?
-            .validate(&self.crypto, ProtocolVersion::Mls10)
-            .map_err(Error::mls)?;
-        let leaf = key_package.leaf_node();
-        self.accept(leaf.credential(), leaf.signature_key().as_slice())?;
-        let lifetime = key_package.life_time();
-        if lifetime.not_before() > now() - DAY || lifetime.not_after() < now() + 31 * DAY {
-            return Err(Error::Refused("the KeyPackage is outside the window to use it"));
+        self.add_many(connection, group, &[key_package.to_vec()]).await
+    }
+
+    /// Adds the devices that published these KeyPackages in one commit. The Welcome is the same for all
+    /// of them and goes to each one's mailbox.
+    pub async fn add_many(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        key_packages: &[Vec<u8>],
+    ) -> Result<Vec<Received>, Error> {
+        let (mut packages, mut mailboxes) = (Vec::new(), Vec::new());
+        for bytes in key_packages {
+            let key_package = KeyPackageIn::tls_deserialize_exact(bytes)
+                .map_err(Error::mls)?
+                .validate(&self.crypto, ProtocolVersion::Mls10)
+                .map_err(Error::mls)?;
+            let leaf = key_package.leaf_node();
+            self.accept(leaf.credential(), leaf.signature_key().as_slice())?;
+            let lifetime = key_package.life_time();
+            if lifetime.not_before() > now() - DAY || lifetime.not_after() < now() + 31 * DAY {
+                return Err(Error::Refused("the KeyPackage is outside the window to use it"));
+            }
+            let mailbox = key_package
+                .extensions()
+                .unknown(mls::EXT_MAILBOX)
+                .and_then(|e| mls::Mailbox::tls_deserialize_exact(&e.0).ok())
+                .ok_or(Error::Refused("the KeyPackage has no mailbox"))?
+                .mailbox_id;
+            mailboxes.extend(mailbox);
+            packages.push(key_package);
         }
-        let mailbox = key_package
-            .extensions()
-            .unknown(mls::EXT_MAILBOX)
-            .and_then(|e| mls::Mailbox::tls_deserialize_exact(&e.0).ok())
-            .ok_or(Error::Refused("the KeyPackage has no mailbox"))?
-            .mailbox_id;
         self.change(connection, group, |this, provider, mls, row| {
-            // Adding doesn't rotate, so the secret the new member needs already exists (spec/04 §4.5).
+            // Adding doesn't rotate, so the secret the new members need already exists (spec/04 §4.5).
             let rotation =
                 mls::Rotation { rotation_epoch: 0, rotation_secret: VLBytes::new(row.rotation_secret.clone()) };
             let bundle = mls
                 .commit_builder()
-                .propose_adds([key_package])
+                .propose_adds(packages)
                 .load_psks(provider.storage())
                 .map_err(Error::mls)?
                 .create_group_info_with_extensions([extension(mls::EXT_ROTATION, &rotation)])
@@ -1000,7 +1031,7 @@ impl Device {
                 .map_err(Error::mls)?
                 .stage_commit(provider)
                 .map_err(Error::mls)?;
-            Self::staged(&bundle, Vec::new(), Some(mailbox))
+            Self::staged(&bundle, Vec::new(), mailboxes)
         })
         .await
     }
@@ -1066,7 +1097,7 @@ impl Device {
             .map_err(Error::mls)?
             .stage_commit(provider)
             .map_err(Error::mls)?;
-        Self::staged(&bundle, aad, None)
+        Self::staged(&bundle, aad, Vec::new())
     }
 
     /// Joins the groups whose Welcome is waiting in the mailbox.
@@ -1158,11 +1189,19 @@ async fn rotate_key(
     connection.request(RequestType::RotateQueueKey, &request, Some(key)).await
 }
 
+/// What a group's creator chooses (spec/04 §4.3).
+#[derive(Debug, Default, Clone)]
+pub struct Settings {
+    /// The directory's host removal key: with it, the host can take people out (spec/06 §6.8). Empty: it can't.
+    pub host_removal_key: Vec<u8>,
+}
+
 /// A commit of ours, staged but not yet published.
 struct Staged {
     commit: Vec<u8>,
     welcome: Option<Vec<u8>>,
-    mailbox: Option<[u8; 16]>,
+    /// The mailboxes of the devices it adds, one after the other, 16 bytes each.
+    mailboxes: Vec<u8>,
     /// The authenticated data the commit carries (removal proofs).
     aad: Vec<u8>,
 }
@@ -1183,5 +1222,218 @@ impl From<Error> for Failure {
 impl From<rusqlite::Error> for Failure {
     fn from(e: rusqlite::Error) -> Self {
         Self::Fatal(e.into())
+    }
+}
+
+/// A group's leaves, this device's own among them, and the host removal key in its policy.
+struct View {
+    members: Vec<(LeafNodeIndex, mls::DeviceCredential)>,
+    own: LeafNodeIndex,
+    host_removal_key: Vec<u8>,
+}
+
+/// What the directory lets a device do (spec/06): meet people, keep their devices in the groups and take
+/// out those who were revoked or removed.
+impl Device {
+    /// Makes `one_time` KeyPackages and a last resort, and uploads them for this device (spec/06 §6.5).
+    pub async fn upload_key_packages(
+        &mut self,
+        directory: &Directory,
+        mailbox: [u8; 16],
+        one_time: usize,
+    ) -> Result<(), Error> {
+        let packages = (0..one_time).map(|_| self.key_package(mailbox)).collect::<Result<Vec<_>, _>>()?;
+        let last_resort = self.key_package(mailbox)?;
+        directory.put_key_packages(self.device_id(), &packages, &last_resort).await
+    }
+
+    /// What the directory says about `user_id`, checked: the devices whose credential verifies under the
+    /// identity key pinned for the user and aren't revoked, and the revocations that verify. The first
+    /// identity key seen is pinned; a different one later is an [`Error::IdentityChanged`] (spec/01 §1.3).
+    async fn verified_contact(
+        &self,
+        directory: &Directory,
+        user_id: [u8; 16],
+    ) -> Result<(Vec<mls::DeviceCredential>, Vec<Revocation>), Error> {
+        let contact = directory.contact(user_id).await?;
+        let key = contact.identity_key.ok_or(Error::Refused("that user has no identity key yet"))?;
+        self.db.execute("INSERT OR IGNORE INTO pins VALUES (?, ?)", params![user_id, key])?;
+        let pinned: Vec<u8> =
+            self.db.query_row("SELECT identity_key FROM pins WHERE user_id = ?", [user_id], |r| r.get(0))?;
+        if pinned != key {
+            return Err(Error::IdentityChanged(user_id));
+        }
+        let revocations: Vec<Revocation> = contact
+            .revocations
+            .into_iter()
+            .filter(|(tbs, signature)| tbs.user_id == user_id && tbs.verify(&pinned, signature))
+            .map(|(tbs, signature)| Revocation {
+                user_id,
+                device_id: tbs.device_id,
+                revoked_at: tbs.revoked_at,
+                signature: VLBytes::new(signature),
+            })
+            .collect();
+        let devices = contact
+            .devices
+            .into_iter()
+            .filter(|d| {
+                d.credential.user_id == user_id
+                    && d.credential.identity_key.as_slice() == pinned
+                    && d.credential.verify(&d.signature_key)
+                    && !revocations.iter().any(|r| r.device_id == d.credential.device_id)
+            })
+            .map(|d| d.credential)
+            .collect();
+        Ok((devices, revocations))
+    }
+
+    /// The user accepted that `user_id` has a new identity key (spec/01 §1.2): pin the one the directory serves.
+    pub async fn trust_new_identity(&self, directory: &Directory, user_id: [u8; 16]) -> Result<(), Error> {
+        let key =
+            directory.contact(user_id).await?.identity_key.ok_or(Error::Refused("that user has no identity key"))?;
+        self.db.execute("INSERT OR REPLACE INTO pins VALUES (?, ?)", params![user_id, key])?;
+        Ok(())
+    }
+
+    fn view(&self, group: &[u8]) -> Result<View, Error> {
+        let provider = self.provider();
+        let mls = self.load(&provider, group)?;
+        let host_removal_key = mls
+            .extensions()
+            .unknown(mls::EXT_POLICY)
+            .and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
+            .map(|p| p.host_removal_key.as_slice().to_vec())
+            .unwrap_or_default();
+        Ok(View { members: devices(&mls), own: mls.own_leaf_index(), host_removal_key })
+    }
+
+    fn device_of(&self, key_package: &[u8]) -> Option<[u8; 16]> {
+        let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
+            .ok()?
+            .validate(&self.crypto, ProtocolVersion::Mls10)
+            .ok()?;
+        Some(device_credential(key_package.leaf_node().credential())?.device_id)
+    }
+
+    /// Adds the devices of `user_id` that aren't in the group yet: all of them for someone new, the missing
+    /// ones for a user who is already there, as with a new device of one's own (spec/01 §1.7). It claims
+    /// the KeyPackages from the directory and checks them against the user's pinned identity key. Returns
+    /// without doing anything if every device is already in.
+    pub async fn add_user(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+        group: &[u8],
+        user_id: [u8; 16],
+    ) -> Result<Vec<Received>, Error> {
+        self.sync(connection, group).await?;
+        let (listed, _) = self.verified_contact(directory, user_id).await?;
+        let view = self.view(group)?;
+        let missing: Vec<[u8; 16]> = listed
+            .iter()
+            .map(|c| c.device_id)
+            .filter(|id| !view.members.iter().any(|(_, m)| m.user_id == user_id && m.device_id == *id))
+            .collect();
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The directory hands out one per device; keep those of the devices that are missing.
+        // shortcut: this spends a one-time KeyPackage of each device already in the group.
+        let claimed = directory.claim(user_id).await?;
+        let usable: Vec<Vec<u8>> =
+            claimed.into_iter().filter(|kp| self.device_of(kp).is_some_and(|id| missing.contains(&id))).collect();
+        if usable.is_empty() {
+            return Err(Error::Refused("no usable KeyPackage for the devices that are missing: try again later"));
+        }
+        self.add_many(connection, group, &usable).await
+    }
+
+    /// Removes the leaves in one commit, each with the proof that lets any member do it (spec/04 §4.5).
+    async fn remove_with_proofs(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        proofs: Vec<(LeafNodeIndex, RemovalProof)>,
+    ) -> Result<Vec<Received>, Error> {
+        if proofs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.change(connection, group, |this, provider, mls, _| {
+            let leaves = proofs.iter().map(|(leaf, _)| *leaf).collect();
+            let data = CommitData { proofs: proofs.into_iter().map(|(_, proof)| proof).collect() };
+            this.stage_removal(provider, mls, leaves, data.tls_serialize_detached().map_err(Error::mls)?)
+        })
+        .await
+    }
+
+    /// Asks the directory for the revocations of every user in the group and removes the revoked devices
+    /// that are still there (spec/01 §1.6).
+    ///
+    /// shortcut: a revoked device can still receive messages until this runs; spec/01 §1.6 asks the client to
+    /// stop sending to the group meanwhile.
+    pub async fn remove_revoked_devices(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+        group: &[u8],
+    ) -> Result<Vec<Received>, Error> {
+        self.sync(connection, group).await?;
+        let view = self.view(group)?;
+        let mut users: Vec<[u8; 16]> = view.members.iter().map(|(_, c)| c.user_id).collect();
+        users.sort_unstable();
+        users.dedup();
+        let mut proofs = Vec::new();
+        for user in users {
+            let (_, revocations) = self.verified_contact(directory, user).await?;
+            for revocation in revocations {
+                let leaf = view.members.iter().find(|(i, c)| {
+                    *i != view.own && (c.user_id, c.device_id) == (revocation.user_id, revocation.device_id)
+                });
+                proofs.extend(leaf.map(|(i, _)| (*i, RemovalProof::revocation(i.u32(), &revocation))));
+            }
+        }
+        self.remove_with_proofs(connection, group, proofs).await
+    }
+
+    /// Reads the host's removals the device hasn't seen and takes the removed devices out of every group
+    /// whose policy trusts the directory's key (spec/06 §6.8). Where the commit fails, it stays for the next run.
+    pub async fn enforce_host_removals(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+    ) -> Result<(), Error> {
+        let after: i64 = self
+            .db
+            .query_row("SELECT value FROM settings WHERE name = 'removals_cursor'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let removals = directory.removals(after as u64).await?;
+        let Some(last) = removals.last().map(|r| r.n) else { return Ok(()) };
+        for group in self.groups()? {
+            if !self.group_row(&group)?.active {
+                continue;
+            }
+            self.sync(connection, &group).await?;
+            let view = self.view(&group)?;
+            if view.host_removal_key.is_empty() {
+                continue;
+            }
+            let mut proofs: Vec<(LeafNodeIndex, RemovalProof)> = Vec::new();
+            for removal in removals.iter().filter(|r| r.removal.verify(&view.host_removal_key, &r.signature)) {
+                let tbs = &removal.removal;
+                for (i, c) in &view.members {
+                    let covered = c.user_id == tbs.user_id
+                        && (tbs.device_id == [0; 16] || c.device_id == tbs.device_id)
+                        && c.issued_at <= tbs.removed_at;
+                    if *i != view.own && covered && !proofs.iter().any(|(j, _)| j == i) {
+                        proofs.push((*i, RemovalProof::host(i.u32(), tbs, removal.signature.clone())));
+                    }
+                }
+            }
+            self.remove_with_proofs(connection, &group, proofs).await?;
+        }
+        self.db.execute("INSERT OR REPLACE INTO settings VALUES ('removals_cursor', ?)", [last as i64])?;
+        Ok(())
     }
 }

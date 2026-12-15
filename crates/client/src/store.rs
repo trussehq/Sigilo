@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS device (
     only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
     user_id BLOB NOT NULL, signature_public_key BLOB NOT NULL, credential BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pins (user_id BLOB PRIMARY KEY, identity_key BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS mailboxes (
     mailbox_id BLOB PRIMARY KEY, seed BLOB NOT NULL, cursor INTEGER NOT NULL DEFAULT 0

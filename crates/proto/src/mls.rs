@@ -207,6 +207,16 @@ impl RemovalProof {
         }
     }
 
+    /// A host removal the directory signed, as the proof for the leaf at `leaf_index`.
+    pub fn host(leaf_index: u32, removal: &HostRemovalTbs, signature: Vec<u8>) -> Self {
+        Self {
+            leaf_index,
+            kind: RemovalProofType::HostRemoval,
+            at: removal.removed_at,
+            signature: VLBytes::new(signature),
+        }
+    }
+
     /// Whether this proves that `leaf` may go (spec/04 §4.5): it depends only on the proof and the group.
     #[must_use]
     pub fn verify(&self, leaf: &DeviceCredential, host_removal_key: &[u8]) -> bool {

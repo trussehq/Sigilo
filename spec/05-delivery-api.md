@@ -223,3 +223,5 @@ These are tested (architecture, section 19):
 2. `received_at` rounded to the minute: useful for clients to show "sent at", but it's more timing information in the database. Clients could use the sender's timestamp inside MLS instead.
 3. Whether `PostWelcome` should cost a token to stop mailbox flooding.
 4. Push for mobile devices without leaking queue IDs to the push provider (later, with the bindings).
+5. The grace period of a rotated key (section 5.6) is 10 minutes, and the server keeps one previous key. A device that is off for longer than that while someone is removed from a group can't sign requests to its queue any more: it can't read the commit that would tell it the new key, so it has to be added again by another device of its user (04, section 4.6). The same happens to a device that falls behind two rotations. A longer grace, up to the queue's retention, would avoid it, at the price of letting a removed member publish junk to the queue for that long. Which one is worse is a decision to make before this is deployed.
+
