@@ -17,6 +17,7 @@ What the code does today against the specification, and what it leaves for later
 | Attachments (the pre-signed URLs) | 05 §5.8 | The content format is outside v0 |
 | Backup box: server, entries, restore, revocation of writers | 09 | |
 | Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
+| Leaving a group: the user's other devices out, a `Remove` proposal, any member commits it, asked again when the epoch moves | 04 §4.9 | The app decides when a member commits (`commit_leaves`) |
 | Ephemeral envelopes: send, receive, short life, an allowance of their own | 03 §3.1, 05 §5.4 | The SDK sends and receives bytes; what a signal says (typing, a read receipt) is the app's |
 
 ## Not done yet
@@ -43,8 +44,9 @@ What the code does today against the specification, and what it leaves for later
 - Nothing proves the issuer gives everyone the same key if the issuer and the directory both lie. It needs a party neither controls, such as a transparency log (07 §7.4).
 
 **Groups (04)**
-- Leaving a group (04 §4.9, item 5).
-- A device that sent an external commit doesn't check that it won (04 §4.9, item 6). *shortcut*
+- A device that sent an external commit doesn't check that it won (04 §4.10, item 6). *shortcut*
+- Changing a group's policy: the SDK can't, so `admins` never changes and a group whose only admin leaves has nobody to do what the policy reserves for admins (04 §4.9).
+- Nothing tells the app that a member asked to leave: it asks `pending_leaves()` after receiving, and calls `commit_leaves()` after a random wait (04 §4.9). A device that is leaving only gets out while it keeps reading the group.
 - Two rotations before anyone registers the first lose the middle secret. *shortcut*
 - A revoked device keeps receiving until a member runs `remove_revoked_devices`. *shortcut*
 

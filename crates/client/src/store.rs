@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS box_written (
     entry_type INTEGER NOT NULL, slot BLOB NOT NULL, entry_id BLOB NOT NULL, digest BLOB NOT NULL,
     PRIMARY KEY (entry_type, slot)
 );
+-- groups this device asked to leave, and the epoch of the Remove proposal it last sent (-1: none yet) (spec/04 §4.9)
+CREATE TABLE IF NOT EXISTS leaving (group_id BLOB PRIMARY KEY, epoch INTEGER NOT NULL);
 -- join requests waiting for the user's answer (spec/04 §4.8)
 CREATE TABLE IF NOT EXISTS join_requests (
     group_id BLOB NOT NULL, user_id BLOB NOT NULL, device_id BLOB NOT NULL,

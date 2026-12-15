@@ -116,6 +116,13 @@ pub struct Received {
     pub ephemeral: bool,
 }
 
+/// A device in a group: a leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pub user_id: [u8; 16],
+    pub device_id: [u8; 16],
+}
+
 /// A message in a group's history.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -240,6 +247,14 @@ fn rotates(group: &MlsGroup, staged: &StagedCommit) -> bool {
     })
 }
 
+/// The leaf a proposal asks to take out, if the proposal comes from that same leaf: a member leaving (spec/04 §4.9).
+fn leaving_leaf(proposal: &QueuedProposal) -> Option<LeafNodeIndex> {
+    match (proposal.proposal(), proposal.sender()) {
+        (Proposal::Remove(r), Sender::Member(sender)) if r.removed() == *sender => Some(*sender),
+        _ => None,
+    }
+}
+
 /// spec/04 §4.5, rules 2 to 4, for the commits that add and remove leaves. Anything else is
 /// rejected until its rules are implemented. `aad` is the commit's authenticated data.
 fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aad: &[u8], external: bool) -> bool {
@@ -292,8 +307,15 @@ fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aa
         })
         .collect();
     let Some(removed) = removed else { return false };
+    // A leaf that asked to go, in a proposal of its own that the commit carries by reference.
+    let asked_to_go: Vec<u32> = staged
+        .remove_proposals()
+        .filter(|r| matches!(r.sender(), Sender::Member(s) if *s == r.remove_proposal().removed()))
+        .map(|r| r.remove_proposal().removed().u32())
+        .collect();
     let may_remove = |(index, c): &(u32, &mls::DeviceCredential)| {
         c.user_id == committer
+            || asked_to_go.contains(index)
             || may(policy.remove_members)
             || proofs.proofs.iter().any(|p| p.leaf_index == *index && p.verify(c, policy.host_removal_key.as_slice()))
     };
@@ -697,6 +719,7 @@ impl Device {
         if !self.group_row(group)?.active {
             return Err(Error::Removed);
         }
+        self.staying(group)?;
         // The message is stored before it's sent: if sending fails, history says so.
         let (message, id) = self.atomically(|provider| {
             let mut mls = self.load(provider, group)?;
@@ -729,6 +752,7 @@ impl Device {
         if !row.active {
             return Err(Error::Removed);
         }
+        self.staying(group)?;
         let message = self.atomically(|provider| {
             self.load(provider, group)?
                 .create_message(provider, &self.signer, content)
@@ -843,6 +867,7 @@ impl Device {
                     published = true;
                     continue;
                 }
+                self.renew_leave(connection, group).await?;
                 self.upload_group_info(connection, group).await?;
                 self.deliver_welcome(connection, group).await?;
                 return Ok((received, won));
@@ -917,7 +942,7 @@ impl Device {
     /// a new one, with the same signature key (spec/04 §4.6). What was said meanwhile isn't recovered.
     ///
     /// shortcut: the device doesn't check that its commit beat a competing one for the same epoch. If
-    /// it lost, nothing it reads opens and the next `receive` resyncs again; spec/04 §4.9 asks how to know.
+    /// it lost, nothing it reads opens and the next `receive` resyncs again; spec/04 §4.10 asks how to know.
     async fn resync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
         let row = self.group_row(group)?;
         self.external_join(connection, &row).await.map(drop)
@@ -1062,6 +1087,7 @@ impl Device {
         let id = mls.group_id().as_slice().to_vec();
         mls.delete(provider.storage()).map_err(Error::mls)?;
         self.db.execute("DELETE FROM outer_secrets WHERE group_id = ?", [&id])?;
+        self.db.execute("DELETE FROM leaving WHERE group_id = ?", [&id])?;
         self.db.execute(
             "UPDATE groups SET active = 0, next_rotation_secret = NULL, pending_commit = NULL, \
              pending_welcome = NULL, pending_mailbox = NULL WHERE group_id = ?",
@@ -1133,6 +1159,12 @@ impl Device {
             }
             // A commit that expires would reach some members and not others: it only goes in lasting envelopes.
             ProcessedMessageContent::StagedCommitMessage(_) if ephemeral => Err(Failure::Skip),
+            // A member asks to leave (spec/04 §4.9). It is kept for a member to commit, and nothing else is: the
+            // commits that don't leave must not carry it along.
+            ProcessedMessageContent::ProposalMessage(proposal) if !ephemeral && leaving_leaf(&proposal).is_some() => {
+                mls.store_pending_proposal(provider.storage(), *proposal).map_err(Error::mls)?;
+                Ok(Applied::Skipped)
+            }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if !valid_commit(&mls, sender.user_id, &staged, &aad, external) {
                     return Err(Failure::Skip);
@@ -1191,6 +1223,7 @@ impl Device {
         group: &[u8],
         stage: impl FnOnce(&Self, &Provider<'_>, &mut MlsGroup, &GroupRow) -> Result<Staged, Error>,
     ) -> Result<Vec<Received>, Error> {
+        self.staying(group)?;
         // First settle whatever an earlier run left pending.
         let mut received = self.sync(connection, group).await?.0;
         self.atomically(|provider| {
@@ -1279,7 +1312,7 @@ impl Device {
                 .filter(|(_, c)| wanted.iter().any(|w| (w.user_id, w.device_id) == (c.user_id, c.device_id)))
                 .map(|(i, _)| i)
                 .collect();
-            let builder = mls.commit_builder();
+            let builder = mls.commit_builder().consume_proposal_store(false);
             let builder = if replaced.is_empty() { builder } else { builder.propose_removals(replaced) };
             let bundle = builder
                 .propose_adds(packages)
@@ -1353,6 +1386,7 @@ impl Device {
         mls.set_aad(aad.clone());
         let bundle = mls
             .commit_builder()
+            .consume_proposal_store(false)
             .propose_removals(leaves)
             .load_psks(provider.storage())
             .map_err(Error::mls)?
@@ -1801,6 +1835,125 @@ impl Device {
         }
         self.db.execute("INSERT OR REPLACE INTO settings VALUES ('removals_cursor', ?)", [last as i64])?;
         Ok(())
+    }
+}
+
+/// Leaving a group (spec/04 §4.9).
+impl Device {
+    /// The devices in the group.
+    pub fn members(&self, group: &[u8]) -> Result<Vec<Member>, Error> {
+        Ok(self
+            .view(group)?
+            .members
+            .into_iter()
+            .map(|(_, c)| Member { user_id: c.user_id, device_id: c.device_id })
+            .collect())
+    }
+
+    /// Whether this device asked to leave the group and is waiting for a member to commit it. Until then it is
+    /// still in the group and still reads it, but it sends nothing.
+    pub fn leaving(&self, group: &[u8]) -> Result<bool, Error> {
+        let asked = self.db.query_row("SELECT 1 FROM leaving WHERE group_id = ?", [group], |_| Ok(())).optional()?;
+        Ok(asked.is_some())
+    }
+
+    fn staying(&self, group: &[u8]) -> Result<(), Error> {
+        match self.leaving(group)? {
+            true => Err(Error::Refused("this device is leaving the group")),
+            false => Ok(()),
+        }
+    }
+
+    /// Asks to leave the group. A device can't commit its own removal (RFC 9420, section 12.4), so this takes
+    /// the user's other devices out of the group in a commit of its own and then sends a `Remove` proposal for
+    /// this one, which any other member commits with [`Device::commit_leaves`]. The device is out when that
+    /// commit reaches it: [`Device::receive`] then returns [`Error::Removed`]. If nobody else is in the group,
+    /// the device just forgets it.
+    pub async fn leave_group(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        if self.self_group()?.is_some_and(|own| own == group) {
+            return Err(Error::Refused("a device can't leave its self group"));
+        }
+        self.sync(connection, group).await?;
+        if self.leaving(group)? {
+            return Ok(());
+        }
+        let view = self.view(group)?;
+        if view.members.iter().any(|(i, c)| *i != view.own && c.user_id == self.user_id) {
+            self.remove(connection, group, self.user_id, None).await?;
+        }
+        if self.view(group)?.members.len() == 1 {
+            return self.atomically(|provider| {
+                let mut mls = self.load(provider, group)?;
+                self.leave(provider, &mut mls)
+            });
+        }
+        self.db.execute("INSERT OR REPLACE INTO leaving VALUES (?, -1)", [group])?;
+        self.propose_leave(connection, group).await
+    }
+
+    /// Sends this device's `Remove` proposal for the epoch the group is in.
+    async fn propose_leave(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let (message, epoch) = self.atomically(|provider| {
+            let mut mls = self.load(provider, group)?;
+            let message = mls
+                .leave_group(provider, &self.signer)
+                .map_err(Error::mls)?
+                .tls_serialize_detached()
+                .map_err(Error::mls)?;
+            Ok((message, mls.epoch().as_u64()))
+        })?;
+        self.publish(connection, group, &message).await?;
+        self.db.execute("INSERT OR REPLACE INTO leaving VALUES (?, ?)", params![group, epoch as i64])?;
+        Ok(())
+    }
+
+    /// A proposal only counts in the epoch it was made in: if a commit moved the group on without it, the device
+    /// that is leaving asks again. That is why it keeps reading the group until it is out.
+    async fn renew_leave(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let asked: Option<i64> =
+            self.db.query_row("SELECT epoch FROM leaving WHERE group_id = ?", [group], |r| r.get(0)).optional()?;
+        let Some(asked) = asked else { return Ok(()) };
+        let epoch = self.load(&self.provider(), group)?.epoch().as_u64() as i64;
+        if asked == epoch || self.group_row(group)?.pending_commit.is_some() {
+            return Ok(());
+        }
+        self.propose_leave(connection, group).await
+    }
+
+    /// The devices that asked to leave and that no commit has taken out yet.
+    pub fn pending_leaves(&self, group: &[u8]) -> Result<Vec<Member>, Error> {
+        let mls = self.load(&self.provider(), group)?;
+        let members = devices(&mls);
+        Ok(mls
+            .pending_proposals()
+            .filter_map(leaving_leaf)
+            .filter_map(|leaf| members.iter().find(|(i, _)| *i == leaf))
+            .map(|(_, c)| Member { user_id: c.user_id, device_id: c.device_id })
+            .collect())
+    }
+
+    /// Commits the leaves nobody has committed yet, in one commit, whatever the group's policy says: whoever
+    /// leaves, leaves. It does nothing if there are none. Every member that reads the proposal can do this, and
+    /// only the first commit counts, so an app SHOULD wait a random time (up to a minute) after seeing one, and
+    /// read the queue again, before it calls this (spec/04 §4.9).
+    pub async fn commit_leaves(&mut self, connection: &mut Connection, group: &[u8]) -> Result<Vec<Received>, Error> {
+        self.sync(connection, group).await?;
+        if self.pending_leaves(group)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.change(connection, group, |this, provider, mls, _| {
+            // The proposals in the store are the leaves; nothing else is ever kept there.
+            let bundle = mls
+                .commit_builder()
+                .load_psks(provider.storage())
+                .map_err(Error::mls)?
+                .build(provider.rand(), provider.crypto(), &this.signer, |p| leaving_leaf(p).is_some())
+                .map_err(Error::mls)?
+                .stage_commit(provider)
+                .map_err(Error::mls)?;
+            Self::staged(&bundle, Vec::new(), Vec::new())
+        })
+        .await
     }
 }
 
