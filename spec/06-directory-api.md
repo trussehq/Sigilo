@@ -19,7 +19,7 @@ Idempotent: the same host subject always gets the same `user_id`. The `user_id` 
 `PUT /v0/me/identity` with `{ "identity_key": "<SignaturePublicKey>" }`
 
 - The first call sets the user's identity key.
-- Replacing it needs `"replace": true`. The directory then serves the new key with `"identity_changed_at"`, and contacts' clients show the change as a security warning (01, section 1.2). It is what happens when a user loses every device and the recovery key. **[open]** whether the host must confirm a replacement, for example with a recent login.
+- Replacing it needs `"replace": true`. The directory then serves the new key with `"identity_changed_at"`, and contacts' clients show the change as a security warning (01, section 1.2). It is what happens when a user loses every device and the recovery key. A replacement needs a recent, strong login: the host's JWT MUST have an `auth_time` at most 10 minutes old and an `amr` with a second factor (`mfa` by default; the operator sets the accepted values). Otherwise whoever steals a session could become that user for all their contacts.
 
 ## 6.4 Devices
 
@@ -77,6 +77,5 @@ Sigilo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 over "t.<body>">
 
 ## 6.9 Open questions
 
-1. Host confirmation for replacing an identity key (section 6.3).
-2. Key transparency (architecture, section 17) will make the device list auditable. Until then, a malicious directory can hide a device or a revocation from a contact, though it can't forge one.
-3. Whether `GET /v0/users/{user_id}/devices` should need its own policy action, separate from claiming KeyPackages.
+1. Key transparency (architecture, section 17) will make the device list auditable. Until then, a malicious directory can hide a device or a revocation from a contact, though it can't forge one.
+2. Whether `GET /v0/users/{user_id}/devices` should need its own policy action, separate from claiming KeyPackages.

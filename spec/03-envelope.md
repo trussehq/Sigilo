@@ -26,7 +26,7 @@ enum {
 | `welcome` | None (section 3.3) | A mailbox | 2^8 to 2^24 bytes |
 | `join_request` | The queue's `knock_key` (04, section 4.2) | A queue, with `knock` | 2^12 to 2^16 bytes |
 
-The buckets are powers of two. A sender uses the smallest bucket that fits. Application content above 48 KiB SHOULD go as an attachment, so ordinary messages stay in the small buckets; the larger buckets exist for commits and Welcomes of large groups, where post-quantum keys and ciphertexts add about 1.2 KB per node. A Welcome carries the whole ratchet tree, about 2.6 KB per leaf: it passes 1 MiB at about 400 leaves. **[open]** a maximum group size; commits reach 1 MiB near 850 leaves when most of the tree is blank.
+The buckets are powers of two. A sender uses the smallest bucket that fits. Application content above 48 KiB SHOULD go as an attachment, so ordinary messages stay in the small buckets; the larger buckets exist for commits and Welcomes of large groups, where post-quantum keys and ciphertexts add about 1.2 KB per node. A Welcome carries the whole ratchet tree, about 2.6 KB per leaf: it passes 1 MiB at about 400 leaves. A group has at most the policy's `max_leaves` (04, section 4.3). With 500 leaves, a Welcome is about 1.3 MB and a commit with a mostly blank tree stays under 1 MiB.
 
 ## 3.2 Encrypted envelopes
 

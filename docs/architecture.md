@@ -108,7 +108,7 @@ The SDK derives the media key from the MLS exporter, and the host's SFU (for exa
 
 - **Anonymous tokens** ([Privacy Pass](https://www.rfc-editor.org/rfc/rfc9578.html); the Rust `privacypass` crate exists) pay for creating resources: queues, mailboxes and attachment uploads. Everything else is limited per queue: rate, envelope size, total stored bytes. The delivery service needs no account to apply any of this.
 - **What anonymous tokens don't fix.** One device reads all its queues over one connection, so the set of queues it reads is a stable pseudonym, and the IP address identifies it anyway. Tokens on connections would add little, which is why they cost a resource instead.
-- **Hardened mode (optional).** One connection per queue, through a relay that hides the IP address ([Oblivious HTTP, RFC 9458](https://www.rfc-editor.org/rfc/rfc9458.html), or Tor), with batched polling instead of push. It costs latency, battery and connections. It's for deployments that consider the live operator a threat.
+- **Hardened mode (optional).** One connection per queue, through a relay that hides the IP address ([Oblivious HTTP, RFC 9458](https://www.rfc-editor.org/rfc/rfc9458.html), or Tor), with batched polling instead of push. It costs latency, battery and connections. It's off by default, for deployments that consider the live operator a threat.
 
 ## 14. What still leaks
 
@@ -153,8 +153,7 @@ The SDK derives the media key from the MLS exporter, and the host's SFU (for exa
 2. Deterministic commit validation across SDK versions, with policy semantics versioned in the group context (section 7).
 3. Stability of the PQ ciphersuite code points, and the migration path (MLS ReInit) when the RFC is published.
 4. Stability of the MIMI content format.
-5. Whether the hardened mode should be the default for some deployments (section 13).
-6. Call key rotation: the transition before a sender switches keys (section 11).
+5. Call key rotation: the transition before a sender switches keys (section 11).
 
 ## 19. Security invariants
 

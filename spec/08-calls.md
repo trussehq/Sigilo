@@ -40,6 +40,7 @@ key_index(epoch)         = epoch mod 16
 - v0 uses LiveKit's shared-key mode: every participant encrypts with `media_key(epoch)` under `key_index(epoch)`. This needs a key provider that stores keys by index; LiveKit's `ExternalE2EEKeyProvider` doesn't (every new key replaces the one in slot 0).
 - **Receivers first.** A participant loads the new key as soon as it processes the commit, and starts **encrypting** with it only after a transition delay, so that the others already have it. **[open]** the delay (2 seconds is a starting point), or explicit ready messages as in DAVE. Until a sender switches, someone just removed can still decrypt what it sends.
 - **[open]** Per-sender keys, as DAVE does. They keep two senders from ever sharing a key and IV space. They don't stop one member from impersonating another: every member can derive every sender's key. Only per-frame signatures would.
+- **Changes during a call.** The call screen MUST show when a participant's leaf changes while the call is on: a device replaced, added or removed. A new key is otherwise invisible to the people in the call.
 - Measured with livekit-client 2.18.1 and livekit-server 1.10.1, one publisher and one subscriber, a 500 ms difference between them: with the new key loaded on the receiver first, video stalls at most 60 ms and audio loses nothing; with the sender switching first, video freezes about 3 s and audio about 500 ms per rotation.
 
 ## 8.4 Joining the SFU
@@ -51,4 +52,3 @@ The SFU's access token comes from the host, which then learns who joins which ro
 1. Invitation format (section 8.1).
 2. Per-sender media keys, and whether calls need sender authentication (section 8.3).
 3. The transition delay before a sender switches keys (section 8.3).
-4. Whether the call screen should show that a participant's leaf changed in the middle of a call.

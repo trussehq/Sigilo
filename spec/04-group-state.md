@@ -13,6 +13,7 @@ Values from the private-use range of the MLS Extension Types registry **[open]**
 | `0xF5A3` | `sigilo_policy` | GroupContext | `SigiloPolicy` (section 4.3) |
 | `0xF5A4` | `sigilo_rotation` | GroupInfo, only inside a Welcome | `SigiloRotation` (section 4.4) |
 | `0xF5A5` | `sigilo_profile` | GroupContext, optional | `SigiloProfile` (section 4.3) |
+| `0xF5A6` | `sigilo_last_seen` | LeafNode | `SigiloLastSeen` (section 4.5) |
 
 Every leaf MUST list these in its capabilities, and every group MUST require `sigilo_queue` and `sigilo_policy` with the `required_capabilities` extension.
 
@@ -44,6 +45,7 @@ struct {
   uint8       self_group;            // 1: a self group (01, section 1.5)
   opaque      only_users<V>;         // user_ids, 16 bytes each, sorted; if not empty, no other user can join
   opaque      host_removal_key<V>;   // the directory's (06, section 6.8); empty: the host can't remove anyone
+  uint16      max_leaves;            // 0: no limit; hosts SHOULD use 500 or less (03, section 3.1)
 } SigiloPolicy;
 
 struct {
@@ -87,9 +89,10 @@ Clients process the queue in order. For each envelope that opens to a commit, a 
 A commit is valid if, and only if, all of these hold:
 
 1. It is valid under RFC 9420, section 12.4.
-2. Every leaf it adds or updates passes checks 1 and 2 of 01, section 1.3, and its `identity_key` is the one in the group's other leaves of the same `user_id`, if there are any. Checks 3 and 4 aren't part of validity: they depend on what each client has seen (01, section 1.3).
+2. Every leaf it adds or updates carries `sigilo_last_seen`, passes checks 1 and 2 of 01, section 1.3, and its `identity_key` is the one in the group's other leaves of the same `user_id`, if there are any. Checks 3 and 4 aren't part of validity: they depend on what each client has seen (01, section 1.3).
 3. It respects the policy in force at epoch `n`, before the commit:
    - **Adding a user who isn't in the group:** allowed to `add_members`. With `admins`, the committer's `user_id` must be in `admins`. With `only_users`, only those users.
+   - **Size:** after the commit, the group has at most `max_leaves` leaves, if set.
    - **Adding a device of a user who is already in the group:** allowed if the committer is that same user (own devices add own devices, 01, section 1.7); otherwise as above.
    - **Removing a leaf:** allowed if the committer has the leaf's `user_id` (leaving, or removing one's own device), or if the commit carries a proof for that leaf (below); otherwise allowed to `remove_members`.
    - **Changing `sigilo_policy`, `sigilo_queue` or `sigilo_profile`:** allowed to `change_settings`. Only an admin may change `admins`, and the change can't leave `admins` empty while the group has members. `only_users` can't change.
@@ -115,6 +118,16 @@ struct { RemovalProof proofs<V>; } SigiloCommitData;
 ```
 
 A `revocation` verifies as a `DeviceRevocationTBS` (01, section 1.6) built from the leaf's `user_id` and `device_id` and `at`, under the `identity_key` in the leaf's credential. A `host_removal` verifies as a `HostRemovalTBS` with the leaf's `user_id`, its `device_id` or all zeros, and `at`, under the policy's `host_removal_key`, and the leaf's credential has `issued_at` not after `at`. Both depend only on the commit and the group.
+
+**Unused devices.** Every leaf carries the time its device last updated it:
+
+```
+struct { uint64 at; } SigiloLastSeen;   // seconds since the Unix epoch, by the device's clock
+```
+
+- A device refreshes it with an update commit at least every 7 days while it runs, which also renews its leaf keys.
+- Any member MAY remove a leaf whose `at` is more than 365 days behind its own clock. Receivers accept that removal if `at` is more than 364 days behind theirs: the same one-day bound as below.
+- The removed device's user sees it. If the device comes back, the user's other devices or the recovery key add it again (01, section 1.7; section 4.6).
 
 **The clock.** RFC 9420 has every receiver check the lifetime of each KeyPackage a commit adds against its own clock, and OpenMLS does. The same commit can then be valid for the adder and invalid for a member who processes it days later or whose clock is ahead, and the group splits. Sigilo bounds that instead of removing the check:
 

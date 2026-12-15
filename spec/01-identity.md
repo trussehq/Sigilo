@@ -132,4 +132,3 @@ When a user gets a new device, one of their existing devices adds it to each of 
 2. Registering `sigilo_device` and the extension types of 04 with IANA, or keeping them in the private-use range.
 3. Format of the identity-key transfer to a trusted device (section 1.5).
 4. Propagation of revocations to contacts before key transparency exists (section 1.6).
-5. Whether `issued_at` should be paired with an expiry, so a device that stops refreshing its credential drops out.
