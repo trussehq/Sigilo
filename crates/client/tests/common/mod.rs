@@ -230,9 +230,12 @@ pub async fn token_services(quota: u32) -> TokenServices {
         ISSUER_NAME,
         ORIGIN_NAME,
     ));
-    let delivery = sigilo_server::app_with(pool.clone(), Some(policy.clone()), Some(std::sync::Arc::new(FakeStore)))
-        .await
-        .unwrap();
+    let options = sigilo_server::Options {
+        tokens: Some(policy.clone()),
+        attachments: Some(std::sync::Arc::new(FakeStore)),
+        ..Default::default()
+    };
+    let delivery = sigilo_server::app_with(pool.clone(), options).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, delivery).await.unwrap() });

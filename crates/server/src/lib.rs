@@ -153,25 +153,63 @@ pub struct StoreError;
 /// A token's key ID and nonce.
 type Spend = ([u8; 32], [u8; 32]);
 
+/// What the operator allows (spec/05 §5.9). Every limit is per queue or per mailbox, never per connection or
+/// per client: the service doesn't know who is behind a request.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Envelopes published to one queue per minute, by all its members together.
+    pub queue_envelopes_per_minute: u32,
+    /// Bytes stored in one queue at once.
+    pub queue_bytes: u64,
+    /// Knocks stored in one queue per day.
+    pub knocks_per_day: u32,
+    /// Welcomes posted to one mailbox per hour.
+    pub mailbox_welcomes_per_hour: u32,
+    /// Bytes stored in one mailbox at once.
+    pub mailbox_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            queue_envelopes_per_minute: 300,
+            queue_bytes: 256 << 20,
+            knocks_per_day: 24,
+            mailbox_welcomes_per_hour: 120,
+            mailbox_bytes: 64 << 20,
+        }
+    }
+}
+
+/// How long a knock waits in a queue. Short, so that knocks can't pile up (spec/05 §5.4).
+const KNOCK_RETENTION: u64 = 7 * 86_400;
+
+/// What a delivery service is started with.
+#[derive(Default)]
+pub struct Options {
+    /// With it a queue or a mailbox costs one token (spec/07 §7.4).
+    pub tokens: Option<Arc<TokenPolicy>>,
+    /// With it `CreateAttachment` is answered.
+    pub attachments: Option<Arc<dyn AttachmentStore>>,
+    pub limits: Limits,
+    /// How often expired items are deleted. Ten minutes if not set.
+    pub sweep_every: Option<Duration>,
+}
+
 /// Creates the tables and returns the router. Nothing costs a token: anyone can create queues and mailboxes.
-/// Use [`app_with_tokens`] anywhere that isn't a test.
-///
-/// shortcut: no rate limits or quotas besides the tokens; add them before any deployment.
+/// Use [`app_with`] with a [`TokenPolicy`] anywhere that isn't a test.
 pub async fn app(pool: PgPool) -> Result<Router, sqlx::Error> {
-    app_with_tokens(pool, None).await
+    app_with(pool, Options::default()).await
 }
 
 /// [`app`], and with a [`TokenPolicy`] a queue or a mailbox costs one token (spec/07 §7.4).
 pub async fn app_with_tokens(pool: PgPool, tokens: Option<TokenPolicy>) -> Result<Router, sqlx::Error> {
-    app_with(pool, tokens.map(Arc::new), None).await
+    app_with(pool, Options { tokens: tokens.map(Arc::new), ..Options::default() }).await
 }
 
-/// [`app_with_tokens`], and with an [`AttachmentStore`] it also answers `CreateAttachment`.
-pub async fn app_with(
-    pool: PgPool,
-    tokens: Option<Arc<TokenPolicy>>,
-    attachments: Option<Arc<dyn AttachmentStore>>,
-) -> Result<Router, sqlx::Error> {
+/// The delivery service with everything an operator sets.
+pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Error> {
+    let Options { tokens, attachments, limits, sweep_every } = options;
     sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
     if let Some(policy) = &tokens {
         // When a key retires, its spent set goes with it.
@@ -182,17 +220,21 @@ pub async fn app_with(
     }
     let sweeper = pool.clone();
     tokio::spawn(async move {
-        let mut every = tokio::time::interval(Duration::from_secs(600));
+        let mut every = tokio::time::interval(sweep_every.unwrap_or(Duration::from_secs(600)));
         loop {
             every.tick().await;
-            // Each sweep also records, per queue, the highest sequence number it deleted.
+            // Each sweep also records, per queue, the highest sequence number it deleted, and gives back the
+            // room the deleted items took.
             for (items, owners, key) in
                 [("queue_items", "queues", "queue_id"), ("mailbox_items", "mailboxes", "mailbox_id")]
             {
                 let sql = format!(
-                    "WITH gone AS (DELETE FROM {items} WHERE expires_at <= $1 RETURNING {key}, seq) \
-                     UPDATE {owners} o SET purged_seq = GREATEST(o.purged_seq, g.top) \
-                     FROM (SELECT {key}, max(seq) AS top FROM gone GROUP BY {key}) g WHERE o.{key} = g.{key}"
+                    "WITH gone AS (DELETE FROM {items} WHERE expires_at <= $1 \
+                                   RETURNING {key}, seq, octet_length(envelope) AS size) \
+                     UPDATE {owners} o SET purged_seq = GREATEST(o.purged_seq, g.top), \
+                                           stored_bytes = GREATEST(o.stored_bytes - g.freed, 0) \
+                     FROM (SELECT {key}, max(seq) AS top, sum(size) AS freed FROM gone GROUP BY {key}) g \
+                     WHERE o.{key} = g.{key}"
                 );
                 if sqlx::query(&sql).bind(now() as i64).execute(&sweeper).await.is_err() {
                     eprintln!("retention sweep failed");
@@ -210,7 +252,7 @@ pub async fn app_with(
     });
     let (wake, _) = tokio::sync::broadcast::channel(1024);
     tokio::spawn(listen(pool.clone(), wake.clone()));
-    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens, attachments, wake }))
+    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens, attachments, limits, wake }))
 }
 
 /// What wakes a subscriber.
@@ -248,6 +290,7 @@ struct Shared {
     pool: PgPool,
     tokens: Option<Arc<TokenPolicy>>,
     attachments: Option<Arc<dyn AttachmentStore>>,
+    limits: Limits,
     wake: tokio::sync::broadcast::Sender<Wake>,
 }
 
@@ -515,37 +558,67 @@ async fn create(
     Ok(Vec::new())
 }
 
-/// The sequence number is taken and the envelope stored in one statement, so each
-/// queue has a total order without gaps: the row lock serializes the writers.
+/// How much one append may take of an owner's allowance: `per_window` envelopes in each `window` seconds
+/// (counted in the columns that start with `column`), and `bytes` in all.
+struct Cap {
+    column: &'static str,
+    window: u64,
+    per_window: u32,
+    bytes: u64,
+}
+
+/// The sequence number is taken and the envelope stored in one statement, so each queue has a total order
+/// without gaps: the row lock serializes the writers. The same statement counts the envelope against the
+/// owner's allowance (a fixed window, so up to twice the rate can pass around a boundary), so there is no
+/// gap between checking a limit and using it. `None` if the owner doesn't exist.
 async fn append<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     owner: Owner,
     id: &[u8],
     envelope: &[u8],
     ttl: u64,
+    cap: &Cap,
 ) -> Result<Option<u64>, Status> {
-    let sql = match owner {
-        Owner::Queue => {
-            // The NOTIFY goes out when the transaction commits, and wakes the connections that subscribed.
-            "WITH n AS (UPDATE queues SET last_seq = last_seq + 1 WHERE queue_id = $1 RETURNING last_seq), \
-             i AS (INSERT INTO queue_items SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq) \
-             SELECT seq FROM i WHERE pg_notify('sigilo_queue', encode($1, 'hex'))::text IS NOT NULL"
-        }
-        Owner::Mailbox => {
-            "WITH n AS (UPDATE mailboxes SET last_seq = last_seq + 1 WHERE mailbox_id = $1 RETURNING last_seq) \
-             INSERT INTO mailbox_items SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq"
-        }
+    let (owners, items, key, notify) = match owner {
+        // The NOTIFY goes out when the transaction commits, and wakes the connections that subscribed.
+        Owner::Queue => (
+            "queues",
+            "queue_items",
+            "queue_id",
+            "WHERE pg_notify('sigilo_queue', encode($1, 'hex'))::text IS NOT NULL",
+        ),
+        Owner::Mailbox => ("mailboxes", "mailbox_items", "mailbox_id", ""),
     };
+    let c = cap.column;
+    let sql = format!(
+        "WITH cur AS (SELECT {c}win AS win, {c}win_count AS n, stored_bytes AS bytes FROM {owners} WHERE {key} = $1), \
+         n AS (UPDATE {owners} SET last_seq = last_seq + 1, {c}win = $5, stored_bytes = stored_bytes + $6, \
+                 {c}win_count = CASE WHEN {c}win = $5 THEN {c}win_count + 1 ELSE 1 END \
+               WHERE {key} = $1 AND ({c}win <> $5 OR {c}win_count < $7) AND stored_bytes + $6 <= $8 \
+               RETURNING last_seq), \
+         i AS (INSERT INTO {items} SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq) \
+         SELECT (SELECT seq FROM i {notify}), (SELECT bytes + $6 > $8 FROM cur)"
+    );
     let time = now();
-    let seq: Option<i64> = sqlx::query_scalar(sql)
+    let (seq, over_quota): (Option<i64>, Option<bool>) = sqlx::query_as(&sql)
         .bind(id)
         .bind((time - time % 60) as i64)
         .bind((time + ttl) as i64)
         .bind(envelope)
-        .fetch_optional(executor)
+        .bind((time / cap.window) as i64)
+        .bind(envelope.len() as i64)
+        .bind(i64::from(cap.per_window))
+        .bind(i64::try_from(cap.bytes).unwrap_or(i64::MAX))
+        .fetch_one(executor)
         .await
         .map_err(database)?;
-    Ok(seq.map(|s| s as u64))
+    match (seq, over_quota) {
+        (Some(seq), _) => Ok(Some(seq as u64)),
+        // Nothing was stored, and the owner exists: it was the room or the rate.
+        (None, Some(true)) => Err(Status::QuotaExceeded),
+        (None, Some(false)) => Err(Status::RateLimited),
+        (None, None) => Ok(None),
+    }
 }
 
 /// `after_seq` has to be newer than what the retention has deleted (spec/05 §5.4).
@@ -622,7 +695,14 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
                 0 => QUEUE_RETENTION,
                 t => t.min(QUEUE_RETENTION),
             };
-            let seq = append(pool, Owner::Queue, &r.queue_id, envelope, ttl).await?.ok_or(Status::BadSignature)?;
+            let cap = Cap {
+                column: "",
+                window: 60,
+                per_window: shared.limits.queue_envelopes_per_minute,
+                bytes: shared.limits.queue_bytes,
+            };
+            let seq =
+                append(pool, Owner::Queue, &r.queue_id, envelope, ttl, &cap).await?.ok_or(Status::BadSignature)?;
             Ok(seq.to_be_bytes().to_vec())
         }
         RequestType::PutGroupInfo => {
@@ -670,7 +750,13 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             if inspect(envelope) != Ok(Kind::Welcome) {
                 return Err(Status::EnvelopeRejected);
             }
-            append(pool, Owner::Mailbox, &r.mailbox_id, envelope, MAILBOX_RETENTION)
+            let cap = Cap {
+                column: "",
+                window: 3600,
+                per_window: shared.limits.mailbox_welcomes_per_hour,
+                bytes: shared.limits.mailbox_bytes,
+            };
+            append(pool, Owner::Mailbox, &r.mailbox_id, envelope, MAILBOX_RETENTION, &cap)
                 .await?
                 .ok_or(Status::UnknownMailbox)?;
             Ok(Vec::new())
@@ -685,8 +771,15 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             let mut tx = pool.begin().await.map_err(database)?;
             spend(&mut tx, price).await?;
             // The answer is the same whether the queue exists or not, so a knock can't be used to find IDs
-            // (spec/05 §5.4); the token is spent either way.
-            append(&mut *tx, Owner::Queue, &r.queue_id, envelope, QUEUE_RETENTION).await?;
+            // (spec/05 §5.4); the token is spent either way. For the same reason a knock past the limit is
+            // dropped without saying so. Knocks don't use up the members' allowance of envelopes, and they
+            // aren't held to the queue's room: how many there can be, and how long they stay, bounds them.
+            let cap =
+                Cap { column: "knock_", window: 86_400, per_window: shared.limits.knocks_per_day, bytes: u64::MAX };
+            match append(&mut *tx, Owner::Queue, &r.queue_id, envelope, KNOCK_RETENTION, &cap).await {
+                Ok(_) | Err(Status::RateLimited) => {}
+                Err(status) => return Err(status),
+            }
             tx.commit().await.map_err(database)?;
             Ok(Vec::new())
         }

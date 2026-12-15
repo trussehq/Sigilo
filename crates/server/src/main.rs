@@ -4,19 +4,26 @@
 //! - `SIGILO_TOKEN_KEYS_URL`: where the issuer's keys are listed (`…/v0/token-keys`, on the issuer or on a
 //!   directory that mirrors it), read again every `SIGILO_TOKEN_KEYS_REFRESH` seconds (600);
 //! - `SIGILO_ISSUER_NAME` and `SIGILO_ORIGIN_NAME`: the names that make up the fixed challenge (spec/07 §7.2);
+//! - the limits of spec/05 §5.9, per queue or mailbox: `SIGILO_LIMIT_QUEUE_PER_MINUTE` (300),
+//!   `SIGILO_LIMIT_QUEUE_BYTES` (256 MiB), `SIGILO_LIMIT_KNOCKS_PER_DAY` (24),
+//!   `SIGILO_LIMIT_WELCOMES_PER_HOUR` (120), `SIGILO_LIMIT_MAILBOX_BYTES` (64 MiB);
 //! - `SIGILO_DEV_NO_TOKENS=1` instead of the three above: nothing costs a token. For development only.
 //!
 //! `CreateAttachment` answers `not_found` until an object storage is plugged in (`app_with`).
 
 use std::{sync::Arc, time::Duration};
 
-use sigilo_server::{app_with, fetch_token_keys, keep_token_keys_fresh, TokenPolicy};
+use sigilo_server::{app_with, fetch_token_keys, keep_token_keys_fresh, Options, TokenPolicy};
 use sqlx::postgres::PgPoolOptions;
 
 type Failure = Box<dyn std::error::Error>;
 
 fn env(name: &str) -> Result<String, Failure> {
     std::env::var(name).map_err(|_| format!("{name} isn't set").into())
+}
+
+fn number(name: &str, default: u64) -> Result<u64, Failure> {
+    std::env::var(name).map_or(Ok(default), |v| v.parse().map_err(|_| format!("{name} isn't a number").into()))
 }
 
 #[tokio::main]
@@ -36,7 +43,14 @@ async fn main() -> Result<(), Failure> {
         keep_token_keys_fresh(policy.clone(), pool.clone(), url, Duration::from_secs(every));
         Some(policy)
     };
-    let router = app_with(pool, policy, None).await?;
+    let limits = sigilo_server::Limits {
+        queue_envelopes_per_minute: number("SIGILO_LIMIT_QUEUE_PER_MINUTE", 300)?.try_into()?,
+        queue_bytes: number("SIGILO_LIMIT_QUEUE_BYTES", 256 << 20)?,
+        knocks_per_day: number("SIGILO_LIMIT_KNOCKS_PER_DAY", 24)?.try_into()?,
+        mailbox_welcomes_per_hour: number("SIGILO_LIMIT_WELCOMES_PER_HOUR", 120)?.try_into()?,
+        mailbox_bytes: number("SIGILO_LIMIT_MAILBOX_BYTES", 64 << 20)?,
+    };
+    let router = app_with(pool, Options { tokens: policy, limits, ..Options::default() }).await?;
     let listen = std::env::var("SIGILO_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     // Plain WebSocket: TLS 1.3 is terminated in front of it (spec/05 §5.2).
     axum::serve(tokio::net::TcpListener::bind(&listen).await?, router).await?;

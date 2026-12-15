@@ -48,3 +48,22 @@ CREATE TABLE IF NOT EXISTS attachments (
     size bigint NOT NULL,
     expires_at bigint NOT NULL
 );
+-- What each queue and mailbox has used of its allowance (spec/05 §5.9): the current window and how many
+-- envelopes it has taken, and the bytes stored. A knock has a window of its own.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_name = 'queues' AND column_name = 'stored_bytes') THEN
+        ALTER TABLE queues ADD COLUMN win bigint NOT NULL DEFAULT 0, ADD COLUMN win_count int NOT NULL DEFAULT 0,
+            ADD COLUMN knock_win bigint NOT NULL DEFAULT 0, ADD COLUMN knock_win_count int NOT NULL DEFAULT 0,
+            ADD COLUMN stored_bytes bigint NOT NULL DEFAULT 0;
+        UPDATE queues q SET stored_bytes =
+            COALESCE((SELECT sum(octet_length(envelope)) FROM queue_items WHERE queue_id = q.queue_id), 0);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_name = 'mailboxes' AND column_name = 'stored_bytes') THEN
+        ALTER TABLE mailboxes ADD COLUMN win bigint NOT NULL DEFAULT 0, ADD COLUMN win_count int NOT NULL DEFAULT 0,
+            ADD COLUMN stored_bytes bigint NOT NULL DEFAULT 0;
+        UPDATE mailboxes m SET stored_bytes =
+            COALESCE((SELECT sum(octet_length(envelope)) FROM mailbox_items WHERE mailbox_id = m.mailbox_id), 0);
+    END IF;
+END $$;

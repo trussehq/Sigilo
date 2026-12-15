@@ -58,6 +58,10 @@ pub enum Status {
     /// The device's cursor is older than what the queue keeps (spec/05 §5.4).
     CursorExpired = 9,
     NotFound = 10,
+    /// Too many envelopes in the window (spec/05 §5.9).
+    RateLimited = 11,
+    /// The queue or mailbox has no room left (spec/05 §5.9).
+    QuotaExceeded = 12,
     Internal = 254,
 }
 

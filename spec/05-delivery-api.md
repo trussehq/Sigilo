@@ -107,7 +107,7 @@ struct {
 } Subscribe;                             // signed; Unsubscribe has the same body
 ```
 
-- A `Knock` is stored like any other item, with the queue's retention. The envelope MUST be a `join_request` (`envelope_rejected` otherwise, and the token isn't spent). The server answers `ok` whether or not the queue exists, so it can't be used to find IDs, and the token is spent either way, in the same transaction.
+- A `Knock` is stored like any other item, with the queue's retention. The envelope MUST be a `join_request` (`envelope_rejected` otherwise, and the token isn't spent). The server answers `ok` whether or not the queue exists, so it can't be used to find IDs, and the token is spent either way, in the same transaction. For the same reason a knock past the daily limit is dropped and still answers `ok`. A knock stays 7 days, doesn't count against the members' envelopes per minute or the queue's room, and is bounded by the daily limit instead.
 - `seq` is assigned in the same transaction that stores the envelope: per queue it starts at 1, grows by one and has no gaps. That total order is the only consistency guarantee of the service.
 - `Subscribe` answers `ok`, then sends what is stored after `after_seq` and then pushes new items until `Unsubscribe` or disconnect. A push is a `Response` with `request_id = 0`, `status = ok` and this body, one per item and in `seq` order:
 
@@ -218,7 +218,17 @@ struct {
 ```
 
 - An unsigned request and a signed one fail the same way when the queue or mailbox doesn't exist and when the signature is wrong (`bad_signature`), so the server doesn't reveal which IDs exist.
-- Limits are per queue or mailbox, never per connection or client: envelopes per minute, total stored bytes, `PostWelcome` per hour. The operator sets them.
+- Limits are per queue or mailbox, never per connection or client: the service doesn't know who is behind a request, and a limit per connection would only push people to open more. The operator sets them. The defaults of the reference server are in parentheses.
+
+  | Limit | Applies to | Answer past it |
+  |---|---|---|
+  | envelopes per minute, all members together (300) | `Publish` to a queue | `rate_limited` |
+  | bytes stored at once (256 MiB) | `Publish` to a queue | `quota_exceeded` |
+  | `PostWelcome` per hour (120) | a mailbox | `rate_limited` |
+  | bytes stored at once (64 MiB) | a mailbox | `quota_exceeded` |
+  | `Knock` per day (24) | a queue | none: dropped, answers `ok` |
+
+  A request that is refused takes no sequence number and nothing from the allowance. The rate is counted in fixed windows (a minute, an hour, a day), so around a boundary a queue can take up to twice its rate for a moment. The room comes back when the retention deletes an item. The envelope size is bounded by its bucket (03, section 3.1), and the GroupInfo slot holds one envelope, so neither counts here.
 
 ## 5.10 What the delivery service MUST NOT do
 
