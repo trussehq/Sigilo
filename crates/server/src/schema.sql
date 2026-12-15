@@ -42,3 +42,9 @@ CREATE TABLE IF NOT EXISTS spent_tokens (
     nonce bytea NOT NULL,
     PRIMARY KEY (token_key_id, nonce)
 );
+-- Attachments asked for (spec/05 §5.8): the content lives in the object storage, not here.
+CREATE TABLE IF NOT EXISTS attachments (
+    attachment_id bytea PRIMARY KEY,
+    size bigint NOT NULL,
+    expires_at bigint NOT NULL
+);

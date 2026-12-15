@@ -8,7 +8,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -77,8 +77,8 @@ pub struct Config {
     /// The `aud` the host's JWTs must have.
     pub audience: String,
     pub issuer: Option<String>,
-    /// The host's signing keys. shortcut: given once; OIDC discovery and refresh come later.
-    pub jwks: JwkSet,
+    /// The host's signing keys, which can be refreshed while it runs.
+    pub jwks: sigilo_hostjwt::Jwks,
     /// Shared with the host, for its removals (spec/06 §6.8).
     pub hmac_key: Vec<u8>,
     /// Signs host removals (spec/01 §1.6).
@@ -88,6 +88,10 @@ pub struct Config {
     /// Claims of other users' KeyPackages per requester and hour.
     pub claims_per_hour: i32,
     pub policy: Arc<dyn Policy>,
+    /// The token issuer's base URL. With it, `GET /v0/token-keys` mirrors the issuer's keys to everyone,
+    /// the same list for all and without a login, so the issuer can't give one user a key of their own
+    /// (spec/07 §7.5).
+    pub token_issuer: Option<String>,
 }
 
 impl Config {
@@ -95,12 +99,13 @@ impl Config {
         Self {
             audience,
             issuer: None,
-            jwks,
+            jwks: sigilo_hostjwt::Jwks::new(jwks),
             hmac_key,
             host_removal_key,
             mfa_values: vec!["mfa".into()],
             claims_per_hour: 200,
             policy: Arc::new(AllowAll),
+            token_issuer: None,
         }
     }
 }
@@ -109,7 +114,11 @@ impl Config {
 struct AppState {
     pool: PgPool,
     config: Arc<Config>,
+    mirror: Arc<tokio::sync::Mutex<Option<(Instant, Value)>>>,
 }
+
+/// How long the mirrored list is served before asking the issuer again.
+const MIRROR_TTL: Duration = Duration::from_secs(60);
 
 /// Creates the tables and returns the router.
 pub async fn app(pool: PgPool, config: Config) -> Result<Router, sqlx::Error> {
@@ -127,7 +136,8 @@ pub async fn app(pool: PgPool, config: Config) -> Result<Router, sqlx::Error> {
         .route("/v0/host/removals", post(host_removal))
         .route("/v0/host-removal-key", get(host_removal_key))
         .route("/v0/removals", get(removals))
-        .with_state(AppState { pool, config: Arc::new(config) }))
+        .route("/v0/token-keys", get(token_keys))
+        .with_state(AppState { pool, config: Arc::new(config), mirror: Arc::default() }))
 }
 
 // ---- errors and encodings
@@ -213,7 +223,7 @@ impl std::ops::Deref for Authed {
 
 impl Config {
     fn verify(&self, token: &str) -> Option<Authed> {
-        sigilo_hostjwt::verify(&self.jwks, &self.audience, self.issuer.as_deref(), token).map(Authed)
+        sigilo_hostjwt::verify(&self.jwks.current(), &self.audience, self.issuer.as_deref(), token).map(Authed)
     }
 }
 
@@ -520,6 +530,9 @@ fn check_key_package(device: &DeviceRow, text: &str) -> Api<(i64, i64)> {
         .validate(&crypto, ProtocolVersion::Mls10)
         .map_err(|_| bad("the KeyPackage's signature or lifetime is wrong"))?;
     let leaf = key_package.leaf_node();
+    if !mls::xwing_keys_ok(key_package.hpke_init_key(), leaf.encryption_key()) {
+        return Err(bad("the KeyPackage's keys have the wrong length"));
+    }
     let credential: &Credential = leaf.credential();
     // It must be this device's registered credential, on this device's key (spec/06 §6.5).
     if credential.credential_type() != CredentialType::Other(mls::CREDENTIAL_DEVICE)
@@ -741,6 +754,37 @@ async fn host_removal(State(s): State<AppState>, headers: HeaderMap, body: Bytes
 async fn host_removal_key(State(s): State<AppState>) -> Json<Value> {
     let key = s.config.host_removal_key.verifying_key().to_bytes().to_vec();
     Json(json!({ "host_removal_key": tls_out(&VLBytes::new(key)) }))
+}
+
+/// `GET /v0/token-keys`: the issuer's list, the same for everyone (spec/07 §7.5). No login, so the
+/// directory can't tell who asks; if the issuer is down, the last list it gave is served.
+async fn token_keys(State(s): State<AppState>) -> Api<Json<Value>> {
+    let issuer = s.config.token_issuer.as_ref().ok_or(not_found("this directory doesn't mirror token keys"))?;
+    let mut cached = s.mirror.lock().await;
+    if let Some((_, keys)) = cached.as_ref().filter(|(at, _)| at.elapsed() < MIRROR_TTL) {
+        return Ok(Json(keys.clone()));
+    }
+    let fresh = async {
+        let response = reqwest::Client::new()
+            .get(format!("{}/v0/token-keys", issuer.trim_end_matches('/')))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        response.json::<Value>().await.ok().filter(|v| v["keys"].is_array())
+    }
+    .await;
+    match (fresh, cached.as_ref()) {
+        (Some(keys), _) => {
+            *cached = Some((Instant::now(), keys.clone()));
+            Ok(Json(keys))
+        }
+        (None, Some((_, stale))) => Ok(Json(stale.clone())),
+        (None, None) => Err(ApiError(StatusCode::BAD_GATEWAY, "the token issuer doesn't answer")),
+    }
 }
 
 #[derive(Deserialize)]

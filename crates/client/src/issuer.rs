@@ -19,6 +19,8 @@ pub struct IssuerKeyInfo {
 pub struct Issuer {
     http: reqwest::Client,
     base: String,
+    /// Where `keys()` reads the list from: the issuer itself, or a mirror every user sees alike (spec/07 §7.5).
+    key_source: String,
     token: String,
     challenge_digest: [u8; 32],
 }
@@ -30,9 +32,17 @@ impl Issuer {
         Self {
             http: reqwest::Client::new(),
             base: base_url.trim_end_matches('/').into(),
+            key_source: base_url.trim_end_matches('/').into(),
             token: host_token.into(),
             challenge_digest: challenge_digest(issuer_name, origin_name),
         }
+    }
+
+    /// Reads the keys from the directory's mirror (`GET /v0/token-keys` there) instead of from the issuer. The
+    /// mirror gives everyone the same list, so tokens the issuer signs with another key won't unblind.
+    pub fn with_key_source(mut self, url: &str) -> Self {
+        self.key_source = url.trim_end_matches('/').into();
+        self
     }
 
     /// The host's JWT expires: give it the new one.
@@ -58,7 +68,7 @@ impl Issuer {
 
     /// The keys whose tokens are still good (`GET /v0/token-keys`). The client only ever uses keys it got here.
     pub async fn keys(&self) -> Result<Vec<IssuerKeyInfo>, Error> {
-        let answer = self.send(self.http.get(format!("{}/v0/token-keys", self.base))).await?;
+        let answer = self.send(self.http.get(format!("{}/v0/token-keys", self.key_source))).await?;
         answer["keys"]
             .as_array()
             .ok_or_else(|| Error::transport("no keys"))?

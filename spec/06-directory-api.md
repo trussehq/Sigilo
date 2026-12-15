@@ -37,6 +37,7 @@ The directory can store a forged credential only if it forges an Ed25519 signatu
 `PUT /v0/me/devices/{device_id}/key-packages` with `{ "one_time": ["<KeyPackage>", ...], "last_resort": "<KeyPackage>" }`
 
 - Each KeyPackage MUST carry the device's registered credential and a `sigilo_mailbox` extension (04, section 4.2). The directory checks the KeyPackage's signature and that its credential matches a registered, non-revoked device of the caller.
+- The `init_key` and the leaf's `encryption_key` MUST be X-Wing public keys of exactly 1216 bytes. The directory refuses any other length, and a client refuses such a KeyPackage before it adds anyone with it: the HPKE library used in v0 panics on a shorter key, so one hostile KeyPackage could otherwise crash whoever encrypts to it.
 - A new `last_resort` replaces the previous one. One-time KeyPackages add to the stock.
 - `GET /v0/me/devices/{device_id}/key-packages/count` tells the device how many one-time KeyPackages are left, so it refills before they run out.
 
@@ -66,6 +67,7 @@ Sigilo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 over "t.<body>">
 
 - The HMAC key is shared between the directory and the host. The host MUST reject a signature older than 5 minutes.
 - If the webhook doesn't answer within the configured timeout, the directory denies.
+- The same webhook answers `issue_tokens` for the token issuer (07, section 7.3), which signs the request the same way and sends no `target`.
 - The host only ever sees its own subjects. It never sees `user_id`s, devices or keys.
 
 ## 6.8 Host removals
@@ -80,3 +82,7 @@ Sigilo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 over "t.<body>">
 1. Key transparency (architecture, section 17) will make the device list auditable. Until then, a malicious directory can hide a device or a revocation from a contact, though it can't forge one.
 2. Whether `GET /v0/users/{user_id}/devices` should need its own policy action, separate from claiming KeyPackages.
 3. A credential with `issued_at` far in the future escapes a host removal (section 6.8). The directory bounds it; a group can't, because commit validity can't depend on a clock (04, section 4.5).
+
+## 6.10 Token keys
+
+`GET /v0/token-keys` is there only if the directory is configured with the token issuer's URL. It returns the issuer's own `GET /v0/token-keys` answer (07, section 7.3), cached for a minute, to anyone and without a login, so every client sees the same list (07, section 7.5). If the issuer doesn't answer, it serves the last list it got.

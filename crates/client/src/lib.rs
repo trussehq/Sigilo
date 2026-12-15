@@ -19,6 +19,14 @@ pub use connection::Connection;
 pub use directory::{Contact, Directory, HostRemoval, Listed};
 use ed25519_dalek::SigningKey;
 pub use issuer::{Issuer, IssuerKeyInfo};
+
+/// Room for an attachment in the object storage (spec/05 §5.8).
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub id: [u8; 16],
+    pub upload_url: String,
+    pub download_url: String,
+}
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -467,6 +475,49 @@ impl Device {
         self.settle(token, connection.request(RequestType::CreateMailbox, &request, None).await)?;
         self.db.execute("INSERT INTO mailboxes (mailbox_id, seed) VALUES (?, ?)", params![id, seed])?;
         Ok(id)
+    }
+
+    /// Knocks on a group's queue with a `join_request` envelope that someone outside the group sealed
+    /// (spec/05 §5.4). It costs a token, and the answer is `Ok` whether or not the queue exists.
+    pub async fn knock(
+        &mut self,
+        connection: &mut Connection,
+        queue_id: [u8; 16],
+        join_request: &[u8],
+    ) -> Result<(), Error> {
+        let token = self.next_token()?;
+        let request = frames::Knock {
+            token: VLBytes::new(token.clone().unwrap_or_default()),
+            queue_id,
+            envelope: VLBytes::new(join_request.to_vec()),
+        };
+        self.settle(token, connection.request(RequestType::Knock, &request, None).await)?;
+        Ok(())
+    }
+
+    /// Asks for room in the object storage for an attachment of `size` bytes, padded to a power of two
+    /// (spec/05 §5.8). It costs a token. The caller uploads the encrypted content to `upload_url`.
+    pub async fn create_attachment(
+        &mut self,
+        connection: &mut Connection,
+        size: u64,
+        expires_in: u32,
+    ) -> Result<Attachment, Error> {
+        if !size.is_power_of_two() {
+            return Err(Error::Refused("an attachment is padded to a power of two"));
+        }
+        let id: [u8; 16] = rand::random();
+        let token = self.next_token()?;
+        let request = frames::CreateAttachment {
+            token: VLBytes::new(token.clone().unwrap_or_default()),
+            attachment_id: id,
+            size,
+            expires_in,
+        };
+        let body = self.settle(token, connection.request(RequestType::CreateAttachment, &request, None).await)?;
+        let urls = frames::AttachmentUrls::tls_deserialize_exact(body).map_err(Error::transport)?;
+        let text = |bytes: &VLBytes| String::from_utf8(bytes.as_slice().to_vec()).map_err(Error::transport);
+        Ok(Attachment { id, upload_url: text(&urls.upload_url)?, download_url: text(&urls.download_url)? })
     }
 
     /// A KeyPackage with the lifetime of spec/04 §4.5, for others to add this device.
@@ -1048,6 +1099,9 @@ impl Device {
                 .validate(&self.crypto, ProtocolVersion::Mls10)
                 .map_err(Error::mls)?;
             let leaf = key_package.leaf_node();
+            if !mls::xwing_keys_ok(key_package.hpke_init_key(), leaf.encryption_key()) {
+                return Err(Error::Refused("the KeyPackage's keys have the wrong length"));
+            }
             self.accept(leaf.credential(), leaf.signature_key().as_slice())?;
             let lifetime = key_package.life_time();
             if lifetime.not_before() > now() - DAY || lifetime.not_after() < now() + 31 * DAY {

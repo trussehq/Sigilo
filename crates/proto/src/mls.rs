@@ -14,6 +14,22 @@ pub const EXT_LAST_SEEN: u16 = 0xF5A6;
 
 pub const DEFAULT_MAX_LEAVES: u16 = 500;
 
+/// Length of an X-Wing public key: ML-KEM-768 (1184) + X25519 (32).
+pub const XWING_PUBLIC_KEY_LEN: usize = 1216;
+
+/// libcrux-kem 0.0.9 panics (RUSTSEC-2026-0330/0331) when it encapsulates to a shorter X-Wing key, so a
+/// KeyPackage whose keys have the wrong length is refused before anyone encrypts to it (spec/06 §6.5).
+pub fn xwing_keys_ok(init_key: &impl Serialize, encryption_key: &impl Serialize) -> bool {
+    // OpenMLS keeps the key bytes private, but both keys serialize as a length-prefixed byte string.
+    let right = |key: &dyn Fn() -> Result<Vec<u8>, tls_codec::Error>| {
+        key()
+            .ok()
+            .and_then(|b| <VLBytes as tls_codec::Deserialize>::tls_deserialize_exact(b).ok())
+            .is_some_and(|b| b.as_slice().len() == XWING_PUBLIC_KEY_LEN)
+    };
+    right(&|| init_key.tls_serialize_detached()) && right(&|| encryption_key.tls_serialize_detached())
+}
+
 #[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
 pub struct DeviceCredential {
     pub user_id: [u8; 16],
@@ -377,5 +393,15 @@ mod tests {
         assert!(!RemovalProof::host_removal(&host, 3, [7; 16], [0; 16], 99).verify(&leaf, &host_key));
         assert!(!RemovalProof::host_removal(&identity, 3, [7; 16], [0; 16], 200).verify(&leaf, &host_key));
         assert!(!RemovalProof::host_removal(&host, 3, [7; 16], [0; 16], 200).verify(&leaf, &[]));
+    }
+
+    #[test]
+    fn only_full_length_xwing_keys_pass() {
+        let key = |n: usize| VLBytes::new(vec![1; n]);
+        assert!(xwing_keys_ok(&key(1216), &key(1216)));
+        for wrong in [0, 1, 1183, 1215, 1217, 2000] {
+            assert!(!xwing_keys_ok(&key(wrong), &key(1216)));
+            assert!(!xwing_keys_ok(&key(1216), &key(wrong)));
+        }
     }
 }

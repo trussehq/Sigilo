@@ -107,7 +107,7 @@ struct {
 } Subscribe;                             // signed; Unsubscribe has the same body
 ```
 
-- A `Knock` is stored like any other item. The server answers `ok` whether or not the queue exists, so it can't be used to find IDs.
+- A `Knock` is stored like any other item, with the queue's retention. The envelope MUST be a `join_request` (`envelope_rejected` otherwise, and the token isn't spent). The server answers `ok` whether or not the queue exists, so it can't be used to find IDs, and the token is spent either way, in the same transaction.
 - `seq` is assigned in the same transaction that stores the envelope: per queue it starts at 1, grows by one and has no gaps. That total order is the only consistency guarantee of the service.
 - `Subscribe` first sends what is stored after `after_seq` and then pushes new items as `QueueItem` frames until `Unsubscribe` or disconnect.
 - **Retention.** An envelope is deleted when its age passes the queue's retention (30 days by default, set by the operator) or its `expires_in`, whichever is first. `ephemeral` envelopes are kept at most `ephemeral_ttl` (60 seconds by default) and only pushed to subscribers; `Fetch` doesn't return them after that.
@@ -183,8 +183,10 @@ struct {
   uint64 size;              // padded size, a power of two
   uint32 expires_in;
 } CreateAttachment;
-// response: an upload URL and a download URL, both pre-signed for the object storage
+// response: opaque upload_url<V>; opaque download_url<V>;   both pre-signed for the object storage
 ```
+
+`size` is a power of two from 2^10 to 2^30 (`malformed` otherwise). `expires_in` is capped at 30 days and 0 means 30 days. The delivery service records the ID and when it expires, and hands out the two URLs; it never sees the content. The token is spent in the same transaction that records the ID, and a taken ID is `id_taken`. The object storage is the operator's: a service started without one answers `not_found`.
 
 The content is encrypted by the client with a fresh key sent inside the group's message, and padded to a power of two. The format of that encryption is outside v0.
 

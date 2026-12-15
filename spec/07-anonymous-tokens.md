@@ -68,14 +68,16 @@ Blind signatures hide which issuance produced which token. The rest is up to how
 
 - **Timing.** Clients fetch tokens in batches and spend them later, never right after fetching. Otherwise "user X asked for a token at 10:02 and a queue was created at 10:02" links them. The SDK keeps a token in its wallet for an hour (configurable) before it spends it, and tells the application with `NoToken` when the delivery service wants a token and the wallet has none old enough, so the application fetches them well ahead of need, when the user signs in or in the background.
 - **Network address.** If the same IP address talks to both services, an operator who runs both can match them. The hardened mode (architecture, section 13) goes through a relay.
-- **Key consistency.** An issuer could give each user a different key and recognize them when they spend. Clients MUST check that the key they were given is one published at `/v0/token-keys`, and SHOULD check that the published set is the same for everyone **[open]** how: RFC 9576 suggests a consistency service or a key published in a transparency log.
+- **Key consistency.** An issuer could give each user a different key and recognize them when they spend. Clients MUST check that the key they were given is one published at `/v0/token-keys`. To check that the set is the same for everyone, the directory mirrors it (06, section 6.10): it asks the issuer for the list without a login, so it can't tell the users apart, and serves the same list to everybody. A client reads the keys from the directory, not from the issuer, and a token the issuer signs with any other key doesn't unblind. This keeps the issuer from singling out one user while the directory serves everyone alike. It doesn't help if the issuer and the directory agree to deceive one user, and in a normal deployment the host runs both; that needs a party that neither controls (RFC 9576 suggests a consistency service or a key published in a transparency log) **[open]**.
 
 ## 7.6 Not here yet
 
-Creating an attachment, knocking on a queue and creating a backup box cost a token in this spec, but the delivery service doesn't have those requests yet. The `issue_tokens` policy of the host (06, section 6.7) isn't wired in: the quota comes from the configuration. Neither the issuer nor the delivery service has a binary yet: both are libraries that a host starts, and the delivery service gets the issuer's public keys from the application that starts it.
+Creating a backup box costs a token in this spec, but the delivery service doesn't have that request yet (09). The delivery service has no object storage of its own to sign attachment URLs with: it takes one behind the `AttachmentStore` interface, and the programs start without it, so `CreateAttachment` answers `not_found` until an operator plugs one in.
+
+The services read what changes while they run. The delivery service reads the issuer's keys (or the directory's mirror of them) again every ten minutes and, when one retires, stops accepting it and deletes its spent set. The issuer and the directory read the host's signing keys again at the same pace, found through the host's OIDC discovery or a given URL. A JWT signed with a key that appeared since the last read is refused until the next one.
 
 ## 7.7 Open questions
 
-1. Key consistency (section 7.5).
+1. Key consistency against an issuer and a directory that agree to deceive a user (section 7.5).
 2. Batched issuance with one request per batch, which a draft of the IETF Privacy Pass group defines, instead of one `TokenRequest` per token.
 3. Rate-limited issuance, from a draft of the same group, if per-user quotas must hold across several issuers.

@@ -39,7 +39,7 @@ pub struct Config {
     /// The `aud` the host's JWTs must have.
     pub audience: String,
     pub issuer: Option<String>,
-    pub jwks: JwkSet,
+    pub jwks: sigilo_hostjwt::Jwks,
     /// The keys it signs with. A new one is published before the old one retires, so tokens don't run out.
     pub keys: Vec<KeyEntry>,
     /// Tokens per host subject and period.
@@ -53,7 +53,15 @@ pub struct Config {
 
 impl Config {
     pub fn new(audience: String, jwks: JwkSet, keys: Vec<KeyEntry>) -> Self {
-        Self { audience, issuer: None, jwks, keys, quota: 64, period: 86_400, policy: None }
+        Self {
+            audience,
+            issuer: None,
+            jwks: sigilo_hostjwt::Jwks::new(jwks),
+            keys,
+            quota: 64,
+            period: 86_400,
+            policy: None,
+        }
     }
 }
 
@@ -101,7 +109,7 @@ impl FromRequestParts<AppState> for Caller {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(ApiError(StatusCode::UNAUTHORIZED, "no token"))?;
         let config = &state.config;
-        sigilo_hostjwt::verify(&config.jwks, &config.audience, config.issuer.as_deref(), token)
+        sigilo_hostjwt::verify(&config.jwks.current(), &config.audience, config.issuer.as_deref(), token)
             .map(Caller)
             .ok_or(ApiError(StatusCode::UNAUTHORIZED, "invalid token"))
     }

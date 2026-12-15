@@ -4,7 +4,7 @@
 //! every output (spec/05 §5.10).
 
 use std::{
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,6 +31,11 @@ const QUEUE_RETENTION: u64 = 30 * 86_400;
 const MAILBOX_RETENTION: u64 = 180 * 86_400;
 const ROTATION_GRACE: u64 = 600;
 const MAX_ITEMS: u16 = 100;
+/// Attachments are padded to a power of two (spec/05 §5.8): from 1 KiB to 1 GiB, which is also the most a
+/// user keeps in total.
+const MIN_ATTACHMENT: u64 = 1 << 10;
+const MAX_ATTACHMENT: u64 = 1 << 30;
+const ATTACHMENT_RETENTION: u64 = 30 * 86_400;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs()
@@ -39,26 +44,110 @@ fn now() -> u64 {
 /// What the delivery service needs to check anonymous tokens (spec/07 §7.4): the issuer's public keys, current
 /// and previous, and the digest of the fixed challenge. It shares nothing else with the issuer.
 pub struct TokenPolicy {
-    pub keys: Vec<TokenKey>,
-    pub challenge_digest: [u8; 32],
+    keys: RwLock<Vec<TokenKey>>,
+    challenge_digest: [u8; 32],
 }
 
 impl TokenPolicy {
     pub fn new(keys: Vec<TokenKey>, issuer_name: &str, origin_name: &str) -> Self {
-        Self { keys, challenge_digest: challenge_digest(issuer_name, origin_name) }
+        Self { keys: RwLock::new(keys), challenge_digest: challenge_digest(issuer_name, origin_name) }
+    }
+
+    fn key_ids(&self) -> Vec<Vec<u8>> {
+        self.keys.read().expect("nobody panics holding the lock").iter().map(|k| k.key_id().to_vec()).collect()
+    }
+
+    /// The issuer's keys changed: a key that retired stops being accepted and its spent set is deleted
+    /// (spec/07 §7.4). An empty list is refused, so a bad answer can't switch every token off.
+    pub async fn set_keys(&self, pool: &PgPool, keys: Vec<TokenKey>) -> Result<(), sqlx::Error> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        *self.keys.write().expect("nobody panics holding the lock") = keys;
+        sqlx::query("DELETE FROM spent_tokens WHERE token_key_id <> ALL($1)")
+            .bind(self.key_ids())
+            .execute(pool)
+            .await?;
+        Ok(())
     }
 
     /// The token's key and nonce, if it's a valid token for this service. It says nothing about whether the
     /// nonce is already spent.
     fn check(&self, bytes: &[u8]) -> Result<([u8; 32], [u8; 32]), Status> {
         let token = Token::from_bytes(bytes).ok_or(Status::BadToken)?;
-        let key = self.keys.iter().find(|k| k.key_id() == token.token_key_id).ok_or(Status::BadToken)?;
+        let keys = self.keys.read().expect("nobody panics holding the lock");
+        let key = keys.iter().find(|k| k.key_id() == token.token_key_id).ok_or(Status::BadToken)?;
         if token.challenge_digest != self.challenge_digest || !key.verify(&token) {
             return Err(Status::BadToken);
         }
         Ok((token.token_key_id, token.nonce))
     }
 }
+
+/// The issuer's keys as `GET /v0/token-keys` lists them, from `url` (the issuer's, or a directory that mirrors them).
+/// A key whose ID isn't the one its bytes give is refused (spec/07 §7.3).
+pub async fn fetch_token_keys(url: &str) -> Result<Vec<TokenKey>, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let answer: serde_json::Value =
+        client.get(url).send().await.map_err(|e| e.to_string())?.json().await.map_err(|e| e.to_string())?;
+    let now = now();
+    let mut keys = Vec::new();
+    for listed in answer["keys"].as_array().ok_or("no keys")? {
+        let spki = B64.decode(listed["public_key"].as_str().unwrap_or_default()).map_err(|e| e.to_string())?;
+        let key = TokenKey::from_spki(&spki).map_err(|e| e.0.to_string())?;
+        if B64.encode(key.key_id()) != listed["token_key_id"].as_str().unwrap_or_default() {
+            return Err("a key's ID isn't the one its bytes give".into());
+        }
+        // The list already leaves out keys that retired; one that isn't valid yet is accepted early.
+        if listed["not_after"].as_u64().is_some_and(|t| t >= now) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
+/// Reads the issuer's keys again every `every`, so a new key is accepted before it signs and an old one stops.
+pub fn keep_token_keys_fresh(policy: Arc<TokenPolicy>, pool: PgPool, url: String, every: Duration) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            match fetch_token_keys(&url).await {
+                Ok(keys) => {
+                    if policy.set_keys(&pool, keys).await.is_err() {
+                        eprintln!("the issuer's keys couldn't be stored");
+                    }
+                }
+                Err(_) => eprintln!("the issuer's keys couldn't be refreshed"),
+            }
+        }
+    });
+}
+
+/// Where attachments live (spec/05 §5.8): the object storage the operator runs. The delivery service only
+/// hands out the two pre-signed URLs and never sees the content.
+///
+/// shortcut: there is no implementation for a real S3-compatible store yet, only what the tests use. The
+/// object's expiry is up to the store's own lifecycle rule; this service forgets the row at `expires_in`.
+pub trait AttachmentStore: Send + Sync {
+    /// The upload and the download URL of an object of `size` bytes that is good for `expires_in` seconds.
+    fn urls(&self, attachment_id: &[u8; 16], size: u64, expires_in: u32) -> Result<Links, StoreError>;
+}
+
+/// The two pre-signed URLs of an attachment.
+pub struct Links {
+    pub upload: String,
+    pub download: String,
+}
+
+/// The object storage couldn't sign the URLs.
+#[derive(Debug)]
+pub struct StoreError;
+
+/// A token's key ID and nonce.
+type Spend = ([u8; 32], [u8; 32]);
 
 /// Creates the tables and returns the router. Nothing costs a token: anyone can create queues and mailboxes.
 /// Use [`app_with_tokens`] anywhere that isn't a test.
@@ -70,13 +159,23 @@ pub async fn app(pool: PgPool) -> Result<Router, sqlx::Error> {
 
 /// [`app`], and with a [`TokenPolicy`] a queue or a mailbox costs one token (spec/07 §7.4).
 pub async fn app_with_tokens(pool: PgPool, tokens: Option<TokenPolicy>) -> Result<Router, sqlx::Error> {
+    app_with(pool, tokens.map(Arc::new), None).await
+}
+
+/// [`app_with_tokens`], and with an [`AttachmentStore`] it also answers `CreateAttachment`.
+pub async fn app_with(
+    pool: PgPool,
+    tokens: Option<Arc<TokenPolicy>>,
+    attachments: Option<Arc<dyn AttachmentStore>>,
+) -> Result<Router, sqlx::Error> {
     sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
     if let Some(policy) = &tokens {
         // When a key retires, its spent set goes with it.
-        let ids: Vec<Vec<u8>> = policy.keys.iter().map(|k| k.key_id().to_vec()).collect();
-        sqlx::query("DELETE FROM spent_tokens WHERE token_key_id <> ALL($1)").bind(ids).execute(&pool).await?;
+        sqlx::query("DELETE FROM spent_tokens WHERE token_key_id <> ALL($1)")
+            .bind(policy.key_ids())
+            .execute(&pool)
+            .await?;
     }
-    let tokens = tokens.map(Arc::new);
     let sweeper = pool.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(600));
@@ -95,22 +194,31 @@ pub async fn app_with_tokens(pool: PgPool, tokens: Option<TokenPolicy>) -> Resul
                     eprintln!("retention sweep failed");
                 }
             }
+            if sqlx::query("DELETE FROM attachments WHERE expires_at <= $1")
+                .bind(now() as i64)
+                .execute(&sweeper)
+                .await
+                .is_err()
+            {
+                eprintln!("retention sweep failed");
+            }
         }
     });
-    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens }))
+    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens, attachments }))
 }
 
 #[derive(Clone)]
 struct Shared {
     pool: PgPool,
     tokens: Option<Arc<TokenPolicy>>,
+    attachments: Option<Arc<dyn AttachmentStore>>,
 }
 
-async fn upgrade(ws: WebSocketUpgrade, State(Shared { pool, tokens }): State<Shared>) -> HttpResponse {
-    ws.max_message_size(MAX_FRAME as usize).on_upgrade(move |socket| connection(socket, pool, tokens))
+async fn upgrade(ws: WebSocketUpgrade, State(shared): State<Shared>) -> HttpResponse {
+    ws.max_message_size(MAX_FRAME as usize).on_upgrade(move |socket| connection(socket, shared))
 }
 
-async fn connection(mut socket: WebSocket, pool: PgPool, tokens: Option<Arc<TokenPolicy>>) {
+async fn connection(mut socket: WebSocket, shared: Shared) {
     let nonce: [u8; 32] = rand::random();
     let hello = Hello { version: 0, nonce, max_frame_size: MAX_FRAME };
     if send(&mut socket, &hello).await.is_err() {
@@ -125,7 +233,7 @@ async fn connection(mut socket: WebSocket, pool: PgPool, tokens: Option<Arc<Toke
             break;
         }
         expected += 1;
-        let (status, body) = match handle(&pool, tokens.as_deref(), &nonce, &frame).await {
+        let (status, body) = match handle(&shared, &nonce, &frame).await {
             Ok(body) => (Status::Ok, body),
             Err(status) => (status, Vec::new()),
         };
@@ -220,8 +328,34 @@ async fn rotate(pool: &PgPool, signer: &[u8], request: &RotateQueueKey) -> Resul
     Ok(Vec::new())
 }
 
-/// Makes a queue or a mailbox. With a [`TokenPolicy`] it costs a token, which is marked spent in the same
-/// transaction that makes the resource: a request that fails leaves the token unspent.
+/// What a request pays: with a [`TokenPolicy`] one valid token, which isn't marked spent yet; without one,
+/// nothing, and a token is refused (the delivery service in a test says what it is).
+fn price(tokens: Option<&TokenPolicy>, token: &[u8]) -> Result<Option<Spend>, Status> {
+    match tokens {
+        None if token.is_empty() => Ok(None),
+        None => Err(Status::BadToken),
+        Some(policy) => policy.check(token).map(Some),
+    }
+}
+
+/// Marks the token spent inside `tx`, the transaction that does what it pays for: a request that fails leaves
+/// the token unspent.
+async fn spend(tx: &mut sqlx::PgConnection, price: Option<Spend>) -> Result<(), Status> {
+    let Some((key_id, nonce)) = price else { return Ok(()) };
+    let spent = sqlx::query("INSERT INTO spent_tokens VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(&key_id[..])
+        .bind(&nonce[..])
+        .execute(tx)
+        .await
+        .map_err(database)?;
+    if spent.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(Status::BadToken)
+    }
+}
+
+/// Makes a queue or a mailbox. With a [`TokenPolicy`] it costs a token (spec/07 §7.4).
 async fn create(
     pool: &PgPool,
     tokens: Option<&TokenPolicy>,
@@ -230,11 +364,7 @@ async fn create(
     id: &[u8],
     key: &[u8],
 ) -> Result<Vec<u8>, Status> {
-    let spend = match tokens {
-        None if token.is_empty() => None,
-        None => return Err(Status::BadToken),
-        Some(policy) => Some(policy.check(token)?),
-    };
+    let price = price(tokens, token)?;
     let valid = <[u8; 32]>::try_from(key).is_ok_and(|k| VerifyingKey::from_bytes(&k).is_ok());
     if !valid {
         return Err(Status::Malformed);
@@ -244,17 +374,7 @@ async fn create(
         Owner::Mailbox => "INSERT INTO mailboxes (mailbox_id, auth_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     };
     let mut tx = pool.begin().await.map_err(database)?;
-    if let Some((key_id, nonce)) = spend {
-        let spent = sqlx::query("INSERT INTO spent_tokens VALUES ($1, $2) ON CONFLICT DO NOTHING")
-            .bind(&key_id[..])
-            .bind(&nonce[..])
-            .execute(&mut *tx)
-            .await
-            .map_err(database)?;
-        if spent.rows_affected() != 1 {
-            return Err(Status::BadToken);
-        }
-    }
+    spend(&mut tx, price).await?;
     let done = sqlx::query(sql).bind(id).bind(key).execute(&mut *tx).await.map_err(database)?;
     if done.rows_affected() != 1 {
         return Err(Status::IdTaken);
@@ -265,7 +385,13 @@ async fn create(
 
 /// The sequence number is taken and the envelope stored in one statement, so each
 /// queue has a total order without gaps: the row lock serializes the writers.
-async fn append(pool: &PgPool, owner: Owner, id: &[u8], envelope: &[u8], ttl: u64) -> Result<Option<u64>, Status> {
+async fn append<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    owner: Owner,
+    id: &[u8],
+    envelope: &[u8],
+    ttl: u64,
+) -> Result<Option<u64>, Status> {
     let sql = match owner {
         Owner::Queue => {
             "WITH n AS (UPDATE queues SET last_seq = last_seq + 1 WHERE queue_id = $1 RETURNING last_seq) \
@@ -282,7 +408,7 @@ async fn append(pool: &PgPool, owner: Owner, id: &[u8], envelope: &[u8], ttl: u6
         .bind((time - time % 60) as i64)
         .bind((time + ttl) as i64)
         .bind(envelope)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .map_err(database)?;
     Ok(seq.map(|s| s as u64))
@@ -337,12 +463,8 @@ async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Sta
     Items { items }.tls_serialize_detached().map_err(|_| Status::Internal)
 }
 
-async fn handle(
-    pool: &PgPool,
-    tokens: Option<&TokenPolicy>,
-    nonce: &[u8; 32],
-    frame: &ClientFrame,
-) -> Result<Vec<u8>, Status> {
+async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Result<Vec<u8>, Status> {
+    let (pool, tokens) = (&shared.pool, shared.tokens.as_deref());
     match frame.request_type {
         RequestType::CreateQueue => {
             let r: CreateQueue = parse(frame)?;
@@ -411,6 +533,53 @@ async fn handle(
                 .await?
                 .ok_or(Status::UnknownMailbox)?;
             Ok(Vec::new())
+        }
+        RequestType::Knock => {
+            let r: Knock = parse(frame)?;
+            let envelope = r.envelope.as_slice();
+            if inspect(envelope) != Ok(Kind::JoinRequest) {
+                return Err(Status::EnvelopeRejected);
+            }
+            let price = price(tokens, r.token.as_slice())?;
+            let mut tx = pool.begin().await.map_err(database)?;
+            spend(&mut tx, price).await?;
+            // The answer is the same whether the queue exists or not, so a knock can't be used to find IDs
+            // (spec/05 §5.4); the token is spent either way.
+            append(&mut *tx, Owner::Queue, &r.queue_id, envelope, QUEUE_RETENTION).await?;
+            tx.commit().await.map_err(database)?;
+            Ok(Vec::new())
+        }
+        RequestType::CreateAttachment => {
+            let r: CreateAttachment = parse(frame)?;
+            let store = shared.attachments.as_deref().ok_or(Status::NotFound)?;
+            if !r.size.is_power_of_two() || !(MIN_ATTACHMENT..=MAX_ATTACHMENT).contains(&r.size) {
+                return Err(Status::Malformed);
+            }
+            let ttl = match u64::from(r.expires_in) {
+                0 => ATTACHMENT_RETENTION,
+                t => t.min(ATTACHMENT_RETENTION),
+            };
+            let price = price(tokens, r.token.as_slice())?;
+            let links = store.urls(&r.attachment_id, r.size, ttl as u32).map_err(|StoreError| Status::Internal)?;
+            let mut tx = pool.begin().await.map_err(database)?;
+            spend(&mut tx, price).await?;
+            let made = sqlx::query("INSERT INTO attachments VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
+                .bind(&r.attachment_id[..])
+                .bind(r.size as i64)
+                .bind((now() + ttl) as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(database)?;
+            if made.rows_affected() != 1 {
+                return Err(Status::IdTaken);
+            }
+            tx.commit().await.map_err(database)?;
+            AttachmentUrls {
+                upload_url: VLBytes::new(links.upload.into_bytes()),
+                download_url: VLBytes::new(links.download.into_bytes()),
+            }
+            .tls_serialize_detached()
+            .map_err(|_| Status::Internal)
         }
         RequestType::FetchMailbox => {
             let r: Fetch = parse(frame)?;

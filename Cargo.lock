@@ -3182,6 +3182,7 @@ dependencies = [
  "openmls",
  "openmls_libcrux_crypto",
  "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3200,8 +3201,12 @@ dependencies = [
 name = "sigilo-hostjwt"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "jsonwebtoken",
+ "reqwest",
  "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3239,8 +3244,11 @@ name = "sigilo-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "ed25519-dalek",
  "rand 0.9.5",
+ "reqwest",
+ "serde_json",
  "sigilo-proto",
  "sqlx",
  "tls_codec",

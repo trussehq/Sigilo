@@ -181,6 +181,9 @@ pub struct TokenServices {
     pub delivery: String,
     pub issuer: String,
     pub host: Host,
+    /// What the delivery service accepts, to change while it runs.
+    pub policy: std::sync::Arc<sigilo_server::TokenPolicy>,
+    pub pool: PgPool,
 }
 
 pub const ISSUER_NAME: &str = "issuer.test";
@@ -222,12 +225,18 @@ pub async fn token_services(quota: u32) -> TokenServices {
 
     // The delivery service learns the public keys the way anyone does, from the issuer.
     let keys = sigilo_client::Issuer::new(&issuer, "", ISSUER_NAME, ORIGIN_NAME).keys().await.unwrap();
-    let policy = sigilo_server::TokenPolicy::new(keys.into_iter().map(|k| k.key).collect(), ISSUER_NAME, ORIGIN_NAME);
-    let delivery = sigilo_server::app_with_tokens(pool, Some(policy)).await.unwrap();
+    let policy = std::sync::Arc::new(sigilo_server::TokenPolicy::new(
+        keys.into_iter().map(|k| k.key).collect(),
+        ISSUER_NAME,
+        ORIGIN_NAME,
+    ));
+    let delivery = sigilo_server::app_with(pool.clone(), Some(policy.clone()), Some(std::sync::Arc::new(FakeStore)))
+        .await
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, delivery).await.unwrap() });
-    TokenServices { delivery: url, issuer, host }
+    TokenServices { delivery: url, issuer, host, policy, pool }
 }
 
 /// A host that answers the policy webhook with `decide`, after checking the signature with `key`.
@@ -254,4 +263,38 @@ pub async fn fake_host(
     let url = format!("http://{}/", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     url
+}
+
+/// A directory that mirrors the keys of the issuer at `issuer_url` (spec/07 §7.5); returns its URL.
+pub async fn start_mirror(issuer_url: &str) -> String {
+    let _starting = STARTING.lock().await;
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database).await.unwrap();
+    let host = Host::new();
+    let mut config =
+        sigilo_directory::Config::new("sigilo".into(), host.jwks(), host.hmac_key.clone(), host.removal_key.clone());
+    config.token_issuer = Some(issuer_url.into());
+    let router = sigilo_directory::app(pool, config).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// An object storage that signs nothing: it makes up URLs that say what they were asked for.
+pub struct FakeStore;
+
+impl sigilo_server::AttachmentStore for FakeStore {
+    fn urls(
+        &self,
+        id: &[u8; 16],
+        size: u64,
+        expires_in: u32,
+    ) -> Result<sigilo_server::Links, sigilo_server::StoreError> {
+        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(sigilo_server::Links {
+            upload: format!("https://objects.test/{id}?put&size={size}&ttl={expires_in}"),
+            download: format!("https://objects.test/{id}"),
+        })
+    }
 }

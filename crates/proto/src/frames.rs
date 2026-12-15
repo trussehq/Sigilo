@@ -23,6 +23,8 @@ pub enum RequestType {
     CreateMailbox = 9,
     PostWelcome = 10,
     FetchMailbox = 11,
+    CreateAttachment = 13,
+    Knock = 14,
 }
 
 #[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
@@ -133,4 +135,28 @@ pub struct PutGroupInfo {
 #[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
 pub struct GetGroupInfo {
     pub queue_id: [u8; 16],
+}
+
+/// Not signed: the token pays (spec/05 §5.4). The envelope is a `join_request`.
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Knock {
+    pub token: VLBytes,
+    pub queue_id: [u8; 16],
+    pub envelope: VLBytes,
+}
+
+/// `size` is the padded size, a power of two (spec/05 §5.8).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct CreateAttachment {
+    pub token: VLBytes,
+    pub attachment_id: [u8; 16],
+    pub size: u64,
+    pub expires_in: u32,
+}
+
+/// The answer to `CreateAttachment`: URLs pre-signed for the object storage.
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct AttachmentUrls {
+    pub upload_url: VLBytes,
+    pub download_url: VLBytes,
 }
