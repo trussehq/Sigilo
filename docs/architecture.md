@@ -90,7 +90,7 @@ struct {
 - **Backup.** It holds message history, the user identity key, settings, each device's signature key, ID and credential, and for each group its queue ID, knock key and **rotation secret** (the resync key and the queue's authorization key both come from it, [spec/02](../spec/02-key-derivation.md)). It is encrypted to a public key, chunked, padded and stored in object storage.
 - **The drop box.** The backup is a box that devices can only add to. A **256-bit random recovery key**, shown as words, yields three things: a box ID, an HPKE key pair and a read key. A device that backs up is given only the box ID and the HPKE **public** key. It encrypts every entry to that key and signs it, so a later entry replaces an earlier one and a stranger's is ignored. Listing, reading and deleting need the read key. A shared terminal can therefore back up its history and keys without being able to read the backup, not even its own entries. The backup format and API are outside v0.
 - **MLS secret state is never backed up or restored.** Restoring old epoch secrets could reuse keys and nonces. A restored device always starts with fresh leaves and joins its groups again: by external commit when it takes over a lost device and the backup's rotation secret is still current, otherwise through another member.
-- **Join requests.** A device that can't get back in by itself, because it was its user's only one and was stolen, or the backup is out of date, knocks on the group's queue with a key that removals don't change. A member checks the signature against the identity key it pinned and adds it ([spec/04](../spec/04-group-state.md), section 4.8).
+- **Join requests.** A device that can't get back in by itself, because it was its user's only one and was stolen, or the backup is out of date, knocks on the group's queue with a key that removals don't change. A member's app checks the signature against the identity key it pinned, and the device is added only after the member accepts ([spec/04](../spec/04-group-state.md), section 4.8).
 - **What this costs.** It lets a restored device replace its own leaf ([spec/04](../spec/04-group-state.md), section 4.6). Whoever steals the backup and its recovery key can do the same: act in the group's queue, including rotating its key, and take a device's place without contacts seeing a new key. The replaced device does notice, and warns its user. The same backup already holds the identity key, which can sign any device.
 - **History transfer.** A new device approved by an existing one receives the history directly through the self group (section 5), without the backup.
 - **New members** don't see earlier history, which is the MLS default. A host can let the inviter share the last N days as an encrypted bundle **[open]** whether that belongs in v1.
@@ -171,7 +171,7 @@ Each one becomes an automated test or a CI check:
 9. Every parser that touches network input is fuzzed.
 10. Dependencies only use licenses from the allowlist. Copyleft dependencies would block the commercial license.
 11. A device that was given only the drop box can't decrypt anything in the backup, its own entries included.
-12. A join request is accepted only if it's signed under the identity key the member already pinned.
+12. A join request is accepted only if it's signed under the identity key the member already pinned, and a person accepts it. A client never adds it on its own.
 
 ## 20. Engineering practices
 

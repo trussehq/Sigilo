@@ -122,15 +122,13 @@ struct {
 } JoinRequest;
 ```
 
-It goes to the group's queue as a `join_request` envelope (03) with `knock` (05, section 5.4). A member that may add users under the policy (and remove them, when there are leaves to remove), and processes it, adds the device only if all of these hold, and otherwise ignores it:
+It goes to the group's queue as a `join_request` envelope (03) with `knock` (05, section 5.4). A member that may add users under the policy (and remove them, when there are leaves to remove), and processes it, checks that all of these hold, and otherwise ignores it:
 
 1. The KeyPackage passes 01, section 1.3, with the identity key this client **already pinned** for that `user_id`. Never a key it sees for the first time.
 2. The `user_id` has a leaf in the group, or this client removed the user's last leaf **only because that device was revoked**, not to take the user out of the group.
 3. The `device_id` isn't revoked and, as far as this client knows, was never in the group.
 
-It first removes the leaves named in `revocations` (each signature verifies under the same identity key) in a commit of their own (section 4.5, rule 4), then adds the device, and shows the group that the user added a device. If another member got there first, the device is already in and the request is dropped.
-
-**[open]** whether a member should confirm before adding. Whoever holds a user's recovery key can get a device added this way; the group sees it.
+If they hold, the client shows its user who is asking and which devices the request replaces, and keeps the request until the user answers. **It MUST NOT add a device without that answer**: whoever holds a user's recovery key can send a join request. If the user declines, the request is dropped. If they accept, the client checks again, removes the leaves named in `revocations` (each signature verifies under the same identity key) in a commit of their own (section 4.5, rule 4), then adds the device, and shows the group that the user added a device. If another member got there first, the device is already in and the request is dropped.
 
 ## 4.9 Open questions
 
