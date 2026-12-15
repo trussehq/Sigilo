@@ -5,6 +5,9 @@ CREATE TABLE IF NOT EXISTS queues (
     auth_key bytea NOT NULL,
     last_seq bigint NOT NULL DEFAULT 0
 );
+-- the key before the last rotation, valid for a while (spec/05 §5.6)
+ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_auth_key bytea;
+ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_valid_until bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS queue_items (
     queue_id bytea NOT NULL REFERENCES queues ON DELETE CASCADE,
     seq bigint NOT NULL,

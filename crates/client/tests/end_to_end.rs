@@ -8,6 +8,7 @@ use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use sigilo_client::{Connection, Device, Error, Received, Stored};
 use sigilo_proto::frames::{ClientFrame, Fetch, Hello, Items, RequestType, Response, Status};
+use sigilo_proto::mls::Revocation;
 use sqlx::PgPool;
 use tls_codec::{Deserialize, Serialize, VLBytes};
 use tokio_tungstenite::tungstenite::Message;
@@ -55,9 +56,14 @@ struct Phone {
 
 impl Phone {
     fn new(n: u8) -> (Self, Device) {
+        Self::of(n, &SigningKey::from_bytes(&rand::random()))
+    }
+
+    /// A device of the user `n`, whose identity key is `identity`.
+    fn of(n: u8, identity: &SigningKey) -> (Self, Device) {
         let dir = tempfile::tempdir().unwrap();
         let (path, key, user_id) = (dir.path().join("device.db"), rand::random(), [n; 16]);
-        let device = Device::create(&path, &key, &SigningKey::from_bytes(&rand::random()), user_id).unwrap();
+        let device = Device::create(&path, &key, identity, user_id).unwrap();
         (Self { path, key, user_id, _dir: dir }, device)
     }
 
@@ -202,4 +208,100 @@ async fn a_commit_that_didnt_reach_the_server_is_finished_later() {
     let bobs = bob.join(&mut bc, bob_mailbox).await.unwrap().pop().expect("the Welcome got delivered");
     alice.send(&mut ac, &group, b"hola").await.unwrap();
     assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), [from(pa.user_id, b"hola")]);
+}
+
+/// `member` joins `group`, added by `by`.
+async fn join(
+    (by, by_connection): (&mut Device, &mut Connection),
+    group: &[u8],
+    (member, member_connection): (&mut Device, &mut Connection),
+) -> Vec<u8> {
+    let mailbox = member.create_mailbox(member_connection).await.unwrap();
+    by.add(by_connection, group, &member.key_package(mailbox).unwrap()).await.unwrap();
+    member.join(member_connection, mailbox).await.unwrap().pop().expect("a Welcome")
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_removed_member_is_out_and_the_queue_key_changes() {
+    let (url, pool) = server().await;
+    let (mut ac, mut bc, mut cc) = (
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+    );
+    let ((pa, mut alice), (pb, mut bob), (pc, mut carol)) = (Phone::new(1), Phone::new(2), Phone::new(3));
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    let carols = join((&mut alice, &mut ac), &group, (&mut carol, &mut cc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    carol.send(&mut cc, &carols, b"hola, soy carol").await.unwrap();
+
+    // Bob isn't an admin: the group's rules stop him before he sends anything.
+    assert!(matches!(bob.remove(&mut bc, &bobs, pa.user_id, None).await, Err(Error::Refused(_))));
+
+    let queue = alice.queue_id(&group).unwrap().to_vec();
+    let key = || sqlx::query_scalar::<_, Vec<u8>>("SELECT auth_key FROM queues WHERE queue_id = $1").bind(&queue);
+    let before = key().fetch_one(&pool).await.unwrap();
+    alice.remove(&mut ac, &group, pc.user_id, None).await.unwrap();
+    // Everyone who stays follows: the commit applies and the queue's key is the new one.
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    let after = key().fetch_one(&pool).await.unwrap();
+    assert_ne!(before, after);
+
+    // Carol finds out, and from then on can neither send nor read.
+    assert!(matches!(carol.receive(&mut cc, &carols).await, Err(Error::Removed)));
+    assert!(matches!(carol.send(&mut cc, &carols, b"sigo aca").await, Err(Error::Removed)));
+    assert_eq!(carol.history(&carols).unwrap(), [sent(pc.user_id, b"hola, soy carol")]);
+
+    // The old key stops working when the grace period ends, and the group goes on with the new one.
+    sqlx::query("UPDATE queues SET prev_valid_until = 0 WHERE queue_id = $1")
+        .bind(&queue)
+        .execute(&pool)
+        .await
+        .unwrap();
+    alice.send(&mut ac, &group, b"ya no esta carol").await.unwrap();
+    assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), [from(pa.user_id, b"ya no esta carol")]);
+    bob.send(&mut bc, &bobs, b"cierto").await.unwrap();
+    assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from(pb.user_id, b"cierto")]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_revoked_device_can_be_removed_by_any_member_with_the_revocation() {
+    let (url, _pool) = server().await;
+    let (mut ac, mut bc, mut c1c, mut c2c) = (
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+    );
+    let carol_identity = SigningKey::from_bytes(&rand::random());
+    let ((_pa, mut alice), (_pb, mut bob)) = (Phone::new(1), Phone::new(2));
+    let ((pc, mut carol1), (_pc2, mut carol2)) = (Phone::of(3, &carol_identity), Phone::of(3, &carol_identity));
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    let carols1 = join((&mut alice, &mut ac), &group, (&mut carol1, &mut c1c)).await;
+    let carols2 = join((&mut carol1, &mut c1c), &carols1, (&mut carol2, &mut c2c)).await;
+    for (device, connection, group) in [(&mut alice, &mut ac, &group), (&mut bob, &mut bc, &bobs)] {
+        device.receive(connection, group).await.unwrap();
+    }
+    carol1.receive(&mut c1c, &carols1).await.unwrap();
+
+    // Without a proof, a member who isn't an admin can't remove anybody. A proof signed by someone
+    // else's key doesn't count either.
+    let device = carol2.device_id();
+    assert!(matches!(bob.remove(&mut bc, &bobs, pc.user_id, Some(device)).await, Err(Error::Refused(_))));
+    let forged = Revocation::sign(&SigningKey::from_bytes(&rand::random()), pc.user_id, device, 1);
+    assert!(matches!(bob.remove_revoked(&mut bc, &bobs, &forged).await, Err(Error::Refused(_))));
+
+    // With Carol's own revocation, Bob can. Everyone applies it, and the revoked device is out.
+    let revocation = Revocation::sign(&carol_identity, pc.user_id, device, 1);
+    bob.remove_revoked(&mut bc, &bobs, &revocation).await.unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    carol1.receive(&mut c1c, &carols1).await.unwrap();
+    assert!(matches!(carol2.receive(&mut c2c, &carols2).await, Err(Error::Removed)));
+    carol1.send(&mut c1c, &carols1, b"sigo yo").await.unwrap();
+    assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), [from(pc.user_id, b"sigo yo")]);
 }

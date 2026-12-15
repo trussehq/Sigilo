@@ -115,3 +115,146 @@ pub struct Rotation {
 pub struct LastSeen {
     pub at: u64,
 }
+
+/// spec/01 §1.6: what an identity key signs to revoke one of the user's devices.
+#[derive(TlsSize, TlsSerialize)]
+struct DeviceRevocationTbs {
+    user_id: [u8; 16],
+    device_id: [u8; 16],
+    revoked_at: u64,
+}
+
+/// spec/01 §1.6: what the directory's host removal key signs.
+#[derive(TlsSize, TlsSerialize)]
+struct HostRemovalTbs {
+    user_id: [u8; 16],
+    device_id: [u8; 16],
+    removed_at: u64,
+}
+
+fn tbs(value: &impl Serialize) -> Vec<u8> {
+    value.tls_serialize_detached().expect("in-memory serialization")
+}
+
+/// A device revocation, signed by the user's identity key (spec/04 §4.8's `SignedDeviceRevocation`).
+#[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Revocation {
+    pub user_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub revoked_at: u64,
+    pub signature: VLBytes,
+}
+
+impl Revocation {
+    pub fn sign(identity: &SigningKey, user_id: [u8; 16], device_id: [u8; 16], revoked_at: u64) -> Self {
+        let signature = sign_with_label(
+            identity,
+            "device revocation",
+            &tbs(&DeviceRevocationTbs { user_id, device_id, revoked_at }),
+        );
+        Self { user_id, device_id, revoked_at, signature: VLBytes::new(signature) }
+    }
+}
+
+/// What a removal proof proves (spec/04 §4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+#[repr(u8)]
+pub enum RemovalProofType {
+    Revocation = 1,
+    HostRemoval = 2,
+}
+
+#[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct RemovalProof {
+    /// In the tree before the commit.
+    pub leaf_index: u32,
+    pub kind: RemovalProofType,
+    pub at: u64,
+    pub signature: VLBytes,
+}
+
+/// The `authenticated_data` of a commit that removes leaves with proofs.
+#[derive(Debug, Default, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct CommitData {
+    pub proofs: Vec<RemovalProof>,
+}
+
+impl RemovalProof {
+    pub fn revocation(leaf_index: u32, revocation: &Revocation) -> Self {
+        Self {
+            leaf_index,
+            kind: RemovalProofType::Revocation,
+            at: revocation.revoked_at,
+            signature: revocation.signature.clone(),
+        }
+    }
+
+    /// Whether this proves that `leaf` may go (spec/04 §4.5): it depends only on the proof and the group.
+    #[must_use]
+    pub fn verify(&self, leaf: &DeviceCredential, host_removal_key: &[u8]) -> bool {
+        let (user_id, device_id) = (leaf.user_id, leaf.device_id);
+        match self.kind {
+            RemovalProofType::Revocation => verify_with_label(
+                leaf.identity_key.as_slice(),
+                "device revocation",
+                &tbs(&DeviceRevocationTbs { user_id, device_id, revoked_at: self.at }),
+                self.signature.as_slice(),
+            ),
+            // A removal of every device of the user has an all-zero device ID. It covers only
+            // the devices issued before it, so a user who comes back isn't removed again.
+            RemovalProofType::HostRemoval => {
+                leaf.issued_at <= self.at
+                    && [device_id, [0; 16]].into_iter().any(|device_id| {
+                        let content = tbs(&HostRemovalTbs { user_id, device_id, removed_at: self.at });
+                        verify_with_label(host_removal_key, "host removal", &content, self.signature.as_slice())
+                    })
+            }
+        }
+    }
+
+    /// For tests and for the directory: a host removal signed by `key`.
+    pub fn host_removal(
+        key: &SigningKey,
+        leaf_index: u32,
+        user_id: [u8; 16],
+        device_id: [u8; 16],
+        removed_at: u64,
+    ) -> Self {
+        let content = tbs(&HostRemovalTbs { user_id, device_id, removed_at });
+        Self {
+            leaf_index,
+            kind: RemovalProofType::HostRemoval,
+            at: removed_at,
+            signature: VLBytes::new(sign_with_label(key, "host removal", &content)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proofs_verify_only_for_their_leaf_and_key() {
+        let (identity, host) = (SigningKey::from_bytes(&[1; 32]), SigningKey::from_bytes(&[2; 32]));
+        let leaf = DeviceCredential::issue(&identity, [7; 16], [8; 16], b"signature key", 100);
+        let host_key = host.verifying_key().to_bytes();
+
+        let revocation = Revocation::sign(&identity, [7; 16], [8; 16], 200);
+        let proof = RemovalProof::revocation(3, &revocation);
+        assert!(proof.verify(&leaf, &host_key));
+        let other_device = DeviceCredential::issue(&identity, [7; 16], [9; 16], b"signature key", 100);
+        assert!(!proof.verify(&other_device, &host_key));
+        let other_identity = DeviceCredential::issue(&host, [7; 16], [8; 16], b"signature key", 100);
+        assert!(!proof.verify(&other_identity, &host_key));
+
+        for device in [[8; 16], [0; 16]] {
+            assert!(RemovalProof::host_removal(&host, 3, [7; 16], device, 200).verify(&leaf, &host_key));
+        }
+        assert!(!RemovalProof::host_removal(&host, 3, [7; 16], [9; 16], 200).verify(&leaf, &host_key));
+        // issued after the removal: not covered
+        assert!(!RemovalProof::host_removal(&host, 3, [7; 16], [0; 16], 99).verify(&leaf, &host_key));
+        assert!(!RemovalProof::host_removal(&identity, 3, [7; 16], [0; 16], 200).verify(&leaf, &host_key));
+        assert!(!RemovalProof::host_removal(&host, 3, [7; 16], [0; 16], 200).verify(&leaf, &[]));
+    }
+}

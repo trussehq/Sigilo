@@ -25,6 +25,7 @@ use tls_codec::{Deserialize, Serialize, VLBytes};
 
 const QUEUE_RETENTION: u64 = 30 * 86_400;
 const MAILBOX_RETENTION: u64 = 180 * 86_400;
+const ROTATION_GRACE: u64 = 600;
 const MAX_ITEMS: u16 = 100;
 
 fn now() -> u64 {
@@ -105,19 +106,31 @@ enum Owner {
 }
 
 /// spec/05 §5.3. A missing resource and a wrong signature answer the same.
+/// Returns the key that signed, which may be a queue's previous key still in its grace period.
 async fn authorize(
     pool: &PgPool,
     owner: Owner,
     id: &[u8],
     nonce: &[u8; 32],
     frame: &ClientFrame,
-) -> Result<(), Status> {
-    let sql = match owner {
-        Owner::Queue => "SELECT auth_key FROM queues WHERE queue_id = $1",
-        Owner::Mailbox => "SELECT auth_key FROM mailboxes WHERE mailbox_id = $1",
-    };
-    let key: Vec<u8> =
-        sqlx::query_scalar(sql).bind(id).fetch_optional(pool).await.map_err(database)?.ok_or(Status::BadSignature)?;
+) -> Result<Vec<u8>, Status> {
+    let keys: Option<(Vec<u8>, Option<Vec<u8>>)> = match owner {
+        Owner::Queue => sqlx::query_as(
+            "SELECT auth_key, CASE WHEN prev_valid_until > $2 THEN prev_auth_key END FROM queues WHERE queue_id = $1",
+        )
+        .bind(id)
+        .bind(now() as i64)
+        .fetch_optional(pool)
+        .await,
+        Owner::Mailbox => {
+            sqlx::query_as("SELECT auth_key, NULL::bytea FROM mailboxes WHERE mailbox_id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+        }
+    }
+    .map_err(database)?;
+    let (current, previous) = keys.ok_or(Status::BadSignature)?;
     let tbs = SignedRequestTbs {
         nonce: *nonce,
         request_id: frame.request_id,
@@ -126,11 +139,34 @@ async fn authorize(
     }
     .tls_serialize_detached()
     .map_err(|_| Status::Malformed)?;
-    if verify_with_label(&key, "request", &tbs, frame.signature.as_slice()) {
-        Ok(())
-    } else {
-        Err(Status::BadSignature)
+    [Some(current), previous]
+        .into_iter()
+        .flatten()
+        .find(|key| verify_with_label(key, "request", &tbs, frame.signature.as_slice()))
+        .ok_or(Status::BadSignature)
+}
+
+/// spec/05 §5.6. A rotation to the key already registered changes nothing.
+async fn rotate(pool: &PgPool, signer: &[u8], request: &RotateQueueKey) -> Result<Vec<u8>, Status> {
+    let new_key = request.tbs.new_auth_public_key.as_slice();
+    if !<[u8; 32]>::try_from(new_key).is_ok_and(|k| VerifyingKey::from_bytes(&k).is_ok()) {
+        return Err(Status::Malformed);
     }
+    let content = request.tbs.tls_serialize_detached().map_err(|_| Status::Malformed)?;
+    if !verify_with_label(signer, "queue key rotation", &content, request.rotation_signature.as_slice()) {
+        return Err(Status::BadSignature);
+    }
+    sqlx::query(
+        "UPDATE queues SET prev_auth_key = auth_key, prev_valid_until = $3, auth_key = $2 \
+         WHERE queue_id = $1 AND auth_key <> $2",
+    )
+    .bind(&request.tbs.queue_id[..])
+    .bind(new_key)
+    .bind((now() + ROTATION_GRACE) as i64)
+    .execute(pool)
+    .await
+    .map_err(database)?;
+    Ok(Vec::new())
 }
 
 async fn create(pool: &PgPool, owner: Owner, token: &[u8], id: &[u8], key: &[u8]) -> Result<Vec<u8>, Status> {
@@ -228,6 +264,11 @@ async fn handle(pool: &PgPool, nonce: &[u8; 32], frame: &ClientFrame) -> Result<
             };
             let seq = append(pool, Owner::Queue, &r.queue_id, envelope, ttl).await?.ok_or(Status::BadSignature)?;
             Ok(seq.to_be_bytes().to_vec())
+        }
+        RequestType::RotateQueueKey => {
+            let r: RotateQueueKey = parse(frame)?;
+            let signer = authorize(pool, Owner::Queue, &r.tbs.queue_id, nonce, frame).await?;
+            rotate(pool, &signer, &r).await
         }
         RequestType::Fetch => {
             let r: Fetch = parse(frame)?;

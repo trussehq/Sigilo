@@ -71,6 +71,10 @@ CREATE TABLE IF NOT EXISTS groups (
     group_id BLOB PRIMARY KEY,
     queue_id BLOB NOT NULL, knock_key BLOB NOT NULL, rotation_secret BLOB NOT NULL,
     cursor INTEGER NOT NULL DEFAULT 0,
+    -- the rotation secret of an epoch whose queue key isn't registered yet (spec/04 §4.4)
+    next_rotation_secret BLOB,
+    -- 0 once this device is out of the group
+    active INTEGER NOT NULL DEFAULT 1,
     -- a commit of ours, staged and not yet seen back in the queue
     pending_commit BLOB,
     -- the Welcome of a commit that won, and the mailbox it goes to

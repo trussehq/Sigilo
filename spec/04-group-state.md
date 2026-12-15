@@ -185,3 +185,4 @@ If they hold, the client shows its user who is asking and which devices the requ
 2. Insider lockout and its recovery (section 4.7, and architecture section 8).
 3. Whether a GroupInfo extension inside the Welcome is the right channel for `SigiloRotation`, or an application message after the Welcome. OpenMLS 0.9.2 supports the extension.
 4. Last-writer-wins on the GroupInfo slot: a member that falls behind and uploads anyway leaves a stale GroupInfo until the next commit. Harmless for safety (an external commit against it is stale), but it delays resync.
+5. Leaving a group. A member can't commit its own removal in MLS (RFC 9420, section 12.4), so leaving takes a `Remove` or `SelfRemove` proposal that another member commits. This section doesn't say who commits it, or what a group with no other member awake does meanwhile. The implementation only removes other leaves for now.

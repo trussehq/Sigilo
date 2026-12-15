@@ -21,9 +21,10 @@ use openmls_libcrux_crypto::CryptoProvider;
 use rusqlite::{params, OptionalExtension};
 use sigilo_proto::{
     crypto::queue_auth_key,
+    crypto::sign_with_label,
     envelope::{self, Kind},
     frames::{self, RequestType, Status},
-    mls,
+    mls::{self, CommitData, RemovalProof, Revocation},
 };
 use store::Provider;
 
@@ -41,6 +42,8 @@ pub enum Error {
     Transport(String),
     Mls(String),
     Store(String),
+    /// This device was removed from the group (spec/04 §4.5): it can't send or read there anymore.
+    Removed,
     /// This client won't do it: the reason.
     Refused(&'static str),
 }
@@ -87,9 +90,13 @@ pub struct Device {
 
 struct GroupRow {
     queue: mls::Queue,
+    /// The one whose queue key the server has.
     rotation_secret: Vec<u8>,
+    /// A newer one, not registered yet.
+    next_rotation_secret: Option<Vec<u8>>,
     cursor: u64,
     pending_commit: Option<Vec<u8>>,
+    active: bool,
 }
 
 enum Applied {
@@ -97,6 +104,8 @@ enum Applied {
     Message(Received),
     Commit,
     OwnCommit,
+    /// The commit that took this device out.
+    Removed,
 }
 
 fn now() -> u64 {
@@ -143,31 +152,89 @@ fn array<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], Error> {
     bytes.try_into().map_err(|_| Error::Store("a stored value has the wrong size".into()))
 }
 
-/// spec/04 §4.5, for the commits this milestone makes: an admin adding leaves.
-/// Anything else is rejected until its rules are implemented.
-fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit) -> bool {
+/// The members of `group` that are devices of Sigilo, by leaf index.
+fn devices(group: &MlsGroup) -> Vec<(LeafNodeIndex, mls::DeviceCredential)> {
+    group.members().filter_map(|m| Some((m.index, device_credential(&m.credential)?))).collect()
+}
+
+/// Whether the commit removes a leaf that no leaf in the same commit replaces: a rotation epoch (spec/04 §4.4).
+fn rotates(group: &MlsGroup, staged: &StagedCommit) -> bool {
+    let devices = devices(group);
+    let same =
+        |a: &mls::DeviceCredential, b: &mls::DeviceCredential| (a.user_id, a.device_id) == (b.user_id, b.device_id);
+    let added: Vec<_> = staged
+        .add_proposals()
+        .filter_map(|a| device_credential(a.add_proposal().key_package().leaf_node().credential()))
+        .collect();
+    staged.remove_proposals().any(|r| {
+        devices
+            .iter()
+            .find(|(i, _)| *i == r.remove_proposal().removed())
+            .is_none_or(|(_, c)| !added.iter().any(|a| same(a, c)))
+    })
+}
+
+/// spec/04 §4.5, rules 2 to 4, for the commits that add and remove leaves. Anything else is
+/// rejected until its rules are implemented. `aad` is the commit's authenticated data.
+fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aad: &[u8]) -> bool {
     let Some(policy) =
         group.extensions().unknown(mls::EXT_POLICY).and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
     else {
         return false;
     };
-    let only_adds = staged.queued_proposals().all(|p| matches!(p.proposal(), Proposal::Add(_)));
-    let admin = policy.admins.as_slice().as_chunks::<16>().0.contains(&committer);
-    let added = staged.add_proposals().count();
-    let fits = policy.max_leaves == 0 || group.members().count() + added <= usize::from(policy.max_leaves);
+    let proofs = if aad.is_empty() { Some(CommitData::default()) } else { CommitData::tls_deserialize_exact(aad).ok() };
+    let (Some(proofs), true) =
+        (proofs, staged.queued_proposals().all(|p| matches!(p.proposal(), Proposal::Add(_) | Proposal::Remove(_))))
+    else {
+        return false;
+    };
+    let admins = policy.admins.as_slice().as_chunks::<16>().0;
+    let may = |actor: mls::PolicyActor| actor == mls::PolicyActor::Everyone || admins.contains(&committer);
+    let devices = devices(group);
+    let users: Vec<[u8; 16]> = devices.iter().map(|(_, c)| c.user_id).collect();
+
     let leaf_is_valid = |leaf: &LeafNode| {
         leaf.extensions().unknown(mls::EXT_LAST_SEEN).is_some()
             && valid_leaf(leaf.credential(), leaf.signature_key().as_slice()).is_some_and(|c| {
-                group.members().all(|m| {
-                    device_credential(&m.credential)
-                        .is_none_or(|o| o.user_id != c.user_id || o.identity_key == c.identity_key)
-                })
+                devices.iter().all(|(_, o)| o.user_id != c.user_id || o.identity_key == c.identity_key)
             })
     };
-    only_adds
-        && (added == 0 || admin)
-        && fits
-        && staged.add_proposals().all(|a| leaf_is_valid(a.add_proposal().key_package().leaf_node()))
+    let added: Vec<_> = staged
+        .queued_proposals()
+        .filter_map(|p| match p.proposal() {
+            Proposal::Add(a) => Some(a.key_package().leaf_node()),
+            _ => None,
+        })
+        .collect();
+    let may_add = |leaf: &LeafNode| {
+        let Some(c) = device_credential(leaf.credential()) else { return false };
+        (users.contains(&c.user_id) && c.user_id == committer)
+            || (may(policy.add_members)
+                && (policy.only_users.as_slice().is_empty()
+                    || policy.only_users.as_slice().as_chunks::<16>().0.contains(&c.user_id)))
+            // A self group takes only its creator's devices (spec/01 §1.5).
+            && (policy.self_group == 0 || admins.contains(&c.user_id))
+    };
+    let removed: Option<Vec<_>> = staged
+        .remove_proposals()
+        .map(|r| {
+            let index = r.remove_proposal().removed();
+            devices.iter().find(|(i, _)| *i == index).map(|(i, c)| (i.u32(), c))
+        })
+        .collect();
+    let Some(removed) = removed else { return false };
+    let may_remove = |(index, c): &(u32, &mls::DeviceCredential)| {
+        c.user_id == committer
+            || may(policy.remove_members)
+            || proofs.proofs.iter().any(|p| p.leaf_index == *index && p.verify(c, policy.host_removal_key.as_slice()))
+    };
+    let size = (devices.len() + added.len()).saturating_sub(removed.len());
+    // Removing someone else's leaf goes in a commit of its own, without any Add (rule 4).
+    let rotation_with_add = !added.is_empty() && rotates(group, staged);
+    !rotation_with_add
+        && (policy.max_leaves == 0 || size <= usize::from(policy.max_leaves))
+        && added.iter().all(|leaf| leaf_is_valid(leaf) && may_add(leaf))
+        && removed.iter().all(may_remove)
         && staged.update_path_leaf_node().is_none_or(leaf_is_valid)
 }
 
@@ -217,6 +284,16 @@ impl Device {
         Ok(Self { db, crypto, signer, credential, user_id: array(user_id)? })
     }
 
+    /// This device's ID, the one in its credential.
+    pub fn device_id(&self) -> [u8; 16] {
+        device_credential(&self.credential.credential).expect("made by this SDK").device_id
+    }
+
+    /// The queue of a group, which the delivery service knows it by.
+    pub fn queue_id(&self, group: &[u8]) -> Result<[u8; 16], Error> {
+        Ok(self.group_row(group)?.queue.queue_id)
+    }
+
     fn provider(&self) -> Provider<'_> {
         Provider::new(&self.crypto, &self.db)
     }
@@ -249,17 +326,20 @@ impl Device {
     }
 
     fn group_row(&self, group: &[u8]) -> Result<GroupRow, Error> {
-        let (queue_id, knock_key, rotation_secret, cursor, pending_commit): (Vec<u8>, Vec<u8>, Vec<u8>, i64, _) = self
+        #[allow(clippy::type_complexity)]
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, bool)> = self
             .db
             .query_row(
-                "SELECT queue_id, knock_key, rotation_secret, cursor, pending_commit FROM groups WHERE group_id = ?",
+                "SELECT queue_id, knock_key, rotation_secret, next_rotation_secret, cursor, pending_commit, active \
+                 FROM groups WHERE group_id = ?",
                 [group],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
-            .optional()?
-            .ok_or(Error::Refused("unknown group"))?;
+            .optional()?;
+        let (queue_id, knock_key, rotation_secret, next_rotation_secret, cursor, pending_commit, active) =
+            row.ok_or(Error::Refused("unknown group"))?;
         let queue = mls::Queue { queue_id: array(queue_id)?, knock_key: array(knock_key)? };
-        Ok(GroupRow { queue, rotation_secret, cursor: cursor as u64, pending_commit })
+        Ok(GroupRow { queue, rotation_secret, next_rotation_secret, cursor: cursor as u64, pending_commit, active })
     }
 
     fn auth(&self, row: &GroupRow) -> SigningKey {
@@ -403,6 +483,9 @@ impl Device {
     }
 
     pub async fn send(&mut self, connection: &mut Connection, group: &[u8], content: &[u8]) -> Result<(), Error> {
+        if !self.group_row(group)?.active {
+            return Err(Error::Removed);
+        }
         // The message is stored before it's sent: if sending fails, history says so.
         let (message, id) = self.atomically(|provider| {
             let mut mls = self.load(provider, group)?;
@@ -424,7 +507,8 @@ impl Device {
 
     /// Reads the queue to its end, applying the valid commits on the way. It also
     /// finishes what an earlier run left half done: a commit not yet published, a
-    /// Welcome not yet delivered.
+    /// Welcome not yet delivered, a queue key not yet rotated. If a commit takes this
+    /// device out of the group, it returns [`Error::Removed`].
     pub async fn receive(&mut self, connection: &mut Connection, group: &[u8]) -> Result<Vec<Received>, Error> {
         Ok(self.sync(connection, group).await?.0)
     }
@@ -433,6 +517,10 @@ impl Device {
     async fn sync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(Vec<Received>, bool), Error> {
         let (mut received, mut won, mut published) = (Vec::new(), false, false);
         loop {
+            if !self.group_row(group)?.active {
+                return Err(Error::Removed);
+            }
+            self.register_rotation(connection, group).await?;
             let row = self.group_row(group)?;
             let request = frames::Fetch { id: row.queue.queue_id, after_seq: row.cursor, max: 100 };
             let body = connection.request(RequestType::Fetch, &request, Some(&self.auth(&row))).await?;
@@ -451,10 +539,41 @@ impl Device {
                 match self.apply(group, &item)? {
                     Applied::Message(message) => received.push(message),
                     Applied::OwnCommit => won = true,
+                    Applied::Removed => return Err(Error::Removed),
                     Applied::Commit | Applied::Skipped => {}
                 }
             }
         }
+    }
+
+    /// Tells the delivery service the queue's new authorization key, if the last commit changed it
+    /// (spec/05 §5.6). Every member can do it, whoever committed.
+    ///
+    /// shortcut: two rotations before anyone registers the first one lose the middle secret, and
+    /// with it the key the server may hold. Keep a list of candidates when removals get frequent.
+    async fn register_rotation(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let row = self.group_row(group)?;
+        let Some(next) = &row.next_rotation_secret else { return Ok(()) };
+        let queue_id = row.queue.queue_id;
+        let new_key = queue_auth_key(&self.crypto, next, &queue_id);
+        let tbs = frames::RotateQueueKeyTbs {
+            queue_id,
+            new_auth_public_key: VLBytes::new(new_key.verifying_key().to_bytes().to_vec()),
+        };
+        let content = tbs.tls_serialize_detached().map_err(Error::transport)?;
+        match rotate_key(connection, &tbs, &content, &self.auth(&row)).await {
+            Ok(_) => {}
+            // Another member got there first: the server already has the new key.
+            Err(Error::Server(Status::BadSignature)) => {
+                rotate_key(connection, &tbs, &content, &new_key).await?;
+            }
+            Err(e) => return Err(e),
+        }
+        self.db.execute(
+            "UPDATE groups SET rotation_secret = next_rotation_secret, next_rotation_secret = NULL WHERE group_id = ?",
+            [group],
+        )?;
+        Ok(())
     }
 
     async fn deliver_welcome(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
@@ -500,6 +619,32 @@ impl Device {
         Ok(applied)
     }
 
+    /// The group's next epoch: its outer secret, and its rotation secret if someone was removed.
+    fn merged(&self, mls: &MlsGroup, queue: &mls::Queue, rotation: bool) -> Result<(), Error> {
+        self.new_epoch(mls, queue)?;
+        if rotation {
+            let secret = self.export(mls, "Sigilo v0 rotation", &queue.queue_id)?;
+            self.db.execute(
+                "UPDATE groups SET next_rotation_secret = ? WHERE group_id = ?",
+                params![secret, mls.group_id().as_slice()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// This device is out: nothing of the group's state stays on it (spec/04 §4.5), only the history.
+    fn leave(&self, provider: &Provider<'_>, mls: &mut MlsGroup) -> Result<(), Error> {
+        let id = mls.group_id().as_slice().to_vec();
+        mls.delete(provider.storage()).map_err(Error::mls)?;
+        self.db.execute("DELETE FROM outer_secrets WHERE group_id = ?", [&id])?;
+        self.db.execute(
+            "UPDATE groups SET active = 0, next_rotation_secret = NULL, pending_commit = NULL, \
+             pending_welcome = NULL, pending_mailbox = NULL WHERE group_id = ?",
+            [&id],
+        )?;
+        Ok(())
+    }
+
     fn apply_inner(&self, provider: &Provider<'_>, group: &[u8], item: &frames::Item) -> Result<Applied, Failure> {
         let row = self.group_row(group)?;
         // Envelopes this device can't open come from epochs it doesn't have.
@@ -510,8 +655,9 @@ impl Device {
         let mut mls = self.load(provider, group)?;
         // Our own commit is recognized by its bytes, never by what MLS says (spec/04 §4.5).
         if row.pending_commit.as_deref() == Some(message.as_slice()) {
+            let rotation = mls.pending_commit().is_some_and(|staged| rotates(&mls, staged));
             mls.merge_pending_commit(provider).map_err(Error::mls)?;
-            self.new_epoch(&mls, &row.queue)?;
+            self.merged(&mls, &row.queue, rotation)?;
             self.db.execute("UPDATE groups SET pending_commit = NULL WHERE group_id = ?", [group])?;
             return Ok(Applied::OwnCommit);
         }
@@ -529,6 +675,7 @@ impl Device {
             Err(_) => return Err(Failure::Skip),
         };
         let sender = device_credential(processed.credential()).ok_or(Failure::Skip)?;
+        let aad = processed.aad().to_vec();
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(content) => {
                 let content = content.into_bytes();
@@ -539,9 +686,10 @@ impl Device {
                 Ok(Applied::Message(Received { sender: sender.user_id, content }))
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                if !valid_commit(&mls, sender.user_id, &staged) {
+                if !valid_commit(&mls, sender.user_id, &staged, &aad) {
                     return Err(Failure::Skip);
                 }
+                let (removed, rotation) = (staged.self_removed(), rotates(&mls, &staged));
                 // Another commit won this epoch: ours, and the Welcome that went with it, are void.
                 if row.pending_commit.is_some() {
                     mls.clear_pending_commit(provider.storage()).map_err(Error::mls)?;
@@ -552,7 +700,11 @@ impl Device {
                     )?;
                 }
                 mls.merge_staged_commit(provider, *staged).map_err(Error::mls)?;
-                self.new_epoch(&mls, &row.queue)?;
+                if removed {
+                    self.leave(provider, &mut mls)?;
+                    return Ok(Applied::Removed);
+                }
+                self.merged(&mls, &row.queue, rotation)?;
                 Ok(Applied::Commit)
             }
             _ => Err(Failure::Skip),
@@ -575,6 +727,48 @@ impl Device {
         Ok(())
     }
 
+    /// Stages a commit and keeps it, so that a crash from here on is recovered by `sync`. Then
+    /// publishes it and reads the queue to see whether it won.
+    async fn change(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        stage: impl FnOnce(&Self, &Provider<'_>, &mut MlsGroup, &GroupRow) -> Result<Staged, Error>,
+    ) -> Result<Vec<Received>, Error> {
+        // First settle whatever an earlier run left pending.
+        let mut received = self.sync(connection, group).await?.0;
+        self.atomically(|provider| {
+            let mut mls = self.load(provider, group)?;
+            let row = self.group_row(group)?;
+            let staged = stage(self, provider, &mut mls, &row)?;
+            // Our own commit has to pass the rules everyone else applies to it.
+            if !mls.pending_commit().is_some_and(|c| valid_commit(&mls, self.user_id, c, &staged.aad)) {
+                return Err(Error::Refused("the group's rules don't allow this"));
+            }
+            self.db.execute(
+                "UPDATE groups SET pending_commit = ?, pending_welcome = ?, pending_mailbox = ? WHERE group_id = ?",
+                params![staged.commit, staged.welcome, staged.mailbox, group],
+            )?;
+            Ok(())
+        })?;
+        let (more, won) = self.sync(connection, group).await?;
+        received.extend(more);
+        if won {
+            Ok(received)
+        } else {
+            Err(Error::Refused("another commit got there first: try again"))
+        }
+    }
+
+    fn staged(bundle: &CommitMessageBundle, aad: Vec<u8>, mailbox: Option<[u8; 16]>) -> Result<Staged, Error> {
+        Ok(Staged {
+            commit: bundle.commit().tls_serialize_detached().map_err(Error::mls)?,
+            welcome: bundle.to_welcome_msg().map(|w| w.tls_serialize_detached().map_err(Error::mls)).transpose()?,
+            mailbox,
+            aad,
+        })
+    }
+
     /// Adds the device that published `key_package` and sends it the Welcome.
     pub async fn add(
         &mut self,
@@ -582,8 +776,6 @@ impl Device {
         group: &[u8],
         key_package: &[u8],
     ) -> Result<Vec<Received>, Error> {
-        // First settle whatever an earlier run left pending.
-        let mut received = self.sync(connection, group).await?.0;
         let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
             .map_err(Error::mls)?
             .validate(&self.crypto, ProtocolVersion::Mls10)
@@ -598,13 +790,12 @@ impl Device {
             .extensions()
             .unknown(mls::EXT_MAILBOX)
             .and_then(|e| mls::Mailbox::tls_deserialize_exact(&e.0).ok())
-            .ok_or(Error::Refused("the KeyPackage has no mailbox"))?;
-        let row = self.group_row(group)?;
-        // Adding doesn't rotate, so the secret the new member needs already exists (spec/04 §4.5).
-        let rotation = mls::Rotation { rotation_epoch: 0, rotation_secret: VLBytes::new(row.rotation_secret.clone()) };
-        // Staged and stored in one step: from here on, a crash is recovered by `sync`.
-        self.atomically(|provider| {
-            let mut mls = self.load(provider, group)?;
+            .ok_or(Error::Refused("the KeyPackage has no mailbox"))?
+            .mailbox_id;
+        self.change(connection, group, |this, provider, mls, row| {
+            // Adding doesn't rotate, so the secret the new member needs already exists (spec/04 §4.5).
+            let rotation =
+                mls::Rotation { rotation_epoch: 0, rotation_secret: VLBytes::new(row.rotation_secret.clone()) };
             let bundle = mls
                 .commit_builder()
                 .propose_adds([key_package])
@@ -612,29 +803,77 @@ impl Device {
                 .map_err(Error::mls)?
                 .create_group_info_with_extensions([extension(mls::EXT_ROTATION, &rotation)])
                 .map_err(Error::mls)?
-                .build(provider.rand(), provider.crypto(), &self.signer, |_| true)
+                .build(provider.rand(), provider.crypto(), &this.signer, |_| true)
                 .map_err(Error::mls)?
                 .stage_commit(provider)
                 .map_err(Error::mls)?;
-            let commit = bundle.commit().tls_serialize_detached().map_err(Error::mls)?;
-            let welcome = bundle
-                .to_welcome_msg()
-                .ok_or(Error::Refused("the commit has no Welcome"))?
-                .tls_serialize_detached()
-                .map_err(Error::mls)?;
-            self.db.execute(
-                "UPDATE groups SET pending_commit = ?, pending_welcome = ?, pending_mailbox = ? WHERE group_id = ?",
-                params![commit, welcome, mailbox.mailbox_id, group],
-            )?;
-            Ok(())
-        })?;
-        let (more, won) = self.sync(connection, group).await?;
-        received.extend(more);
-        if won {
-            Ok(received)
-        } else {
-            Err(Error::Refused("another commit got there first: try again"))
-        }
+            Self::staged(&bundle, Vec::new(), Some(mailbox))
+        })
+        .await
+    }
+
+    /// Removes the devices of `user_id` (only `device_id`, if given) from the group, as the policy
+    /// allows. The commit rotates the queue key, so whoever was removed can't read what comes next.
+    pub async fn remove(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        user_id: [u8; 16],
+        device_id: Option<[u8; 16]>,
+    ) -> Result<Vec<Received>, Error> {
+        self.change(connection, group, |this, provider, mls, _| {
+            let own = mls.own_leaf_index();
+            let leaves: Vec<_> = devices(mls)
+                .into_iter()
+                .filter(|(i, c)| *i != own && c.user_id == user_id && device_id.is_none_or(|d| c.device_id == d))
+                .map(|(i, _)| i)
+                .collect();
+            if leaves.is_empty() {
+                return Err(Error::Refused("there is nobody to remove"));
+            }
+            this.stage_removal(provider, mls, leaves, Vec::new())
+        })
+        .await
+    }
+
+    /// Removes a device its user revoked, with the revocation as proof: any member may, whatever the
+    /// policy says (spec/01 §1.6).
+    pub async fn remove_revoked(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        revocation: &Revocation,
+    ) -> Result<Vec<Received>, Error> {
+        self.change(connection, group, |this, provider, mls, _| {
+            let (leaf, _) = devices(mls)
+                .into_iter()
+                .find(|(_, c)| (c.user_id, c.device_id) == (revocation.user_id, revocation.device_id))
+                .ok_or(Error::Refused("that device isn't in the group"))?;
+            let proof = RemovalProof::revocation(leaf.u32(), revocation);
+            let aad = CommitData { proofs: vec![proof] }.tls_serialize_detached().map_err(Error::mls)?;
+            this.stage_removal(provider, mls, vec![leaf], aad)
+        })
+        .await
+    }
+
+    fn stage_removal(
+        &self,
+        provider: &Provider<'_>,
+        mls: &mut MlsGroup,
+        leaves: Vec<LeafNodeIndex>,
+        aad: Vec<u8>,
+    ) -> Result<Staged, Error> {
+        mls.set_aad(aad.clone());
+        let bundle = mls
+            .commit_builder()
+            .propose_removals(leaves)
+            .load_psks(provider.storage())
+            .map_err(Error::mls)?
+            .build(provider.rand(), provider.crypto(), &self.signer, |_| true)
+            .map_err(Error::mls)?
+            .stage_commit(provider)
+            .map_err(Error::mls)?;
+        Self::staged(&bundle, aad, None)
     }
 
     /// Joins the groups whose Welcome is waiting in the mailbox.
@@ -711,6 +950,28 @@ impl Device {
         self.new_epoch(&group, &queue)?;
         Ok(id)
     }
+}
+
+async fn rotate_key(
+    connection: &mut Connection,
+    tbs: &frames::RotateQueueKeyTbs,
+    content: &[u8],
+    key: &SigningKey,
+) -> Result<Vec<u8>, Error> {
+    let request = frames::RotateQueueKey {
+        tbs: tbs.clone(),
+        rotation_signature: VLBytes::new(sign_with_label(key, "queue key rotation", content)),
+    };
+    connection.request(RequestType::RotateQueueKey, &request, Some(key)).await
+}
+
+/// A commit of ours, staged but not yet published.
+struct Staged {
+    commit: Vec<u8>,
+    welcome: Option<Vec<u8>>,
+    mailbox: Option<[u8; 16]>,
+    /// The authenticated data the commit carries (removal proofs).
+    aad: Vec<u8>,
 }
 
 /// Why one queue item wasn't applied.

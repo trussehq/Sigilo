@@ -17,6 +17,7 @@ pub enum RequestType {
     CreateQueue = 1,
     Publish = 2,
     Fetch = 3,
+    RotateQueueKey = 8,
     CreateMailbox = 9,
     PostWelcome = 10,
     FetchMailbox = 11,
@@ -103,4 +104,17 @@ pub struct CreateMailbox {
 pub struct PostWelcome {
     pub mailbox_id: [u8; 16],
     pub envelope: VLBytes,
+}
+
+#[derive(Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct RotateQueueKeyTbs {
+    pub queue_id: [u8; 16],
+    pub new_auth_public_key: VLBytes,
+}
+
+/// Signed as a request with the current key, and `rotation_signature` too (spec/05 §5.6).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct RotateQueueKey {
+    pub tbs: RotateQueueKeyTbs,
+    pub rotation_signature: VLBytes,
 }
