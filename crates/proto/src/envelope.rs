@@ -59,7 +59,7 @@ pub fn inspect(envelope: &[u8]) -> Result<Kind, Error> {
     }
 }
 
-fn pad(content: &[u8], total: usize) -> Vec<u8> {
+pub(crate) fn pad(content: &[u8], total: usize) -> Vec<u8> {
     let mut padded = Vec::with_capacity(total);
     padded.extend_from_slice(&u32::try_from(content.len()).expect("bucketed").to_be_bytes());
     padded.extend_from_slice(content);
@@ -67,7 +67,7 @@ fn pad(content: &[u8], total: usize) -> Vec<u8> {
     padded
 }
 
-fn unpad(padded: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn unpad(padded: &[u8]) -> Result<Vec<u8>, Error> {
     let (length, rest) = padded.split_first_chunk::<4>().ok_or(Error::Malformed)?;
     let length = u32::from_be_bytes(*length) as usize;
     let content = rest.get(..length).ok_or(Error::Malformed)?;

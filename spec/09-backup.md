@@ -110,6 +110,8 @@ struct { opaque box_id[16]; opaque entry_id[16]; } GetBoxEntry;                 
 struct { opaque box_id[16]; } DeleteBox;                                                          // read key; deletes everything
 ```
 
+- A box that doesn't exist and a request signed with a key the box doesn't know both answer `bad_signature` (05, section 5.9). A writer key can only `PutBoxEntry` and delete what it wrote: `ListBox`, `GetBoxEntry`, `AddBoxWriter`, `RemoveBoxWriter` and `DeleteBox` take the read key only, and the read key doesn't write, so a device that holds only a writer key can add entries and nothing more.
+- `PutBoxEntry` takes the room and the sequence number in one step. It answers `quota_exceeded` when the padded size would pass the quota, `malformed` when the entry is empty or larger than the entry limit (32 MiB by default), and `id_taken` for an `entry_id` the box has. `AddBoxWriter` answers `quota_exceeded` when the box has its limit of writer keys (64 by default); adding one it has is not an error. A box takes 600 signed requests a minute.
 - The delivery service knows which writer key wrote each entry, so it can enforce `DeleteBoxEntry`. It learns how many devices write to a box, not which ones.
 - It keeps no time with entries, only the order (`seq`). A box with no write for `box_idle_expiry` (365 days by default) is deleted, so a user who stops using every device doesn't leave a backup forever. Every device that backs up keeps the box alive.
 - Revoking a device (01, section 1.6): a reader removes its writer key and deletes its `device` and `group` entries.
@@ -117,7 +119,8 @@ struct { opaque box_id[16]; } DeleteBox;                                        
 
 ## 9.6 Restoring and changing the recovery key
 
-- **Restoring.** With the recovery key, a client derives the read key, lists and opens every entry, takes the identity key and the device and group entries, and rejoins its groups (04, section 4.6). For each group it tries the `rotation_secret` of every device's entry: the one that opens the slot is current.
+- **Restoring.** With the recovery key, a client derives the read key, lists and opens every entry, takes the identity key and the device and group entries, and rejoins its groups (04, section 4.6). For each group it tries the `rotation_secret` of every device's entry, newest `rotation_epoch` first: the one that opens the slot is current. A group none of them opens, because its queue key rotated after the last entry, is left for another member of the group to add the device to again.
+- **Whose entries count.** A device with a writer key can write any entry, its own `identity` entry among them. A restore takes the first `identity` entry the box was given (the lowest `seq`) whose key matches the identity key of its credential, and then only the entries whose credentials carry that identity key and that user. It restores either a device named in a `device` entry, with the same keys, so that its old leaf in each group is replaced, or a new device of the user.
 - **Changing the recovery key.** A personal device makes a new key and a new box, copies every entry into it (entries keep their signatures; only the sealing changes), registers the writer keys again, sends the new `BoxWriteAccess` and `BoxReadAccess` through the self group and deletes the old box. Whoever had the old key can no longer read anything new.
 - **A user deleted by the host** (01, section 1.6): a device that sees its own user removed deletes the box if it has the read key. Otherwise the box expires with `box_idle_expiry`: nobody else can find it.
 

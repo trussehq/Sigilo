@@ -71,3 +71,26 @@ END $$;
 ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_count int NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS knock_prev_count int NOT NULL DEFAULT 0;
 ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS prev_count int NOT NULL DEFAULT 0;
+-- Backup boxes (spec/09 §9.5). An entry keeps its order and which writer key wrote it, and no time; a box keeps the
+-- day of its last write, for the idle expiry.
+CREATE TABLE IF NOT EXISTS boxes (
+    box_id bytea PRIMARY KEY,
+    read_key bytea NOT NULL,
+    last_seq bigint NOT NULL DEFAULT 0,
+    stored_bytes bigint NOT NULL DEFAULT 0,
+    last_write bigint NOT NULL
+);
+CREATE TABLE IF NOT EXISTS box_writers (
+    box_id bytea NOT NULL REFERENCES boxes ON DELETE CASCADE,
+    writer_key bytea NOT NULL,
+    PRIMARY KEY (box_id, writer_key)
+);
+CREATE TABLE IF NOT EXISTS box_entries (
+    box_id bytea NOT NULL REFERENCES boxes ON DELETE CASCADE,
+    seq bigint NOT NULL,
+    entry_id bytea NOT NULL,
+    size bigint NOT NULL,
+    writer_key bytea NOT NULL,
+    PRIMARY KEY (box_id, seq),
+    UNIQUE (box_id, entry_id)
+);

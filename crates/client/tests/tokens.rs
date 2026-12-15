@@ -227,8 +227,11 @@ async fn a_knock_and_an_attachment_cost_a_token_each() {
 
     // An attachment gets its two URLs from the object storage, and costs a token.
     let attachment = device.create_attachment(&mut connection, 1 << 20, 3600).await.unwrap();
-    assert!(attachment.upload_url.contains("size=1048576&ttl=3600"), "{attachment:?}");
-    assert!(attachment.upload_url.starts_with(&attachment.download_url));
+    assert!(attachment.upload_url.contains("/attachments/"), "{attachment:?}");
+    // The content goes to the storage and comes back from it; the delivery service never sees it.
+    let client = reqwest::Client::new();
+    client.put(&attachment.upload_url).body(b"sealed".to_vec()).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(client.get(&attachment.download_url).send().await.unwrap().bytes().await.unwrap().as_ref(), b"sealed");
     assert_eq!(device.tokens().unwrap(), 2);
 
     // The size is a power of two between 1 KiB and 1 GiB; a request that fails keeps its token.

@@ -3,8 +3,12 @@
 //! It never logs anything about a request: IDs, keys and addresses stay out of
 //! every output (spec/05 §5.10).
 
+mod boxes;
+
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -130,17 +134,21 @@ pub fn keep_token_keys_fresh(policy: Arc<TokenPolicy>, pool: PgPool, url: String
     });
 }
 
-/// Where attachments live (spec/05 §5.8): the object storage the operator runs. The delivery service only
-/// hands out the two pre-signed URLs and never sees the content.
+/// Where attachments and backup entries live (spec/05 §5.8, spec/09 §9.5): the object storage the operator
+/// runs. The delivery service only hands out pre-signed URLs and deletes objects, and never sees a content.
+/// An `object` is a name the delivery service makes up; it says nothing about whose it is.
 ///
-/// shortcut: there is no implementation for a real S3-compatible store yet, only what the tests use. The
-/// object's expiry is up to the store's own lifecycle rule; this service forgets the row at `expires_in`.
-pub trait AttachmentStore: Send + Sync {
-    /// The upload and the download URL of an object of `size` bytes that is good for `expires_in` seconds.
-    fn urls(&self, attachment_id: &[u8; 16], size: u64, expires_in: u32) -> Result<Links, StoreError>;
+/// shortcut: there is no implementation for a real S3-compatible store yet, only what the tests use.
+pub trait ObjectStore: Send + Sync {
+    /// The upload and the download URL of an object of `size` bytes that is kept for `lifetime` seconds (0:
+    /// until it is deleted). The URLs are short-lived: the storage's own choice.
+    fn urls(&self, object: &str, size: u64, lifetime: u32) -> Result<Links, StoreError>;
+
+    /// Deletes an object. One that isn't there is not an error.
+    fn delete<'a>(&'a self, object: &'a str) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
 }
 
-/// The two pre-signed URLs of an attachment.
+/// The two pre-signed URLs of an object.
 pub struct Links {
     pub upload: String,
     pub download: String,
@@ -174,6 +182,16 @@ pub struct Limits {
     pub mailbox_reads_per_minute: u32,
     /// Connections subscribed to one queue at once, on each instance.
     pub queue_subscribers: u32,
+    /// Bytes stored in one backup box (spec/09 §9.4), padded.
+    pub box_bytes: u64,
+    /// The largest entry of a box.
+    pub box_entry_max: u64,
+    /// Writer keys of one box.
+    pub box_writers: u32,
+    /// Signed requests on one box per minute, counted by each instance.
+    pub box_requests_per_minute: u32,
+    /// Seconds without a write after which a box is deleted.
+    pub box_idle_expiry: u64,
 }
 
 impl Default for Limits {
@@ -187,6 +205,11 @@ impl Default for Limits {
             queue_reads_per_minute: 1200,
             mailbox_reads_per_minute: 600,
             queue_subscribers: 2000,
+            box_bytes: 1 << 30,
+            box_entry_max: 32 << 20,
+            box_writers: 64,
+            box_requests_per_minute: 600,
+            box_idle_expiry: 365 * 86_400,
         }
     }
 }
@@ -284,8 +307,8 @@ const KNOCK_RETENTION: u64 = 7 * 86_400;
 pub struct Options {
     /// With it a queue or a mailbox costs one token (spec/07 §7.4).
     pub tokens: Option<Arc<TokenPolicy>>,
-    /// With it `CreateAttachment` is answered.
-    pub attachments: Option<Arc<dyn AttachmentStore>>,
+    /// With it `CreateAttachment` and the backup box are answered.
+    pub objects: Option<Arc<dyn ObjectStore>>,
     pub limits: Limits,
     /// How often expired items are deleted. Ten minutes if not set.
     pub sweep_every: Option<Duration>,
@@ -304,7 +327,7 @@ pub async fn app_with_tokens(pool: PgPool, tokens: Option<TokenPolicy>) -> Resul
 
 /// The delivery service with everything an operator sets.
 pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Error> {
-    let Options { tokens, attachments, limits, sweep_every } = options;
+    let Options { tokens, objects, limits, sweep_every } = options;
     sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
     if let Some(policy) = &tokens {
         // When a key retires, its spent set goes with it.
@@ -314,6 +337,8 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
             .await?;
     }
     let sweeper = pool.clone();
+    let sweeping_store = objects.clone();
+    let box_idle_expiry = limits.box_idle_expiry;
     let reads = Arc::new(Reads::default());
     let forgetting = reads.clone();
     tokio::spawn(async move {
@@ -339,6 +364,8 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
             }
             forgetting.queues.forget_idle(now(), 60);
             forgetting.mailboxes.forget_idle(now(), 60);
+            forgetting.boxes.forget_idle(now(), 60);
+            boxes::expire(&sweeper, sweeping_store.as_deref(), box_idle_expiry).await;
             if sqlx::query("DELETE FROM attachments WHERE expires_at <= $1")
                 .bind(now() as i64)
                 .execute(&sweeper)
@@ -354,7 +381,7 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
     Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared {
         pool,
         tokens,
-        attachments,
+        objects,
         limits,
         wake,
         reads,
@@ -396,7 +423,7 @@ async fn listen(pool: PgPool, wake: tokio::sync::broadcast::Sender<Wake>) {
 struct Shared {
     pool: PgPool,
     tokens: Option<Arc<TokenPolicy>>,
-    attachments: Option<Arc<dyn AttachmentStore>>,
+    objects: Option<Arc<dyn ObjectStore>>,
     limits: Limits,
     wake: tokio::sync::broadcast::Sender<Wake>,
     reads: Arc<Reads>,
@@ -408,6 +435,7 @@ struct Shared {
 struct Reads {
     queues: Windows,
     mailboxes: Windows,
+    boxes: Windows,
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(shared): State<Shared>) -> HttpResponse {
@@ -917,7 +945,7 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
         }
         RequestType::CreateAttachment => {
             let r: CreateAttachment = parse(frame)?;
-            let store = shared.attachments.as_deref().ok_or(Status::NotFound)?;
+            let store = shared.objects.as_deref().ok_or(Status::NotFound)?;
             if !r.size.is_power_of_two() || !(MIN_ATTACHMENT..=MAX_ATTACHMENT).contains(&r.size) {
                 return Err(Status::Malformed);
             }
@@ -926,7 +954,9 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
                 t => t.min(ATTACHMENT_RETENTION),
             };
             let price = price(tokens, r.token.as_slice())?;
-            let links = store.urls(&r.attachment_id, r.size, ttl as u32).map_err(|StoreError| Status::Internal)?;
+            let object =
+                format!("attachments/{}", r.attachment_id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let links = store.urls(&object, r.size, ttl as u32).map_err(|StoreError| Status::Internal)?;
             let mut tx = pool.begin().await.map_err(database)?;
             spend(&mut tx, price).await?;
             let made = sqlx::query("INSERT INTO attachments VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
@@ -955,6 +985,14 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             }
             read(pool, Owner::Mailbox, &r).await
         }
+        RequestType::CreateBox => boxes::create(shared, frame).await,
+        RequestType::AddBoxWriter => boxes::writer(shared, nonce, frame, true).await,
+        RequestType::RemoveBoxWriter => boxes::writer(shared, nonce, frame, false).await,
+        RequestType::PutBoxEntry => boxes::put(shared, nonce, frame).await,
+        RequestType::DeleteBoxEntry => boxes::delete_entry(shared, nonce, frame).await,
+        RequestType::ListBox => boxes::list(shared, nonce, frame).await,
+        RequestType::GetBoxEntry => boxes::get(shared, nonce, frame).await,
+        RequestType::DeleteBox => boxes::delete(shared, nonce, frame).await,
         // The connection answers these: they need its list of subscriptions.
         RequestType::Subscribe | RequestType::Unsubscribe => Err(Status::Internal),
     }

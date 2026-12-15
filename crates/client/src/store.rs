@@ -78,6 +78,19 @@ CREATE TABLE IF NOT EXISTS identity_key (only_row INTEGER PRIMARY KEY CHECK (onl
 CREATE TABLE IF NOT EXISTS identity_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
 -- anonymous tokens fetched and not yet spent (spec/07)
 CREATE TABLE IF NOT EXISTS tokens (token BLOB PRIMARY KEY, fetched_at INTEGER NOT NULL);
+-- the backup box this device writes to (spec/09): its writer key, and the seeds only a personal device keeps
+CREATE TABLE IF NOT EXISTS box (
+    only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+    box_id BLOB NOT NULL, box_public_key BLOB NOT NULL, writer_key BLOB NOT NULL,
+    hpke_seed BLOB, read_seed BLOB,
+    -- grows with each entry this device writes
+    counter INTEGER NOT NULL DEFAULT 0
+);
+-- the entry this device wrote for each thing, and a digest of what it said, so that only changes are written again
+CREATE TABLE IF NOT EXISTS box_written (
+    entry_type INTEGER NOT NULL, slot BLOB NOT NULL, entry_id BLOB NOT NULL, digest BLOB NOT NULL,
+    PRIMARY KEY (entry_type, slot)
+);
 CREATE TABLE IF NOT EXISTS mailboxes (
     mailbox_id BLOB PRIMARY KEY, seed BLOB NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
 );

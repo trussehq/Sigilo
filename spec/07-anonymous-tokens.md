@@ -72,7 +72,7 @@ Blind signatures hide which issuance produced which token. The rest is up to how
 
 ## 7.6 Not here yet
 
-Creating a backup box costs a token in this spec, but the delivery service doesn't have that request yet (09). The delivery service has no object storage of its own to sign attachment URLs with: it takes one behind the `AttachmentStore` interface, and the programs start without it, so `CreateAttachment` answers `not_found` until an operator plugs one in.
+The delivery service has no object storage of its own to sign the URLs of attachments and backup entries with: it takes one behind the `ObjectStore` interface, and the programs start without it, so `CreateAttachment` and the requests of a box answer `not_found` until an operator plugs one in. The repository has no implementation for an S3-compatible store yet.
 
 The services read what changes while they run. The delivery service reads the issuer's keys (or the directory's mirror of them) again every ten minutes and, when one retires, stops accepting it and deletes its spent set. The issuer and the directory read the host's signing keys again at the same pace, found through the host's OIDC discovery or a given URL. A JWT signed with a key that appeared since the last read is refused until the next one.
 

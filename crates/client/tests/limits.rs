@@ -40,6 +40,7 @@ fn big() -> Limits {
         queue_reads_per_minute: 1_000_000,
         mailbox_reads_per_minute: 1_000_000,
         queue_subscribers: 1_000_000,
+        ..Limits::default()
     }
 }
 

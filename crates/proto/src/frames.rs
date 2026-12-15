@@ -27,6 +27,14 @@ pub enum RequestType {
     FetchMailbox = 11,
     CreateAttachment = 13,
     Knock = 14,
+    CreateBox = 15,
+    AddBoxWriter = 16,
+    RemoveBoxWriter = 17,
+    PutBoxEntry = 18,
+    DeleteBoxEntry = 19,
+    ListBox = 20,
+    GetBoxEntry = 21,
+    DeleteBox = 22,
 }
 
 #[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
@@ -179,4 +187,67 @@ pub struct Subscribe {
 pub struct Push {
     pub queue_id: [u8; 16],
     pub item: Item,
+}
+
+/// Not signed: the token pays (spec/09 §9.5).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct CreateBox {
+    pub token: VLBytes,
+    pub box_id: [u8; 16],
+    pub read_public_key: VLBytes,
+}
+
+/// `AddBoxWriter` and `RemoveBoxWriter`, signed with the read key.
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxWriter {
+    pub box_id: [u8; 16],
+    pub writer: VLBytes,
+}
+
+/// Signed with a writer key. The answer is a [`BoxUrl`] to upload the entry to.
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct PutBoxEntry {
+    pub box_id: [u8; 16],
+    pub entry_id: [u8; 16],
+    /// The padded size of the blob.
+    pub size: u64,
+}
+
+/// `DeleteBoxEntry` (the writer that wrote it, or the read key) and `GetBoxEntry` (the read key).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxEntryRef {
+    pub box_id: [u8; 16],
+    pub entry_id: [u8; 16],
+}
+
+/// Signed with the read key. The answer is [`BoxListings`].
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct ListBox {
+    pub box_id: [u8; 16],
+    pub after_seq: u64,
+    pub max: u16,
+}
+
+/// Signed with the read key.
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct DeleteBox {
+    pub box_id: [u8; 16],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxListing {
+    pub seq: u64,
+    pub entry_id: [u8; 16],
+    pub size: u64,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxListings {
+    pub entries: Vec<BoxListing>,
+}
+
+/// The answer to `PutBoxEntry` (an upload URL) and to `GetBoxEntry` (a download URL).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxUrl {
+    pub url: VLBytes,
 }

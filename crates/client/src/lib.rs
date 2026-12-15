@@ -4,6 +4,7 @@
 //! crash or an error leaves the device as it was before. Not here yet: removals
 //! and the rest of the policy, resync, the directory.
 
+mod backup;
 mod connection;
 mod directory;
 mod issuer;
@@ -15,6 +16,10 @@ use std::{
 };
 
 use ::tls_codec::{Deserialize, Serialize, VLBytes};
+pub use backup::{
+    add_box_writer, delete_box, delete_box_entries_of, new_recovery_key, read_box, recovery_access, remove_box_writer,
+    BoxItem, BoxRestored,
+};
 pub use connection::Connection;
 pub use directory::{Contact, Directory, HostRemoval, Listed};
 use ed25519_dalek::SigningKey;
@@ -32,7 +37,10 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
 use openmls_traits::{crypto::OpenMlsCrypto, types::HpkeCiphertext};
 use rusqlite::{params, OptionalExtension};
-pub use sigilo_proto::mls::{DeviceApprovalRequest, IdentityRequest};
+pub use sigilo_proto::{
+    backup::{BoxEntryType, BoxReadAccess, BoxWriteAccess},
+    mls::{DeviceApprovalRequest, IdentityRequest},
+};
 use sigilo_proto::{
     crypto::queue_auth_key,
     crypto::{resync_secret, sign_with_label},
@@ -870,8 +878,14 @@ impl Device {
     /// it lost, nothing it reads opens and the next `receive` resyncs again; spec/04 §4.9 asks how to know.
     async fn resync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
         let row = self.group_row(group)?;
+        self.external_join(connection, &row).await.map(drop)
+    }
+
+    /// What [`Device::resync`] does, for a group this device may not have a row for yet: a restored device
+    /// (spec/09 §9.6) comes back the same way, with the queue and the secrets its box kept.
+    async fn external_join(&mut self, connection: &mut Connection, row: &GroupRow) -> Result<GroupId, Error> {
         let request = frames::GetGroupInfo { queue_id: row.queue.queue_id };
-        let envelope = match connection.request(RequestType::GetGroupInfo, &request, Some(&self.auth(&row))).await {
+        let envelope = match connection.request(RequestType::GetGroupInfo, &request, Some(&self.auth(row))).await {
             Ok(envelope) => envelope,
             Err(Error::Server(Status::NotFound)) => {
                 return Err(Error::Refused("the group has no GroupInfo to rejoin from"))
@@ -879,7 +893,7 @@ impl Device {
             Err(e) => return Err(e),
         };
         // If nothing opens it, someone was removed while this device was away: its secrets are old.
-        let opened = self.resync_secrets(&row).iter().find_map(|secret| {
+        let opened = self.resync_secrets(row).iter().find_map(|secret| {
             envelope::open(&self.crypto, secret, &row.queue.queue_id, &envelope)
                 .ok()
                 .filter(|(k, _)| *k == Kind::GroupInfo)
@@ -919,12 +933,29 @@ impl Device {
                 self.accept(&member.credential, &member.signature_key)?;
             }
             self.new_epoch(&mls, &row.queue)?;
+            let group = mls.group_id().as_slice();
+            // A self group is this user's alone (spec/01 §1.5): the commit was valid, but a restored device has to
+            // know which group is its own.
+            let own = self.user_id.as_slice();
+            if mls
+                .extensions()
+                .unknown(mls::EXT_POLICY)
+                .and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
+                .is_some_and(|p| p.self_group == 1 && p.admins.as_slice() == own && p.only_users.as_slice() == own)
+                && self.self_group()?.is_none()
+            {
+                self.db.execute("INSERT INTO self_group VALUES (1, ?)", [group])?;
+            }
+            self.db.execute(
+                "INSERT OR IGNORE INTO groups (group_id, queue_id, knock_key, rotation_secret) VALUES (?, ?, ?, ?)",
+                params![group, row.queue.queue_id, row.queue.knock_key, row.rotation_secret],
+            )?;
             self.db.execute(
                 "UPDATE groups SET pending_external = ?, pending_commit = NULL, pending_welcome = NULL, \
                  pending_mailbox = NULL, group_info_stale = 1 WHERE group_id = ?",
                 params![bundle.commit().tls_serialize_detached().map_err(Error::mls)?, group],
             )?;
-            Ok(())
+            Ok(group.to_vec())
         })
     }
 

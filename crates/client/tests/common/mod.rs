@@ -84,6 +84,8 @@ pub struct Services {
     pub delivery: String,
     pub directory: String,
     pub host: Host,
+    /// The object storage the delivery service uses for attachments and backup boxes.
+    pub store: FakeStore,
 }
 
 pub async fn services() -> Services {
@@ -91,7 +93,9 @@ pub async fn services() -> Services {
     let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
     let pool = PgPool::connect(&database).await.unwrap();
     let host = Host::new();
-    let delivery = sigilo_server::app(pool.clone()).await.unwrap();
+    let store = FakeStore::start().await;
+    let options = sigilo_server::Options { objects: Some(std::sync::Arc::new(store.clone())), ..Default::default() };
+    let delivery = sigilo_server::app_with(pool.clone(), options).await.unwrap();
     let config =
         sigilo_directory::Config::new("sigilo".into(), host.jwks(), host.hmac_key.clone(), host.removal_key.clone());
     let directory = sigilo_directory::app(pool, config).await.unwrap();
@@ -101,7 +105,7 @@ pub async fn services() -> Services {
         urls.push(format!("{scheme}://{}{path}", listener.local_addr().unwrap()));
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     }
-    Services { delivery: urls[0].clone(), directory: urls[1].clone(), host }
+    Services { delivery: urls[0].clone(), directory: urls[1].clone(), host, store }
 }
 
 /// A person with one phone, registered with the directory.
@@ -184,6 +188,7 @@ pub struct TokenServices {
     /// What the delivery service accepts, to change while it runs.
     pub policy: std::sync::Arc<sigilo_server::TokenPolicy>,
     pub pool: PgPool,
+    pub store: FakeStore,
 }
 
 pub const ISSUER_NAME: &str = "issuer.test";
@@ -230,16 +235,17 @@ pub async fn token_services(quota: u32) -> TokenServices {
         ISSUER_NAME,
         ORIGIN_NAME,
     ));
+    let store = FakeStore::start().await;
     let options = sigilo_server::Options {
         tokens: Some(policy.clone()),
-        attachments: Some(std::sync::Arc::new(FakeStore)),
+        objects: Some(std::sync::Arc::new(store.clone())),
         ..Default::default()
     };
     let delivery = sigilo_server::app_with(pool.clone(), options).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, delivery).await.unwrap() });
-    TokenServices { delivery: url, issuer, host, policy, pool }
+    TokenServices { delivery: url, issuer, host, policy, pool, store }
 }
 
 /// A host that answers the policy webhook with `decide`, after checking the signature with `key`.
@@ -284,20 +290,67 @@ pub async fn start_mirror(issuer_url: &str) -> String {
     url
 }
 
-/// An object storage that signs nothing: it makes up URLs that say what they were asked for.
-pub struct FakeStore;
+/// An object storage in memory: it signs nothing, and serves what the URLs it makes up say.
+#[derive(Clone)]
+pub struct FakeStore {
+    base: String,
+    pub objects: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+}
 
-impl sigilo_server::AttachmentStore for FakeStore {
+impl FakeStore {
+    pub async fn start() -> Self {
+        use axum::{
+            body::Bytes,
+            extract::{Path, State},
+            routing::get,
+            Router,
+        };
+        type Objects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
+        let objects = Objects::default();
+        let router = Router::new()
+            .route(
+                "/o/{*key}",
+                get(|State(o): State<Objects>, Path(key): Path<String>| async move {
+                    match o.lock().unwrap().get(&key) {
+                        Some(bytes) => (StatusCode::OK, bytes.clone()),
+                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                    }
+                })
+                .put(|State(o): State<Objects>, Path(key): Path<String>, body: Bytes| async move {
+                    o.lock().unwrap().insert(key, body.to_vec());
+                    StatusCode::OK
+                }),
+            )
+            .with_state(objects.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/o/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Self { base, objects }
+    }
+
+    pub fn count(&self, prefix: &str) -> usize {
+        self.objects.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).count()
+    }
+}
+
+impl sigilo_server::ObjectStore for FakeStore {
     fn urls(
         &self,
-        id: &[u8; 16],
-        size: u64,
-        expires_in: u32,
+        object: &str,
+        _size: u64,
+        _lifetime: u32,
     ) -> Result<sigilo_server::Links, sigilo_server::StoreError> {
-        let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        Ok(sigilo_server::Links {
-            upload: format!("https://objects.test/{id}?put&size={size}&ttl={expires_in}"),
-            download: format!("https://objects.test/{id}"),
+        let url = format!("{}{object}", self.base);
+        Ok(sigilo_server::Links { upload: url.clone(), download: url })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        object: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), sigilo_server::StoreError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.objects.lock().unwrap().remove(object);
+            Ok(())
         })
     }
 }

@@ -1,0 +1,556 @@
+//! The backup box, on the device's side (spec/09): writing entries, reading the box with the recovery key, and
+//! coming back to a new device from it.
+
+use std::collections::HashMap;
+
+use sigilo_proto::{
+    backup::{self, BoxDeviceBody, BoxEntry, BoxEntryTbs, BoxEntryType, BoxGroupBody, BoxReadAccess, BoxWriteAccess},
+    frames::{BoxEntryRef, BoxListings, BoxUrl, BoxWriter, CreateBox, DeleteBox, ListBox, PutBoxEntry},
+    token::sha256,
+};
+
+use super::*;
+
+/// A box's id and, on a personal device, the two seeds the read access is made of.
+type Seeds = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+/// A group's id, queue, knock key and rotation secret, as the database keeps them.
+type GroupSecrets = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+/// An entry to write: its type and slot, its body, and what a change in it is judged by.
+type Change = (BoxEntryType, [u8; 16], Vec<u8>, Vec<u8>);
+
+/// The most listings asked for at once.
+const PAGE: u16 = 500;
+
+fn backup_error(e: backup::Error) -> Error {
+    Error::Refused(match e {
+        backup::Error::Malformed => "a box entry is malformed",
+        backup::Error::WrongKey => "that key doesn't open this box",
+    })
+}
+
+fn http(e: impl std::fmt::Display) -> Error {
+    Error::Transport(e.to_string())
+}
+
+/// A new recovery key: 32 random bytes the app shows once, as words, and never stores (spec/09 §9.1). Writing
+/// them as words, and reading them back, is the app's.
+pub fn new_recovery_key() -> [u8; 32] {
+    rand::random()
+}
+
+/// The box a recovery key stands for.
+pub fn recovery_access(recovery_key: &[u8; 32]) -> Result<BoxReadAccess, Error> {
+    Ok(BoxReadAccess::from_recovery_key(&CryptoProvider::new().map_err(Error::mls)?, recovery_key))
+}
+
+fn url(answer: &[u8]) -> Result<String, Error> {
+    let url = BoxUrl::tls_deserialize_exact(answer).map_err(Error::transport)?.url;
+    String::from_utf8(url.as_slice().to_vec()).map_err(Error::transport)
+}
+
+/// What a device that is in the box wrote and a reader found: signed by that device, under the user's identity
+/// key, and opened.
+#[derive(Debug, Clone)]
+pub struct BoxItem {
+    pub entry_id: [u8; 16],
+    /// The order the delivery service took the entry in.
+    pub seq: u64,
+    /// The writer's credential: which user, which device.
+    pub credential: mls::DeviceCredential,
+    pub entry_type: BoxEntryType,
+    pub slot: [u8; 16],
+    pub counter: u64,
+    pub body: Vec<u8>,
+}
+
+/// Every entry of the box that opens and whose signature and credential are right, newest first among those of
+/// one device and one thing.
+async fn list_items(connection: &mut Connection, access: &BoxReadAccess) -> Result<Vec<BoxItem>, Error> {
+    let crypto = CryptoProvider::new().map_err(Error::mls)?;
+    let (_, private) = access.box_keys(&crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
+    let (read, client) = (access.read_key(), reqwest::Client::new());
+    let (mut items, mut after_seq) = (Vec::new(), 0);
+    loop {
+        let list = ListBox { box_id: access.box_id, after_seq, max: PAGE };
+        let answer = connection.request(RequestType::ListBox, &list, Some(&read)).await?;
+        let listings = BoxListings::tls_deserialize_exact(answer).map_err(Error::transport)?.entries;
+        let Some(last) = listings.last() else { return Ok(items) };
+        after_seq = last.seq;
+        for listing in listings {
+            let get = BoxEntryRef { box_id: access.box_id, entry_id: listing.entry_id };
+            let answer = match connection.request(RequestType::GetBoxEntry, &get, Some(&read)).await {
+                Ok(answer) => answer,
+                Err(Error::Server(Status::NotFound)) => continue,
+                Err(e) => return Err(e),
+            };
+            // An entry whose upload never finished isn't there: the writer deletes it, or it stays unread.
+            let Ok(response) = client.get(url(&answer)?).send().await else { continue };
+            let Ok(blob) = response.error_for_status().map_err(http)?.bytes().await else { continue };
+            let Ok(entry) = backup::open_entry(
+                &crypto,
+                CIPHERSUITE.hpke_config(),
+                &access.box_id,
+                &private,
+                &listing.entry_id,
+                &blob,
+            ) else {
+                continue;
+            };
+            let Some(credential) = entry.verify() else { continue };
+            items.push(BoxItem {
+                entry_id: listing.entry_id,
+                seq: listing.seq,
+                credential,
+                entry_type: entry.tbs.entry_type,
+                slot: entry.tbs.slot,
+                counter: entry.tbs.counter,
+                body: entry.tbs.body.as_slice().to_vec(),
+            });
+        }
+    }
+}
+
+/// What the box holds: for each device and thing, the entry with the highest counter (spec/09 §9.2). It doesn't
+/// say the entries are the user's: a device with a writer key can write anything, and a restore checks (see
+/// [`Device::restore`]).
+pub async fn read_box(connection: &mut Connection, access: &BoxReadAccess) -> Result<Vec<BoxItem>, Error> {
+    let mut newest: HashMap<([u8; 16], u8, [u8; 16]), BoxItem> = HashMap::new();
+    for item in list_items(connection, access).await? {
+        let key = (item.credential.device_id, item.entry_type as u8, item.slot);
+        if newest.get(&key).is_none_or(|other| other.counter < item.counter) {
+            newest.insert(key, item);
+        }
+    }
+    let mut items: Vec<_> = newest.into_values().collect();
+    items.sort_by_key(|i| i.seq);
+    Ok(items)
+}
+
+/// Deletes the box and everything in it. Whoever has the read key can.
+pub async fn delete_box(connection: &mut Connection, access: &BoxReadAccess) -> Result<(), Error> {
+    let request = DeleteBox { box_id: access.box_id };
+    connection.request(RequestType::DeleteBox, &request, Some(&access.read_key())).await.map(drop)
+}
+
+/// Registers a writer key, a device's own or one of a shared terminal it approved. Whoever has the read key can.
+pub async fn add_box_writer(
+    connection: &mut Connection,
+    access: &BoxReadAccess,
+    writer: &[u8; 32],
+) -> Result<(), Error> {
+    let request = BoxWriter { box_id: access.box_id, writer: VLBytes::new(writer.to_vec()) };
+    connection.request(RequestType::AddBoxWriter, &request, Some(&access.read_key())).await.map(drop)
+}
+
+/// Takes a writer key out, as when a device is revoked (spec/09 §9.5). What it wrote stays: see
+/// [`delete_box_entries_of`].
+pub async fn remove_box_writer(
+    connection: &mut Connection,
+    access: &BoxReadAccess,
+    writer: &[u8; 32],
+) -> Result<(), Error> {
+    let request = BoxWriter { box_id: access.box_id, writer: VLBytes::new(writer.to_vec()) };
+    connection.request(RequestType::RemoveBoxWriter, &request, Some(&access.read_key())).await.map(drop)
+}
+
+/// Deletes every entry the device wrote that the reader can open, as when a device is revoked (spec/09 §9.5).
+/// Returns how many. Which writer key was the device's is for the caller to know: the box doesn't say.
+pub async fn delete_box_entries_of(
+    connection: &mut Connection,
+    access: &BoxReadAccess,
+    device_id: [u8; 16],
+) -> Result<usize, Error> {
+    let mut deleted = 0;
+    for item in list_items(connection, access).await?.into_iter().filter(|i| i.credential.device_id == device_id) {
+        let request = BoxEntryRef { box_id: access.box_id, entry_id: item.entry_id };
+        match connection.request(RequestType::DeleteBoxEntry, &request, Some(&access.read_key())).await {
+            Ok(_) => deleted += 1,
+            Err(Error::Server(Status::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(deleted)
+}
+
+/// A device that came back from a box.
+pub struct BoxRestored {
+    pub device: Device,
+    /// The user's identity key, from the box. A personal device keeps it ([`Device::keep_identity_key`]); a shared
+    /// terminal doesn't.
+    pub identity: SigningKey,
+    /// The groups it is back in.
+    pub groups: Vec<GroupId>,
+    /// The queues of groups it couldn't come back to: none of the secrets in the box opens them, or they have no
+    /// GroupInfo. Someone of the group has to add this device again.
+    pub skipped: Vec<[u8; 16]>,
+}
+
+impl Device {
+    fn box_row(&self) -> Result<Option<(BoxWriteAccess, SigningKey)>, Error> {
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row("SELECT box_id, box_public_key, writer_key FROM box", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        row.map(|(id, public, writer)| {
+            Ok((
+                BoxWriteAccess { box_id: array(id)?, box_public_key: VLBytes::new(public) },
+                SigningKey::from_bytes(&array(writer)?),
+            ))
+        })
+        .transpose()
+    }
+
+    /// This device's signature key, which a `device` entry carries. The library keeps the private part where only a
+    /// serialization reaches it.
+    ///
+    /// shortcut: the copy in the serialization isn't zeroed when it's dropped. It's the same key the database holds.
+    fn signature_seed(&self) -> Result<[u8; 32], Error> {
+        let json = serde_json::to_value(&self.signer).map_err(Error::mls)?;
+        let bytes: Vec<u8> = json
+            .get("private")
+            .and_then(|p| p.as_array())
+            .map(|p| p.iter().filter_map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok())).collect())
+            .unwrap_or_default();
+        array(bytes)
+    }
+
+    /// What this device needs to write to its user's box, if it has it.
+    pub fn box_write_access(&self) -> Result<Option<BoxWriteAccess>, Error> {
+        Ok(self.box_row()?.map(|(access, _)| access))
+    }
+
+    /// The box's read access, on a personal device only.
+    pub fn box_read_access(&self) -> Result<Option<BoxReadAccess>, Error> {
+        let row: Option<Seeds> = self
+            .db
+            .query_row("SELECT box_id, hpke_seed, read_seed FROM box", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        match row {
+            Some((id, Some(hpke), Some(read))) => {
+                Ok(Some(BoxReadAccess { box_id: array(id)?, hpke_seed: array(hpke)?, read_seed: array(read)? }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The public part of this device's writer key: what the holder of the read key registers
+    /// ([`add_box_writer`]) for this device to write.
+    pub fn box_writer_key(&self) -> Result<Option<[u8; 32]>, Error> {
+        Ok(self.box_row()?.map(|(_, writer)| writer.verifying_key().to_bytes()))
+    }
+
+    /// Keeps `access` and makes this device's writer key, which has to be registered before it can write. A
+    /// different box than before starts over.
+    pub fn keep_box_write_access(&self, access: &BoxWriteAccess) -> Result<[u8; 32], Error> {
+        if let Some((kept, writer)) = self.box_row()? {
+            if kept == *access {
+                return Ok(writer.verifying_key().to_bytes());
+            }
+        }
+        let writer = SigningKey::from_bytes(&rand::random());
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM box", [])?;
+        tx.execute("DELETE FROM box_written", [])?;
+        tx.execute(
+            "INSERT INTO box (only_row, box_id, box_public_key, writer_key) VALUES (1, ?, ?, ?)",
+            params![access.box_id, access.box_public_key.as_slice(), writer.to_bytes().as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(writer.verifying_key().to_bytes())
+    }
+
+    /// Keeps the read access too, as a personal device does so that it can register the writer keys of the
+    /// terminals it approves. A shared terminal never does.
+    pub fn keep_box_read_access(&self, access: &BoxReadAccess) -> Result<(), Error> {
+        let write = access.write_access(&self.crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
+        self.keep_box_write_access(&write)?;
+        self.db.execute(
+            "UPDATE box SET hpke_seed = ?, read_seed = ?",
+            params![access.hpke_seed.as_slice(), access.read_seed.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Wipes the read access from this device, as a terminal does once its writer key is registered.
+    pub fn forget_box_read_access(&self) -> Result<(), Error> {
+        self.db.execute("UPDATE box SET hpke_seed = NULL, read_seed = NULL", [])?;
+        Ok(())
+    }
+
+    /// Makes the box a recovery key stands for, and puts this device in it as a writer and a reader. The key comes
+    /// from [`new_recovery_key`]; the app shows it once.
+    pub async fn create_box(&mut self, connection: &mut Connection, access: &BoxReadAccess) -> Result<(), Error> {
+        let token = self.next_token()?;
+        let request = CreateBox {
+            token: VLBytes::new(token.clone().unwrap_or_default()),
+            box_id: access.box_id,
+            read_public_key: VLBytes::new(access.read_key().verifying_key().to_bytes().to_vec()),
+        };
+        let created = connection.request(RequestType::CreateBox, &request, None).await;
+        self.settle(token, created)?;
+        self.join_box(connection, access, true).await
+    }
+
+    /// Puts this device in the box a recovery key stands for, as a writer. A shared terminal does it with
+    /// `personal = false`, and so ends up with the write access only.
+    pub async fn join_box(
+        &mut self,
+        connection: &mut Connection,
+        access: &BoxReadAccess,
+        personal: bool,
+    ) -> Result<(), Error> {
+        self.keep_box_read_access(access)?;
+        let writer = self.box_writer_key()?.ok_or(Error::Refused("this device has no box"))?;
+        add_box_writer(connection, access, &writer).await?;
+        if !personal {
+            self.forget_box_read_access()?;
+        }
+        Ok(())
+    }
+
+    /// Writes to the box what changed since the last time: the identity key if this device keeps it, this
+    /// device's own keys, and a group's secrets when its queue or rotation secret changed. Deletes the entries it
+    /// replaces and those of groups this device left. Returns how many entries it wrote.
+    ///
+    /// shortcut: history, files and settings entries (spec/09 §9.3) aren't written yet.
+    pub async fn back_up(&mut self, connection: &mut Connection) -> Result<usize, Error> {
+        let (access, writer) = self.box_row()?.ok_or(Error::Refused("this device has no box"))?;
+        let credential = device_credential(&self.credential.credential).expect("made by this SDK");
+        let device_key = SigningKey::from_bytes(&self.signature_seed()?);
+        let mut changes: Vec<Change> = Vec::new();
+        if let Some(identity) = self.identity_key()? {
+            let body = identity.to_bytes().to_vec();
+            changes.push((BoxEntryType::Identity, [0; 16], body.clone(), body));
+        }
+        let body = BoxDeviceBody {
+            device_id: credential.device_id,
+            credential: VLBytes::new(credential.tls_serialize_detached().map_err(Error::mls)?),
+            signature_private_key: VLBytes::new(device_key.to_bytes().to_vec()),
+        };
+        let body = body.tls_serialize_detached().map_err(Error::mls)?;
+        changes.push((BoxEntryType::Device, [0; 16], body.clone(), body));
+        let mut statement =
+            self.db.prepare("SELECT group_id, queue_id, knock_key, rotation_secret FROM groups WHERE active = 1")?;
+        let groups: Vec<GroupSecrets> =
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+        drop(statement);
+        let provider = self.provider();
+        let mut kept = Vec::new();
+        for (group, queue_id, knock_key, rotation_secret) in groups {
+            let queue_id: [u8; 16] = array(queue_id)?;
+            let body = BoxGroupBody {
+                queue_id,
+                knock_key: array(knock_key)?,
+                rotation_epoch: self.load(&provider, &group)?.epoch().as_u64(),
+                rotation_secret: VLBytes::new(rotation_secret.clone()),
+            };
+            // The epoch alone doesn't make a new entry: only what a restore needs does.
+            let said = [queue_id.as_slice(), &body.knock_key, &rotation_secret].concat();
+            kept.push(queue_id);
+            changes.push((BoxEntryType::Group, queue_id, body.tls_serialize_detached().map_err(Error::mls)?, said));
+        }
+
+        let (client, mut written) = (reqwest::Client::new(), 0);
+        for (entry_type, slot, body, said) in changes {
+            let digest = sha256(&[&[entry_type as u8][..], &slot, &said].concat());
+            let old: Option<(Vec<u8>, Vec<u8>)> = self
+                .db
+                .query_row(
+                    "SELECT entry_id, digest FROM box_written WHERE entry_type = ? AND slot = ?",
+                    params![entry_type as u8, slot],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if old.as_ref().is_some_and(|(_, d)| *d == digest) {
+                continue;
+            }
+            self.db.execute("UPDATE box SET counter = counter + 1", [])?;
+            let counter: i64 = self.db.query_row("SELECT counter FROM box", [], |r| r.get(0))?;
+            let tbs = BoxEntryTbs {
+                entry_type,
+                slot,
+                device_id: credential.device_id,
+                counter: counter as u64,
+                body: VLBytes::new(body),
+            };
+            let entry = BoxEntry::sign(tbs, &credential, &device_key).map_err(backup_error)?;
+            let entry_id: [u8; 16] = rand::random();
+            let blob = backup::seal_entry(&self.crypto, CIPHERSUITE.hpke_config(), &access, &entry_id, &entry)
+                .map_err(backup_error)?;
+            let put = PutBoxEntry { box_id: access.box_id, entry_id, size: blob.len() as u64 };
+            let answer = connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await?;
+            let target = url(&answer)?;
+            let uploaded = client.put(target).body(blob).send().await.and_then(|r| r.error_for_status());
+            if let Err(e) = uploaded {
+                // The delivery service has the entry and the storage doesn't: take it back, so it doesn't count.
+                let _ = delete_entry(connection, &access, &writer, entry_id).await;
+                return Err(http(e));
+            }
+            self.db.execute(
+                "INSERT OR REPLACE INTO box_written VALUES (?, ?, ?, ?)",
+                params![entry_type as u8, slot, entry_id, digest],
+            )?;
+            written += 1;
+            if let Some((old, _)) = old {
+                // shortcut: an old entry that can't be deleted now stays until the box's owner deletes it; a reader
+                // ignores it, because the new one has a higher counter.
+                let _ = delete_entry(connection, &access, &writer, array(old)?).await;
+            }
+        }
+
+        // A group this device left takes its entry with it.
+        let mut statement = self.db.prepare("SELECT slot, entry_id FROM box_written WHERE entry_type = ?")?;
+        let all: Vec<(Vec<u8>, Vec<u8>)> = statement
+            .query_map([BoxEntryType::Group as u8], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(statement);
+        for (slot, entry_id) in all {
+            if !kept.contains(&array::<16>(slot.clone())?) {
+                let _ = delete_entry(connection, &access, &writer, array(entry_id)?).await;
+                self.db.execute(
+                    "DELETE FROM box_written WHERE entry_type = ? AND slot = ?",
+                    params![BoxEntryType::Group as u8, slot],
+                )?;
+            }
+        }
+        Ok(written)
+    }
+
+    /// A new device from the box a recovery key stands for (spec/09 §9.6). Takes the user's identity key, and
+    /// then, if `take_over` names a device of the box, becomes that device again (the same keys, so that its old
+    /// leaf in each group is replaced); otherwise it is a new device of the user. It comes back to every group the
+    /// box has the secrets of, and registers its own writer key; whether it is a personal device or a terminal is
+    /// for the app to say afterwards ([`Device::keep_identity_key`], [`Device::keep_box_read_access`]).
+    ///
+    /// Only what the oldest identity entry vouches for counts: a device that can write to the box could write an
+    /// identity entry of its own, but it can't write an older one.
+    pub async fn restore(
+        path: &Path,
+        key: &[u8; 32],
+        connection: &mut Connection,
+        access: &BoxReadAccess,
+        take_over: Option<[u8; 16]>,
+    ) -> Result<BoxRestored, Error> {
+        let items = read_box(connection, access).await?;
+        let (identity, user_id) = items
+            .iter()
+            .filter(|i| i.entry_type == BoxEntryType::Identity)
+            .find_map(|i| {
+                let identity = SigningKey::from_bytes(&i.body.clone().try_into().ok()?);
+                (identity.verifying_key().to_bytes() == i.credential.identity_key.as_slice())
+                    .then_some((identity, i.credential.user_id))
+            })
+            .ok_or(Error::Refused("the box has no identity key"))?;
+        let ours = |i: &&BoxItem| {
+            i.credential.user_id == user_id
+                && i.credential.identity_key.as_slice() == identity.verifying_key().as_bytes()
+        };
+
+        let mut device = match take_over {
+            None => Self::create(path, key, &identity, user_id)?,
+            Some(device_id) => {
+                let body = items
+                    .iter()
+                    .filter(ours)
+                    .filter(|i| i.entry_type == BoxEntryType::Device && i.credential.device_id == device_id)
+                    .find_map(|i| BoxDeviceBody::tls_deserialize_exact(&i.body).ok())
+                    .ok_or(Error::Refused("the box has no such device"))?;
+                Self::take_over(path, key, &body)?
+            }
+        };
+        device.join_box(connection, access, false).await?;
+
+        let mut queues: Vec<[u8; 16]> = Vec::new();
+        let mut candidates: HashMap<[u8; 16], Vec<BoxGroupBody>> = HashMap::new();
+        for body in items
+            .iter()
+            .filter(ours)
+            .filter(|i| i.entry_type == BoxEntryType::Group)
+            .filter_map(|i| BoxGroupBody::tls_deserialize_exact(&i.body).ok())
+        {
+            if !queues.contains(&body.queue_id) {
+                queues.push(body.queue_id);
+            }
+            candidates.entry(body.queue_id).or_default().push(body);
+        }
+        let (mut groups, mut skipped) = (Vec::new(), Vec::new());
+        for queue_id in queues {
+            // The newest secret first: the one that opens the queue is the current one (spec/09 §9.6).
+            let mut bodies = candidates.remove(&queue_id).unwrap_or_default();
+            bodies.sort_by_key(|b| std::cmp::Reverse(b.rotation_epoch));
+            let mut joined = None;
+            for body in bodies {
+                let row = GroupRow {
+                    queue: mls::Queue { queue_id, knock_key: body.knock_key },
+                    rotation_secret: body.rotation_secret.as_slice().to_vec(),
+                    next_rotation_secret: None,
+                    cursor: 0,
+                    pending_commit: None,
+                    pending_external: None,
+                    group_info_stale: true,
+                    active: true,
+                };
+                match device.external_join(connection, &row).await {
+                    Ok(group) => {
+                        joined = Some(group);
+                        break;
+                    }
+                    Err(
+                        Error::Server(Status::BadSignature | Status::NotFound) | Error::KeyOutdated | Error::Refused(_),
+                    ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            match joined {
+                // The external commit goes into the queue now, and the GroupInfo slot gets its new epoch.
+                Some(group) => {
+                    device.sync(connection, &group).await?;
+                    groups.push(group);
+                }
+                None => skipped.push(queue_id),
+            }
+        }
+        Ok(BoxRestored { device, identity, groups, skipped })
+    }
+
+    /// A device made again from the keys its box kept.
+    fn take_over(path: &Path, key: &[u8; 32], body: &BoxDeviceBody) -> Result<Self, Error> {
+        let db = store::open(path, key)?;
+        if db.query_row("SELECT count(*) FROM device", [], |r| r.get::<_, i64>(0))? != 0 {
+            return Err(Error::Refused("this database already has a device"));
+        }
+        let private = SigningKey::from_bytes(&array(body.signature_private_key.as_slice().to_vec())?);
+        let public = private.verifying_key().to_bytes();
+        let credential =
+            mls::DeviceCredential::tls_deserialize_exact(body.credential.as_slice()).map_err(Error::mls)?;
+        if credential.device_id != body.device_id || !credential.verify(&public) {
+            return Err(Error::Refused("the box's device entry doesn't match its credential"));
+        }
+        let crypto = CryptoProvider::new().map_err(Error::mls)?;
+        let signer =
+            SignatureKeyPair::from_raw(CIPHERSUITE.signature_algorithm(), private.to_bytes().to_vec(), public.to_vec());
+        let tx = db.unchecked_transaction()?;
+        signer.store(Provider::new(&crypto, &db).storage()).map_err(Error::mls)?;
+        tx.execute(
+            "INSERT INTO device VALUES (1, ?, ?, ?)",
+            params![credential.user_id, public.as_slice(), body.credential.as_slice()],
+        )?;
+        tx.execute("INSERT INTO pins VALUES (?, ?)", params![credential.user_id, credential.identity_key.as_slice()])?;
+        tx.commit()?;
+        drop(db);
+        Self::open(path, key)
+    }
+}
+
+/// Deletes an entry as the writer that wrote it.
+async fn delete_entry(
+    connection: &mut Connection,
+    access: &BoxWriteAccess,
+    writer: &SigningKey,
+    entry_id: [u8; 16],
+) -> Result<(), Error> {
+    let request = BoxEntryRef { box_id: access.box_id, entry_id };
+    connection.request(RequestType::DeleteBoxEntry, &request, Some(writer)).await.map(drop)
+}

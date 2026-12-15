@@ -9,9 +9,12 @@
 //!   `SIGILO_LIMIT_WELCOMES_PER_HOUR` (120), `SIGILO_LIMIT_MAILBOX_BYTES` (64 MiB),
 //!   `SIGILO_LIMIT_QUEUE_READS_PER_MINUTE` (1200), `SIGILO_LIMIT_MAILBOX_READS_PER_MINUTE` (600),
 //!   `SIGILO_LIMIT_QUEUE_SUBSCRIBERS` (2000);
+//! - the backup boxes (spec/09): `SIGILO_LIMIT_BOX_BYTES` (1 GiB), `SIGILO_LIMIT_BOX_ENTRY_BYTES` (32 MiB),
+//!   `SIGILO_LIMIT_BOX_WRITERS` (64), `SIGILO_LIMIT_BOX_REQUESTS_PER_MINUTE` (600),
+//!   `SIGILO_BOX_IDLE_EXPIRY_DAYS` (365);
 //! - `SIGILO_DEV_NO_TOKENS=1` instead of the three above: nothing costs a token. For development only.
 //!
-//! `CreateAttachment` answers `not_found` until an object storage is plugged in (`app_with`).
+//! `CreateAttachment` and the backup box answer `not_found` until an object storage is plugged in (`app_with`).
 
 use std::{sync::Arc, time::Duration};
 
@@ -54,6 +57,11 @@ async fn main() -> Result<(), Failure> {
         queue_reads_per_minute: number("SIGILO_LIMIT_QUEUE_READS_PER_MINUTE", 1200)?.try_into()?,
         mailbox_reads_per_minute: number("SIGILO_LIMIT_MAILBOX_READS_PER_MINUTE", 600)?.try_into()?,
         queue_subscribers: number("SIGILO_LIMIT_QUEUE_SUBSCRIBERS", 2000)?.try_into()?,
+        box_bytes: number("SIGILO_LIMIT_BOX_BYTES", 1 << 30)?,
+        box_entry_max: number("SIGILO_LIMIT_BOX_ENTRY_BYTES", 32 << 20)?,
+        box_writers: number("SIGILO_LIMIT_BOX_WRITERS", 64)?.try_into()?,
+        box_requests_per_minute: number("SIGILO_LIMIT_BOX_REQUESTS_PER_MINUTE", 600)?.try_into()?,
+        box_idle_expiry: number("SIGILO_BOX_IDLE_EXPIRY_DAYS", 365)? * 86_400,
     };
     let router = app_with(pool, Options { tokens: policy, limits, ..Options::default() }).await?;
     let listen = std::env::var("SIGILO_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());

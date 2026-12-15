@@ -196,7 +196,7 @@ struct {
 // response: opaque upload_url<V>; opaque download_url<V>;   both pre-signed for the object storage
 ```
 
-`size` is a power of two from 2^10 to 2^30 (`malformed` otherwise). `expires_in` is capped at 30 days and 0 means 30 days. The delivery service records the ID and when it expires, and hands out the two URLs; it never sees the content. The token is spent in the same transaction that records the ID, and a taken ID is `id_taken`. The object storage is the operator's: a service started without one answers `not_found`.
+`size` is a power of two from 2^10 to 2^30 (`malformed` otherwise). `expires_in` is capped at 30 days and 0 means 30 days. The delivery service records the ID and when it expires, and hands out the two URLs; it never sees the content. The token is spent in the same transaction that records the ID, and a taken ID is `id_taken`. The object storage is the operator's: a service started without one answers `not_found`. Backup boxes (09, section 9.5) keep their entries in the same storage. The delivery service makes up the name of every object (`attachments/` and the attachment ID, or `boxes/` and a hash of the box ID and the entry ID), so that the storage's own logs don't carry either ID.
 
 The content is encrypted by the client with a fresh key sent inside the group's message, and padded to a power of two. The format of that encryption is outside v0.
 
@@ -230,8 +230,11 @@ struct {
   | `Fetch` and `Subscribe` per minute, all readers together (1200) | a queue | `rate_limited` |
   | `FetchMailbox` per minute (600) | a mailbox | `rate_limited` |
   | subscribers at once (2000) | a queue | `quota_exceeded` |
+  | padded bytes stored (1 GiB) and an entry's size (32 MiB) | a box | `quota_exceeded`, `malformed` |
+  | writer keys at once (64) | a box | `quota_exceeded` |
+  | signed requests per minute (600) | a box | `rate_limited` |
 
-  A request that is refused takes no sequence number and nothing from the allowance. The rates are counted in a sliding window of a minute, an hour or a day: the count of the current window plus the share of the last one that still overlaps, so a boundary doesn't let twice the rate through. Reads and subscribers are counted in memory by each instance, because counting a read in the database would turn it into a write on the row that every publisher waits for; with several instances those limits are that many times larger. Only a request with a valid signature is counted, so nobody can use up a queue's reads without its key. A subscription is released when the connection unsubscribes or hangs up. The room comes back when the retention deletes an item. The envelope size is bounded by its bucket (03, section 3.1), and the GroupInfo slot holds one envelope, so neither counts here.
+  A request that is refused takes no sequence number and nothing from the allowance. The rates are counted in a sliding window of a minute, an hour or a day: the count of the current window plus the share of the last one that still overlaps, so a boundary doesn't let twice the rate through. Reads and subscribers are counted in memory by each instance, because counting a read in the database would turn it into a write on the row that every publisher waits for; with several instances those limits are that many times larger. Only a request with a valid signature is counted, so nobody can use up a queue's reads, or a box's requests, without its key. A subscription is released when the connection unsubscribes or hangs up. The room comes back when the retention deletes an item. The envelope size is bounded by its bucket (03, section 3.1), and the GroupInfo slot holds one envelope, so neither counts here.
 
 ## 5.10 What the delivery service MUST NOT do
 
