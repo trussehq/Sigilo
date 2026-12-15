@@ -1,6 +1,6 @@
 # 7. Anonymous tokens
 
-Creating a queue, a mailbox or an attachment, and knocking on a queue (05), costs one anonymous token. The token issuer knows who asked for tokens; the delivery service knows where each one was spent. Blind signatures keep the two from being linked.
+Creating a queue, a mailbox, an attachment or a backup box, and knocking on a queue (05, 09), costs one anonymous token. The token issuer knows who asked for tokens; the delivery service knows where each one was spent. Blind signatures keep the two from being linked.
 
 Sigilo uses Privacy Pass as specified in [RFC 9576](https://www.rfc-editor.org/rfc/rfc9576.html) (architecture), [RFC 9577](https://www.rfc-editor.org/rfc/rfc9577.html) (challenges and tokens) and [RFC 9578](https://www.rfc-editor.org/rfc/rfc9578.html) (issuance), with token type `0x0002`: blind RSA with a 2048-bit key, publicly verifiable.
 
@@ -43,7 +43,7 @@ challenge_digest = SHA-256(TokenChallenge)
 
 ## 7.4 Redemption
 
-The `token` field of `CreateQueue`, `CreateMailbox`, `CreateAttachment` or `Knock` (05) holds a `Token` (RFC 9577, section 2.2). The delivery service:
+The `token` field of `CreateQueue`, `CreateMailbox`, `CreateAttachment`, `Knock` (05) or `CreateBox` (09) holds a `Token` (RFC 9577, section 2.2). The delivery service:
 
 1. checks that `token_type` is `0x0002` and `challenge_digest` is the one of section 7.2;
 2. verifies `authenticator` with the issuer key named by `token_key_id`, among the current and the previous one;

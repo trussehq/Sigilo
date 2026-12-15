@@ -10,6 +10,7 @@ The delivery service stores and forwards envelopes. It has no notion of users or
 | **GroupInfo slot** | The queue's `queue_id` | With the queue | The queue authorization key |
 | **Mailbox** | `mailbox_id`, 16 random bytes | An anonymous token | The mailbox key (section 5.7), to read; anyone may post |
 | **Attachment** | `attachment_id`, 16 random bytes | An anonymous token | Knowing the `attachment_id` (section 5.8) |
+| **Box** (backup) | `box_id`, derived from the recovery key | An anonymous token | Writer keys to add, the read key to read ([09](09-backup.md), section 9.5) |
 
 ## 5.2 Transport
 
@@ -34,6 +35,8 @@ enum {
   put_group_info(6), get_group_info(7), rotate_queue_key(8),
   create_mailbox(9), post_welcome(10), fetch_mailbox(11), delete_mailbox(12),
   create_attachment(13), knock(14),
+  create_box(15), add_box_writer(16), remove_box_writer(17), put_box_entry(18),
+  delete_box_entry(19), list_box(20), get_box_entry(21), delete_box(22),
   (255)
 } RequestType;
 
@@ -211,7 +214,7 @@ These are tested (architecture, section 19):
 
 1. Accept any field that names a user or a device.
 2. Store anything that links two queues or two mailboxes: no per-reader state, no shared keys, no connection logs.
-3. Write a queue ID, mailbox ID, attachment ID, token or IP address to a log line, a metric label or a trace attribute.
+3. Write a queue ID, mailbox ID, attachment ID, box ID, writer key, token or IP address to a log line, a metric label or a trace attribute.
 4. Share a database, credentials or logs with the directory.
 
 ## 5.11 Open questions

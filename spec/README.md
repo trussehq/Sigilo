@@ -20,8 +20,9 @@ Everything in this folder is licensed under [CC BY 4.0](LICENSE), not under the 
 | 6 | [Directory API](06-directory-api.md) | Users, devices and KeyPackages over HTTP, and the policy webhook |
 | 7 | [Anonymous tokens](07-anonymous-tokens.md) | Issuing and redeeming Privacy Pass tokens |
 | 8 | [Calls](08-calls.md) | Call invitations, room names and media keys |
+| 9 | [Backup](09-backup.md) | The box: keys from the recovery key, entries, quota and its API |
 
-Not in v0: the backup format, history transfer between devices, attachments' content encryption, ephemeral signals' content, key transparency. They come with the deliveries that use them.
+Not in v0: history transfer between devices, attachments' content encryption, ephemeral signals' content, key transparency. They come with the deliveries that use them.
 
 ## Conventions
 
