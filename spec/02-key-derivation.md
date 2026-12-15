@@ -38,7 +38,7 @@ It mirrors `ExpandWithLabel` of RFC 9420, section 8, with another prefix, so no 
 
 ## 2.4 Per-envelope keys
 
-Every envelope carries a random 32-byte `salt` (03). With the envelope's secret `S` (`epoch_outer_secret` or `resync_secret`):
+Every envelope carries a random 32-byte `salt` (03). With the envelope's secret `S` (`epoch_outer_secret`, `resync_secret` or the queue's `knock_key`):
 
 ```
 key   = SigiloExpandWithLabel(S, "envelope key",   salt, AEAD.Nk)

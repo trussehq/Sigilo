@@ -18,11 +18,14 @@ Every leaf MUST list these in its capabilities, and every group MUST require `si
 ## 4.2 Queue and mailbox
 
 ```
-struct { opaque queue_id[16]; }   SigiloQueue;
+struct {
+  opaque queue_id[16];
+  opaque knock_key[32];   // random, chosen with the queue (section 4.8)
+} SigiloQueue;
 struct { opaque mailbox_id[16]; } SigiloMailbox;
 ```
 
-- Every group has a `sigilo_queue` extension from epoch 0. Its `queue_id` names the queue where the group's envelopes go (05).
+- Every group has a `sigilo_queue` extension from epoch 0. Its `queue_id` names the queue where the group's envelopes go (05). Its `knock_key` doesn't change when members are removed, unlike everything in [02](02-key-derivation.md), so that a device with an out-of-date backup can still reach the group. Former members keep it: it hides join requests from the delivery service, it doesn't authenticate them.
 - Every KeyPackage has a `sigilo_mailbox` extension with the mailbox of the device that published it. Whoever adds that device posts the Welcome there. The KeyPackage is signed by the device, so the directory can't redirect a Welcome to another mailbox.
 
 ## 4.3 Policy
@@ -92,17 +95,44 @@ A commit is valid if, and only if, all of these hold:
 
 - **Uploading the GroupInfo.** The committer of a winning commit uploads a GroupInfo for the new epoch, as a `group_info` envelope, to the queue's slot (05, section 5.5). Another member MAY upload one if it has processed the queue to its end and the slot looks older than its epoch. The slot keeps only the latest upload.
 - **Rejoining.** A device whose cursor is older than the queue's retention (05 returns `cursor_expired`) downloads the slot, opens it with its `resync_secret` and sends an external commit that removes its old leaf and adds a fresh one (RFC 9420, section 12.4.3.2). The new leaf has a new encryption key and **the same signature key** and credential: the signature key is how the old leaf is recognized as the joiner's own.
-- **When that fails.** If the slot doesn't open, a rotation happened while the device was away: someone was removed. The device asks the user's other devices, through the self group, to add it again with a Welcome. If none can, it's out until another member adds it.
+- **When that fails.** If the slot doesn't open, a rotation happened while the device was away: someone was removed. The device asks the user's other devices, through the self group, to add it again with a Welcome. If none can, it sends a join request (section 4.8).
 - MLS secret state is never restored from a backup (architecture, section 10). A restored device always rejoins with a fresh leaf.
-- **Restoring a device.** The backup holds, for each device, its `device_id`, credential and signature key, and for each group its queue ID and rotation secret (architecture, section 10). The signature key is a long-term key, not epoch state. A restored client takes over one **lost** device and replaces its leaves with the external commit above. It MUST NOT take over a device that was stolen or is still in use: that one is revoked (01, section 1.6), and the restored client registers as a new device that a member has to add.
-- **[open]** When a user's only device can't be taken over (it was stolen, or the group rotated after its last backup entry), no member learns that the new device has to be added. For a stolen device, its leaves also stay until someone removes them. A candidate for the first case: a join request, an envelope under the resync key with the new device's KeyPackage and the revocation. It can't work after a rotation.
+- **Restoring a device.** The backup holds, for each device, its `device_id`, credential and signature key, and for each group its queue ID, knock key and rotation secret (architecture, section 10). The signature key is a long-term key, not epoch state. A restored client takes over one **lost** device and replaces its leaves with the external commit above. It MUST NOT take over a device that was stolen or is still in use: that one is revoked (01, section 1.6), and the restored client registers as a new device, which another of the user's devices adds, or a join request (section 4.8).
 - A device that sees its own leaf removed by an external commit it didn't send MUST warn the user and stop using that group: someone else holds its signature key.
 
 ## 4.7 Moving to a new queue
 
 A member who rotates the authorization key maliciously can lock the others out of the queue (05, section 5.6), and then they can't send the commit that would move them. In v0 the recovery is to create a new group with a new queue and add everyone again; the history stays on the devices. **[open]** a recovery that keeps the group.
 
-## 4.8 Open questions
+## 4.8 Join requests
+
+A join request asks a group to add a device that can't get back in by itself: its user has no other device in the group, and it can't take over the old leaf (the device was stolen, or the group rotated after the last backup entry). The new device needs the group's `queue_id` and `knock_key`, which it has from the backup, and an anonymous token.
+
+```
+struct {
+  opaque user_id[16];
+  opaque device_id[16];
+  uint64 revoked_at;
+  opaque signature<V>;                        // 01, section 1.6
+} SignedDeviceRevocation;
+
+struct {
+  KeyPackage key_package;                     // a new device_id, credential signed by the user identity key
+  SignedDeviceRevocation revocations<V>;      // the devices it replaces, if any
+} JoinRequest;
+```
+
+It goes to the group's queue as a `join_request` envelope (03) with `knock` (05, section 5.4). A member that may add users under the policy (and remove them, when there are leaves to remove), and processes it, adds the device only if all of these hold, and otherwise ignores it:
+
+1. The KeyPackage passes 01, section 1.3, with the identity key this client **already pinned** for that `user_id`. Never a key it sees for the first time.
+2. The `user_id` has a leaf in the group, or this client removed the user's last leaf **only because that device was revoked**, not to take the user out of the group.
+3. The `device_id` isn't revoked and, as far as this client knows, was never in the group.
+
+It first removes the leaves named in `revocations` (each signature verifies under the same identity key) in a commit of their own (section 4.5, rule 4), then adds the device, and shows the group that the user added a device. If another member got there first, the device is already in and the request is dropped.
+
+**[open]** whether a member should confirm before adding. Whoever holds a user's recovery key can get a device added this way; the group sees it.
+
+## 4.9 Open questions
 
 1. Deterministic validation across SDK versions (section 4.5).
 2. Insider lockout and its recovery (section 4.7, and architecture section 8).

@@ -33,7 +33,7 @@ enum {
   create_queue(1), publish(2), fetch(3), subscribe(4), unsubscribe(5),
   put_group_info(6), get_group_info(7), rotate_queue_key(8),
   create_mailbox(9), post_welcome(10), fetch_mailbox(11), delete_mailbox(12),
-  create_attachment(13),
+  create_attachment(13), knock(14),
   (255)
 } RequestType;
 
@@ -79,6 +79,13 @@ struct {
 // response: uint64 seq
 
 struct {
+  opaque token<V>;                       // 07
+  opaque queue_id[16];
+  opaque envelope<V>;                    // join_request (04, section 4.8)
+} Knock;                                 // not signed: the token pays
+// response: empty
+
+struct {
   opaque queue_id[16];
   uint64 after_seq;
   uint16 max;
@@ -97,6 +104,7 @@ struct {
 } Subscribe;                             // signed; Unsubscribe has the same body
 ```
 
+- A `Knock` is stored like any other item. The server answers `ok` whether or not the queue exists, so it can't be used to find IDs.
 - `seq` is assigned in the same transaction that stores the envelope: per queue it starts at 1, grows by one and has no gaps. That total order is the only consistency guarantee of the service.
 - `Subscribe` first sends what is stored after `after_seq` and then pushes new items as `QueueItem` frames until `Unsubscribe` or disconnect.
 - **Retention.** An envelope is deleted when its age passes the queue's retention (30 days by default, set by the operator) or its `expires_in`, whichever is first. `ephemeral` envelopes are kept at most `ephemeral_ttl` (60 seconds by default) and only pushed to subscribers; `Fetch` doesn't return them after that.

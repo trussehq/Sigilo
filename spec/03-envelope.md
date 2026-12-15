@@ -12,6 +12,7 @@ enum {
   external_commit(3),  // MLS PublicMessage carrying an external commit
   group_info(4),       // MLS GroupInfo with the ratchet_tree extension
   welcome(5),          // MLS Welcome
+  join_request(6),     // JoinRequest (04, section 4.8)
   (255)
 } EnvelopeKind;
 ```
@@ -23,6 +24,7 @@ enum {
 | `external_commit` | `resync_secret` | A queue | 2^8 to 2^20 bytes |
 | `group_info` | `resync_secret` | The queue's GroupInfo slot, never the queue itself | 2^12 to 2^24 bytes |
 | `welcome` | None (section 3.3) | A mailbox | 2^8 to 2^24 bytes |
+| `join_request` | The queue's `knock_key` (04, section 4.2) | A queue, with `knock` | 2^12 to 2^16 bytes |
 
 The buckets are powers of two. A sender uses the smallest bucket that fits. Application content above 48 KiB SHOULD go as an attachment, so ordinary messages stay in the small buckets; the larger buckets exist for commits and Welcomes of large groups, where post-quantum keys and ciphertexts add about 1.2 KB per node. A Welcome carries the whole ratchet tree, about 2.6 KB per leaf: it passes 1 MiB at about 400 leaves. **[open]** a maximum group size; commits reach 1 MiB near 850 leaves when most of the tree is blank.
 
@@ -51,7 +53,7 @@ ciphertext = AEAD.Seal(key, nonce, aad, PaddedContent)
 ```
 
 - `key` and `nonce` come from the kind's outer secret and the envelope's `salt` (02, section 2.4).
-- `content` is the TLS encoding of the `MLSMessage`. For `group_info`, it's an `MLSMessage` with a `GroupInfo` that MUST include the `ratchet_tree` extension.
+- `content` is the TLS encoding of the `MLSMessage`, or of the `JoinRequest` for `join_request`. For `group_info`, it's an `MLSMessage` with a `GroupInfo` that MUST include the `ratchet_tree` extension.
 - The zero padding makes `34 + |PaddedContent| + AEAD tag length` equal to the chosen bucket.
 - `queue_id` in the `aad` binds the envelope to its queue, so the delivery service can't move it to another queue unnoticed.
 

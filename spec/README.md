@@ -15,7 +15,7 @@ Everything in this folder is licensed under [CC BY 4.0](LICENSE), not under the 
 | 1 | [Identity and device credentials](01-identity.md) | The user identity key, the device credential, approving a device, the self group |
 | 2 | [Key derivation](02-key-derivation.md) | Every secret Sigilo derives from an MLS group, and the labels for signatures |
 | 3 | [Envelope](03-envelope.md) | The outer encryption and padding of everything the delivery service carries |
-| 4 | [Group state and commit rules](04-group-state.md) | Sigilo's MLS extensions, the rotation secret, which commits are valid, resync |
+| 4 | [Group state and commit rules](04-group-state.md) | Sigilo's MLS extensions, the rotation secret, which commits are valid, resync, join requests |
 | 5 | [Delivery service API](05-delivery-api.md) | Queues, mailboxes, GroupInfo slots and attachments over WebSocket |
 | 6 | [Directory API](06-directory-api.md) | Users, devices and KeyPackages over HTTP, and the policy webhook |
 | 7 | [Anonymous tokens](07-anonymous-tokens.md) | Issuing and redeeming Privacy Pass tokens |

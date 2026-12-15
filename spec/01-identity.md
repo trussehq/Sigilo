@@ -75,7 +75,7 @@ A new device `N` of a user who already has a device `A`:
 
 `N` MUST take the identity key to pin from **its own leaf in the self group's Welcome**, not from the directory. The Welcome comes end to end from `A`, so a directory that returned a forged identity key to `N` can't make `N` accept it: `A` would never add a leaf whose credential isn't signed by the real identity key.
 
-If the user has no device left, the recovery key opens the backup, which holds the identity private key and the signature keys of the user's devices. The restored client takes over a lost device (04, section 4.6). If that device was stolen, it generates new keys instead and signs its own new credential. The backup format is outside v0.
+If the user has no device left, the recovery key opens the backup, which holds the identity private key and the signature keys of the user's devices. The restored client takes over a lost device (04, section 4.6). If that device was stolen, it generates new keys instead, signs its own new credential, and sends each group a join request (04, section 4.8). The backup format is outside v0.
 
 ## 1.5 Self group
 
