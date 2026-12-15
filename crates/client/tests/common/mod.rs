@@ -175,3 +175,41 @@ impl Person {
 pub fn from(sender: [u8; 16], content: &[u8]) -> Received {
     Received { sender, content: content.to_vec() }
 }
+
+/// The delivery service with tokens on, and the issuer that makes them. The names are what both are configured with.
+pub struct TokenServices {
+    pub delivery: String,
+    pub issuer: String,
+    pub host: Host,
+}
+
+pub const ISSUER_NAME: &str = "issuer.test";
+pub const ORIGIN_NAME: &str = "delivery.test";
+
+/// `quota` tokens per subject and day.
+pub async fn token_services(quota: u32) -> TokenServices {
+    let _starting = STARTING.lock().await;
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database).await.unwrap();
+    let host = Host::new();
+    let entry = sigilo_issuer::KeyEntry {
+        key: sigilo_proto::token::IssuerKey::generate().unwrap(),
+        not_before: now() - 60,
+        not_after: now() + 3600,
+    };
+    let mut config = sigilo_issuer::Config::new("sigilo".into(), host.jwks(), vec![entry]);
+    config.quota = quota;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let router = sigilo_issuer::app(pool.clone(), config).await.unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // The delivery service learns the public keys the way anyone does, from the issuer.
+    let keys = sigilo_client::Issuer::new(&issuer, "", ISSUER_NAME, ORIGIN_NAME).keys().await.unwrap();
+    let policy = sigilo_server::TokenPolicy::new(keys.into_iter().map(|k| k.key).collect(), ISSUER_NAME, ORIGIN_NAME);
+    let delivery = sigilo_server::app_with_tokens(pool, Some(policy)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, delivery).await.unwrap() });
+    TokenServices { delivery: url, issuer, host }
+}

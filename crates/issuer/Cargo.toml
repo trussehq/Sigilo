@@ -1,0 +1,22 @@
+[package]
+name = "sigilo-issuer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sigilo-proto.workspace = true
+sigilo-hostjwt.workspace = true
+tls_codec.workspace = true
+tokio.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+jsonwebtoken.workspace = true
+
+[lints]
+workspace = true

@@ -4,3 +4,4 @@ pub mod crypto;
 pub mod envelope;
 pub mod frames;
 pub mod mls;
+pub mod token;

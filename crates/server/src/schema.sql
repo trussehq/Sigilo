@@ -36,3 +36,9 @@ CREATE TABLE IF NOT EXISTS mailbox_items (
     envelope bytea NOT NULL,
     PRIMARY KEY (mailbox_id, seq)
 );
+-- Tokens already spent, per issuer key (spec/07 §7.4). A key's rows go when the key retires.
+CREATE TABLE IF NOT EXISTS spent_tokens (
+    token_key_id bytea NOT NULL,
+    nonce bytea NOT NULL,
+    PRIMARY KEY (token_key_id, nonce)
+);

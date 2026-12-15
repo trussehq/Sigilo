@@ -6,6 +6,7 @@
 
 mod connection;
 mod directory;
+mod issuer;
 mod store;
 
 use std::{
@@ -17,6 +18,7 @@ use ::tls_codec::{Deserialize, Serialize, VLBytes};
 pub use connection::Connection;
 pub use directory::{Contact, Directory, HostRemoval, Listed};
 use ed25519_dalek::SigningKey;
+pub use issuer::{Issuer, IssuerKeyInfo};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -37,6 +39,9 @@ use store::Provider;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 const DAY: u64 = 86_400;
+/// How long a token waits in the wallet before it's spent, so that fetching and spending don't line up in time
+/// (spec/07 §7.5).
+const TOKEN_MIN_AGE: u64 = 3600;
 /// Epochs whose outer secret is kept, the current one included (spec/02 §2.7).
 const EPOCHS: u64 = 4;
 
@@ -56,6 +61,11 @@ pub enum Error {
     IdentityChanged([u8; 16]),
     /// This device was removed from the group (spec/04 §4.5): it can't send or read there anymore.
     Removed,
+    /// The token issuer answered with this HTTP status and reason.
+    Issuer(u16, String),
+    /// The delivery service wants an anonymous token and this device has none it may spend yet: fetch some with
+    /// [`Device::fetch_tokens`] and wait until they're old enough (spec/07 §7.5).
+    NoToken,
     /// The queue's key changed while this device was away and it can't read the group any more:
     /// [`Device::ask_to_be_added_again`] asks the user's other devices to put it back (spec/04 §4.6).
     KeyOutdated,
@@ -101,6 +111,7 @@ pub struct Device {
     signer: SignatureKeyPair,
     credential: CredentialWithKey,
     pub user_id: [u8; 16],
+    token_min_age: u64,
 }
 
 struct GroupRow {
@@ -299,7 +310,7 @@ impl Device {
         tx.execute("INSERT INTO pins VALUES (?, ?)", params![user_id, identity.verifying_key().to_bytes().to_vec()])?;
         tx.commit()?;
         let credential = CredentialWithKey { credential, signature_key: signer.public().into() };
-        Ok(Self { db, crypto, signer, credential, user_id })
+        Ok(Self { db, crypto, signer, credential, user_id, token_min_age: TOKEN_MIN_AGE })
     }
 
     /// Opens a device made with [`Device::create`]. A wrong key is refused.
@@ -319,7 +330,7 @@ impl Device {
             credential: Credential::new(CredentialType::Other(mls::CREDENTIAL_DEVICE), credential),
             signature_key: public.into(),
         };
-        Ok(Self { db, crypto, signer, credential, user_id: array(user_id)? })
+        Ok(Self { db, crypto, signer, credential, user_id: array(user_id)?, token_min_age: TOKEN_MIN_AGE })
     }
 
     /// This device's ID, the one in its credential.
@@ -447,12 +458,13 @@ impl Device {
 
     pub async fn create_mailbox(&mut self, connection: &mut Connection) -> Result<[u8; 16], Error> {
         let (id, seed): ([u8; 16], [u8; 32]) = (rand::random(), rand::random());
+        let token = self.next_token()?;
         let request = frames::CreateMailbox {
-            token: VLBytes::new(Vec::new()),
+            token: VLBytes::new(token.clone().unwrap_or_default()),
             mailbox_id: id,
             mailbox_public_key: VLBytes::new(SigningKey::from_bytes(&seed).verifying_key().to_bytes().to_vec()),
         };
-        connection.request(RequestType::CreateMailbox, &request, None).await?;
+        self.settle(token, connection.request(RequestType::CreateMailbox, &request, None).await)?;
         self.db.execute("INSERT INTO mailboxes (mailbox_id, seed) VALUES (?, ?)", params![id, seed])?;
         Ok(id)
     }
@@ -554,12 +566,14 @@ impl Device {
             self.new_epoch(&group, &queue)?;
             Ok((id, queue_auth_key(&self.crypto, &rotation_secret, &queue.queue_id)))
         })?;
+        let token = self.next_token()?;
         let request = frames::CreateQueue {
-            token: VLBytes::new(Vec::new()),
+            token: VLBytes::new(token.clone().unwrap_or_default()),
             queue_id: queue.queue_id,
             auth_public_key: VLBytes::new(auth.verifying_key().to_bytes().to_vec()),
         };
-        if let Err(e) = connection.request(RequestType::CreateQueue, &request, None).await {
+        let created = connection.request(RequestType::CreateQueue, &request, None).await;
+        if let Err(e) = self.settle(token, created) {
             // shortcut: a crash right here leaves a group without a queue; a later milestone cleans those up.
             self.atomically(|provider| {
                 self.load(provider, &id)?.delete(provider.storage()).map_err(Error::mls)?;
@@ -1836,5 +1850,73 @@ impl Device {
             .find(|kp| self.device_of(kp) == Some(device_id))
             .ok_or(Error::Refused("no usable KeyPackage for that device"))?;
         self.add_many(connection, group, &[package]).await.map(drop)
+    }
+}
+
+/// The wallet of anonymous tokens (spec/07).
+impl Device {
+    /// How long a token stays in the wallet before this device spends it. The default is an hour.
+    pub fn set_token_min_age(&mut self, seconds: u64) {
+        self.token_min_age = seconds;
+    }
+
+    /// How many tokens are in the wallet, old enough or not.
+    pub fn tokens(&self) -> Result<usize, Error> {
+        Ok(self.db.query_row("SELECT count(*) FROM tokens", [], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    /// Gets `count` tokens from the issuer, in requests of at most 32, with the newest key it signs with now.
+    /// The tokens wait in the wallet until they're old enough to spend (spec/07 §7.5).
+    pub async fn fetch_tokens(&mut self, issuer: &Issuer, count: usize) -> Result<(), Error> {
+        let at = now();
+        let key = issuer
+            .keys()
+            .await?
+            .into_iter()
+            .filter(|k| k.not_before <= at && at <= k.not_after)
+            .max_by_key(|k| k.not_before)
+            .ok_or(Error::Refused("the issuer has no key it signs with now"))?;
+        let mut left = count;
+        while left > 0 {
+            let batch = left.min(32);
+            let made = (0..batch)
+                .map(|_| key.key.request(issuer.challenge_digest()).map_err(|e| Error::transport(e.0)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (requests, pending): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+            let responses = issuer.issue(&requests).await?;
+            let tx = self.db.unchecked_transaction()?;
+            for (pending, response) in pending.into_iter().zip(responses) {
+                let token = pending.finalize(&key.key, &response).map_err(|e| Error::transport(e.0))?;
+                tx.execute("INSERT INTO tokens VALUES (?, ?)", params![token.to_bytes(), at as i64])?;
+            }
+            tx.commit()?;
+            left -= batch;
+        }
+        Ok(())
+    }
+
+    /// The oldest token that has waited long enough, if there is one.
+    fn next_token(&self) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT token FROM tokens WHERE fetched_at <= ? ORDER BY fetched_at, rowid LIMIT 1",
+                [now().saturating_sub(self.token_min_age) as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// What came of a request that carried `token` (or none): a token that worked, or that the delivery service
+    /// refused, is gone from the wallet. An answer of "bad token" to a request with none means it wanted one.
+    fn settle(&self, token: Option<Vec<u8>>, result: Result<Vec<u8>, Error>) -> Result<Vec<u8>, Error> {
+        match (&token, &result) {
+            (Some(token), Ok(_) | Err(Error::Server(Status::BadToken))) => {
+                self.db.execute("DELETE FROM tokens WHERE token = ?", [token])?;
+            }
+            (None, Err(Error::Server(Status::BadToken))) => return Err(Error::NoToken),
+            _ => {}
+        }
+        result
     }
 }

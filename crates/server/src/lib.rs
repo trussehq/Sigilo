@@ -3,7 +3,10 @@
 //! It never logs anything about a request: IDs, keys and addresses stay out of
 //! every output (spec/05 §5.10).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     extract::{
@@ -19,6 +22,7 @@ use sigilo_proto::{
     crypto::verify_with_label,
     envelope::{inspect, Kind},
     frames::*,
+    token::{challenge_digest, Token, TokenKey},
 };
 use sqlx::PgPool;
 use tls_codec::{Deserialize, Serialize, VLBytes};
@@ -32,12 +36,47 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs()
 }
 
-/// Creates the tables and returns the router. Anonymous tokens (spec/07) aren't
-/// implemented yet: anyone can create queues and mailboxes.
+/// What the delivery service needs to check anonymous tokens (spec/07 §7.4): the issuer's public keys, current
+/// and previous, and the digest of the fixed challenge. It shares nothing else with the issuer.
+pub struct TokenPolicy {
+    pub keys: Vec<TokenKey>,
+    pub challenge_digest: [u8; 32],
+}
+
+impl TokenPolicy {
+    pub fn new(keys: Vec<TokenKey>, issuer_name: &str, origin_name: &str) -> Self {
+        Self { keys, challenge_digest: challenge_digest(issuer_name, origin_name) }
+    }
+
+    /// The token's key and nonce, if it's a valid token for this service. It says nothing about whether the
+    /// nonce is already spent.
+    fn check(&self, bytes: &[u8]) -> Result<([u8; 32], [u8; 32]), Status> {
+        let token = Token::from_bytes(bytes).ok_or(Status::BadToken)?;
+        let key = self.keys.iter().find(|k| k.key_id() == token.token_key_id).ok_or(Status::BadToken)?;
+        if token.challenge_digest != self.challenge_digest || !key.verify(&token) {
+            return Err(Status::BadToken);
+        }
+        Ok((token.token_key_id, token.nonce))
+    }
+}
+
+/// Creates the tables and returns the router. Nothing costs a token: anyone can create queues and mailboxes.
+/// Use [`app_with_tokens`] anywhere that isn't a test.
 ///
-/// shortcut: no tokens, rate limits or quotas; add them before any deployment.
+/// shortcut: no rate limits or quotas besides the tokens; add them before any deployment.
 pub async fn app(pool: PgPool) -> Result<Router, sqlx::Error> {
+    app_with_tokens(pool, None).await
+}
+
+/// [`app`], and with a [`TokenPolicy`] a queue or a mailbox costs one token (spec/07 §7.4).
+pub async fn app_with_tokens(pool: PgPool, tokens: Option<TokenPolicy>) -> Result<Router, sqlx::Error> {
     sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
+    if let Some(policy) = &tokens {
+        // When a key retires, its spent set goes with it.
+        let ids: Vec<Vec<u8>> = policy.keys.iter().map(|k| k.key_id().to_vec()).collect();
+        sqlx::query("DELETE FROM spent_tokens WHERE token_key_id <> ALL($1)").bind(ids).execute(&pool).await?;
+    }
+    let tokens = tokens.map(Arc::new);
     let sweeper = pool.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(Duration::from_secs(600));
@@ -58,14 +97,20 @@ pub async fn app(pool: PgPool) -> Result<Router, sqlx::Error> {
             }
         }
     });
-    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(pool))
+    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens }))
 }
 
-async fn upgrade(ws: WebSocketUpgrade, State(pool): State<PgPool>) -> HttpResponse {
-    ws.max_message_size(MAX_FRAME as usize).on_upgrade(move |socket| connection(socket, pool))
+#[derive(Clone)]
+struct Shared {
+    pool: PgPool,
+    tokens: Option<Arc<TokenPolicy>>,
 }
 
-async fn connection(mut socket: WebSocket, pool: PgPool) {
+async fn upgrade(ws: WebSocketUpgrade, State(Shared { pool, tokens }): State<Shared>) -> HttpResponse {
+    ws.max_message_size(MAX_FRAME as usize).on_upgrade(move |socket| connection(socket, pool, tokens))
+}
+
+async fn connection(mut socket: WebSocket, pool: PgPool, tokens: Option<Arc<TokenPolicy>>) {
     let nonce: [u8; 32] = rand::random();
     let hello = Hello { version: 0, nonce, max_frame_size: MAX_FRAME };
     if send(&mut socket, &hello).await.is_err() {
@@ -80,7 +125,7 @@ async fn connection(mut socket: WebSocket, pool: PgPool) {
             break;
         }
         expected += 1;
-        let (status, body) = match handle(&pool, &nonce, &frame).await {
+        let (status, body) = match handle(&pool, tokens.as_deref(), &nonce, &frame).await {
             Ok(body) => (Status::Ok, body),
             Err(status) => (status, Vec::new()),
         };
@@ -175,10 +220,21 @@ async fn rotate(pool: &PgPool, signer: &[u8], request: &RotateQueueKey) -> Resul
     Ok(Vec::new())
 }
 
-async fn create(pool: &PgPool, owner: Owner, token: &[u8], id: &[u8], key: &[u8]) -> Result<Vec<u8>, Status> {
-    if !token.is_empty() {
-        return Err(Status::BadToken);
-    }
+/// Makes a queue or a mailbox. With a [`TokenPolicy`] it costs a token, which is marked spent in the same
+/// transaction that makes the resource: a request that fails leaves the token unspent.
+async fn create(
+    pool: &PgPool,
+    tokens: Option<&TokenPolicy>,
+    owner: Owner,
+    token: &[u8],
+    id: &[u8],
+    key: &[u8],
+) -> Result<Vec<u8>, Status> {
+    let spend = match tokens {
+        None if token.is_empty() => None,
+        None => return Err(Status::BadToken),
+        Some(policy) => Some(policy.check(token)?),
+    };
     let valid = <[u8; 32]>::try_from(key).is_ok_and(|k| VerifyingKey::from_bytes(&k).is_ok());
     if !valid {
         return Err(Status::Malformed);
@@ -187,12 +243,24 @@ async fn create(pool: &PgPool, owner: Owner, token: &[u8], id: &[u8], key: &[u8]
         Owner::Queue => "INSERT INTO queues (queue_id, auth_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
         Owner::Mailbox => "INSERT INTO mailboxes (mailbox_id, auth_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     };
-    let done = sqlx::query(sql).bind(id).bind(key).execute(pool).await.map_err(database)?;
-    if done.rows_affected() == 1 {
-        Ok(Vec::new())
-    } else {
-        Err(Status::IdTaken)
+    let mut tx = pool.begin().await.map_err(database)?;
+    if let Some((key_id, nonce)) = spend {
+        let spent = sqlx::query("INSERT INTO spent_tokens VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(&key_id[..])
+            .bind(&nonce[..])
+            .execute(&mut *tx)
+            .await
+            .map_err(database)?;
+        if spent.rows_affected() != 1 {
+            return Err(Status::BadToken);
+        }
     }
+    let done = sqlx::query(sql).bind(id).bind(key).execute(&mut *tx).await.map_err(database)?;
+    if done.rows_affected() != 1 {
+        return Err(Status::IdTaken);
+    }
+    tx.commit().await.map_err(database)?;
+    Ok(Vec::new())
 }
 
 /// The sequence number is taken and the envelope stored in one statement, so each
@@ -269,11 +337,16 @@ async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Sta
     Items { items }.tls_serialize_detached().map_err(|_| Status::Internal)
 }
 
-async fn handle(pool: &PgPool, nonce: &[u8; 32], frame: &ClientFrame) -> Result<Vec<u8>, Status> {
+async fn handle(
+    pool: &PgPool,
+    tokens: Option<&TokenPolicy>,
+    nonce: &[u8; 32],
+    frame: &ClientFrame,
+) -> Result<Vec<u8>, Status> {
     match frame.request_type {
         RequestType::CreateQueue => {
             let r: CreateQueue = parse(frame)?;
-            create(pool, Owner::Queue, r.token.as_slice(), &r.queue_id, r.auth_public_key.as_slice()).await
+            create(pool, tokens, Owner::Queue, r.token.as_slice(), &r.queue_id, r.auth_public_key.as_slice()).await
         }
         RequestType::Publish => {
             let r: Publish = parse(frame)?;
@@ -325,7 +398,8 @@ async fn handle(pool: &PgPool, nonce: &[u8; 32], frame: &ClientFrame) -> Result<
         }
         RequestType::CreateMailbox => {
             let r: CreateMailbox = parse(frame)?;
-            create(pool, Owner::Mailbox, r.token.as_slice(), &r.mailbox_id, r.mailbox_public_key.as_slice()).await
+            create(pool, tokens, Owner::Mailbox, r.token.as_slice(), &r.mailbox_id, r.mailbox_public_key.as_slice())
+                .await
         }
         RequestType::PostWelcome => {
             let r: PostWelcome = parse(frame)?;

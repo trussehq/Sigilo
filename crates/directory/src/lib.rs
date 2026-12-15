@@ -22,7 +22,7 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
-use jsonwebtoken::{jwk::JwkSet, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::jwk::JwkSet;
 use openmls::prelude::{Credential, CredentialType, KeyPackageIn, ProtocolVersion};
 use openmls_libcrux_crypto::CryptoProvider;
 use serde::Deserialize;
@@ -189,38 +189,20 @@ fn public_key(text: &str) -> Api<Vec<u8>> {
 
 // ---- the host's JWT
 
-#[derive(Deserialize)]
-struct Claims {
-    sub: String,
-    auth_time: Option<u64>,
-    amr: Option<Vec<String>>,
-}
+/// Who the host's JWT says is calling.
+struct Authed(sigilo_hostjwt::Authed);
 
-struct Authed {
-    subject: String,
-    auth_time: Option<u64>,
-    amr: Vec<String>,
+impl std::ops::Deref for Authed {
+    type Target = sigilo_hostjwt::Authed;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Config {
     fn verify(&self, token: &str) -> Option<Authed> {
-        let header = jsonwebtoken::decode_header(token).ok()?;
-        // The algorithm comes from our own list, and the key family has to match it: a token can't pick HS256.
-        if !matches!(header.alg, Algorithm::RS256 | Algorithm::PS256 | Algorithm::ES256 | Algorithm::EdDSA) {
-            return None;
-        }
-        let jwk = match &header.kid {
-            Some(kid) => self.jwks.find(kid)?,
-            None => (self.jwks.keys.len() == 1).then(|| &self.jwks.keys[0])?,
-        };
-        let mut validation = Validation::new(header.alg);
-        validation.set_audience(&[&self.audience]);
-        validation.set_required_spec_claims(&["exp", "sub", "aud"]);
-        if let Some(issuer) = &self.issuer {
-            validation.set_issuer(&[issuer]);
-        }
-        let claims = jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_jwk(jwk).ok()?, &validation).ok()?.claims;
-        Some(Authed { subject: claims.sub, auth_time: claims.auth_time, amr: claims.amr.unwrap_or_default() })
+        sigilo_hostjwt::verify(&self.jwks, &self.audience, self.issuer.as_deref(), token).map(Authed)
     }
 }
 
