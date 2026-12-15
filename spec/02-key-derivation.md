@@ -65,6 +65,7 @@ SigiloVerifyWithLabel(VerificationKey, Label, Content, SignatureValue) =
 | --- | --- | --- | --- |
 | `device credential` | The user identity key | `DeviceCredentialTBS` | 01, section 1.3 |
 | `device revocation` | The user identity key | `DeviceRevocationTBS` | 01, section 1.6 |
+| `host removal` | The directory's host removal key | `HostRemovalTBS` | 01, section 1.6 |
 | `request` | A queue or mailbox authorization key | `SignedRequestTBS` | 05, section 5.3 |
 | `queue key rotation` | The current queue authorization key | `RotateQueueKeyTBS` | 05, section 5.6 |
 

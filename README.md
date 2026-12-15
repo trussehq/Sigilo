@@ -34,7 +34,8 @@ All three server roles can run as one binary in one container. The directory and
 | Extension point | What your system decides |
 | --- | --- |
 | Identity | Who the user is. Any OIDC provider works: the directory checks its JWTs against the provider's JWKS |
-| Policy | A webhook that answers "may A fetch B's keys?" and "may A create groups?" |
+| Policy | A webhook that answers "may A fetch B's keys?" and "how many tokens does A get?" |
+| Removals | Who leaves: your system asks the directory to remove a user or a device, and every client takes them out of its groups |
 | Key storage on the device | How the SDK's local database key is protected, for example with a PIN plus a secret your server holds |
 | Storage | Postgres (two databases: directory and delivery), any S3-compatible store for attachments and backups |
 | Calls | The SDK exposes the MLS exporter, so you can derive media keys for your own SFU (for example LiveKit) |
@@ -43,7 +44,7 @@ The full design is in [docs/architecture.md](docs/architecture.md).
 
 ## Roadmap
 
-0. **Specification and design review:** an external cryptographer reviews the design before any code.
+0. **Specification and design review:** an external cryptographer reviews the design while the first code is written. Nothing is released before that review.
 1. **Core:** delivery service, client SDK, directory, one-to-one and group chat, user identity keys, a post-quantum ciphersuite. Nothing stored reveals who talks to whom.
 2. **Devices and media:** key storage provided by the host app, backup and history transfer, attachments, calls, disappearing messages.
 3. **Abuse control without identity:** anonymous tokens, per-queue limits, an optional hardened mode.

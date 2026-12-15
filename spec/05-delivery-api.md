@@ -169,7 +169,7 @@ struct {
 } DeleteMailbox;                           // signed with the mailbox key
 ```
 
-Mailbox items expire like queue items. The mailbox key isn't derived from the device's MLS keys, so the delivery service can't link the mailbox to a leaf.
+Mailbox items are kept for `mailbox_retention` (180 days by default), longer than queue items, so a device that is off for months still finds its Welcomes. Past that, `FetchMailbox` returns `cursor_expired` like `Fetch`, and the device's other devices add it to the groups it missed (01, section 1.7). The mailbox key isn't derived from the device's MLS keys, so the delivery service can't link the mailbox to a leaf.
 
 ## 5.8 Attachments
 

@@ -12,6 +12,7 @@ Values from the private-use range of the MLS Extension Types registry **[open]**
 | `0xF5A2` | `sigilo_queue` | GroupContext | `SigiloQueue` (section 4.2) |
 | `0xF5A3` | `sigilo_policy` | GroupContext | `SigiloPolicy` (section 4.3) |
 | `0xF5A4` | `sigilo_rotation` | GroupInfo, only inside a Welcome | `SigiloRotation` (section 4.4) |
+| `0xF5A5` | `sigilo_profile` | GroupContext, optional | `SigiloProfile` (section 4.3) |
 
 Every leaf MUST list these in its capabilities, and every group MUST require `sigilo_queue` and `sigilo_policy` with the `required_capabilities` extension.
 
@@ -41,10 +42,19 @@ struct {
   PolicyActor change_settings;
   uint32      disappearing_seconds;  // 0: messages don't disappear
   uint8       self_group;            // 1: a self group (01, section 1.5)
+  opaque      only_users<V>;         // user_ids, 16 bytes each, sorted; if not empty, no other user can join
+  opaque      host_removal_key<V>;   // the directory's (06, section 6.8); empty: the host can't remove anyone
 } SigiloPolicy;
+
+struct {
+  opaque name<V>;                    // UTF-8
+  opaque avatar<V>;                  // an attachment reference (05, section 5.8); empty: none
+} SigiloProfile;
 ```
 
-A client that doesn't know `policy_version` MUST stop processing the group and ask the user to update, instead of guessing. Group names, avatars and other metadata travel inside the group as application messages; they aren't part of the policy.
+- A client that doesn't know `policy_version` MUST stop processing the group and ask the user to update, instead of guessing.
+- A one-to-one conversation is a group whose `only_users` holds its two users, so neither can add a third. `only_users` is set at epoch 0 and never changes.
+- The group's name and picture are in `sigilo_profile`, in the GroupContext, so a member who joins later, by Welcome or by external commit, has them. Other metadata travels as application messages.
 
 ## 4.4 Rotation epochs
 
@@ -77,17 +87,42 @@ Clients process the queue in order. For each envelope that opens to a commit, a 
 A commit is valid if, and only if, all of these hold:
 
 1. It is valid under RFC 9420, section 12.4.
-2. Every leaf it adds or updates passes the credential checks of 01, section 1.3.
+2. Every leaf it adds or updates passes checks 1 and 2 of 01, section 1.3, and its `identity_key` is the one in the group's other leaves of the same `user_id`, if there are any. Checks 3 and 4 aren't part of validity: they depend on what each client has seen (01, section 1.3).
 3. It respects the policy in force at epoch `n`, before the commit:
-   - **Adding a user who isn't in the group:** allowed to `add_members`. With `admins`, the committer's `user_id` must be in `admins`.
+   - **Adding a user who isn't in the group:** allowed to `add_members`. With `admins`, the committer's `user_id` must be in `admins`. With `only_users`, only those users.
    - **Adding a device of a user who is already in the group:** allowed if the committer is that same user (own devices add own devices, 01, section 1.7); otherwise as above.
-   - **Removing a leaf:** allowed if the committer has the leaf's `user_id` (leaving, or removing one's own device); otherwise allowed to `remove_members`.
-   - **Changing `sigilo_policy` or `sigilo_queue`:** allowed to `change_settings`. Only an admin may change `admins`, and the change can't leave `admins` empty while the group has members.
+   - **Removing a leaf:** allowed if the committer has the leaf's `user_id` (leaving, or removing one's own device), or if the commit carries a proof for that leaf (below); otherwise allowed to `remove_members`.
+   - **Changing `sigilo_policy`, `sigilo_queue` or `sigilo_profile`:** allowed to `change_settings`. Only an admin may change `admins`, and the change can't leave `admins` empty while the group has members. `only_users` can't change.
    - **Self group:** every leaf has the `user_id` of the group's creator.
-   - **External commit:** valid only if it removes exactly one leaf and adds one leaf with that same `user_id` and `device_id`, that is, a device rejoining (section 4.6). Any other external commit is invalid.
+   - **External commit:** valid only if it adds exactly one leaf, the group already has a leaf of that `user_id` (with the same `identity_key`, rule 2), and it removes either nothing (a user adding a device, section 4.6) or the one leaf with the same `user_id` and `device_id` (a device rejoining, section 4.6). Any other external commit is invalid.
    - **ReInit:** only an admin, and only to change the ciphersuite.
 4. It doesn't both add a leaf and start a rotation epoch (section 4.4). Removing someone else's leaf, or changing `sigilo_queue`, goes in a commit of its own, without any `Add`. Otherwise the adder can't fill in `SigiloRotation`: the new epoch's exporter doesn't exist until the commit is built, and the Welcome with its GroupInfo is sealed in that same step.
-5. It doesn't depend on anything outside the group: not the local clock, not local settings, not the directory. Every client must reach the same verdict from the same bytes **[open]** how to keep that true across SDK versions; `policy_version` is the start.
+5. It doesn't depend on anything outside the group: not local settings, not the directory, not what this client has seen, and the local clock only within the bound below. Every client must reach the same verdict from the same bytes **[open]** how to keep that true across SDK versions; `policy_version` is the start.
+
+**Removal proofs.** A commit that removes leaves under rule 3 without `remove_members` carries, as its `authenticated_data`:
+
+```
+enum { reserved(0), revocation(1), host_removal(2), (255) } RemovalProofType;
+
+struct {
+  uint32           leaf_index;     // in the tree before the commit
+  RemovalProofType type;
+  uint64           at;             // revoked_at or removed_at
+  opaque           signature<V>;
+} RemovalProof;
+
+struct { RemovalProof proofs<V>; } SigiloCommitData;
+```
+
+A `revocation` verifies as a `DeviceRevocationTBS` (01, section 1.6) built from the leaf's `user_id` and `device_id` and `at`, under the `identity_key` in the leaf's credential. A `host_removal` verifies as a `HostRemovalTBS` with the leaf's `user_id`, its `device_id` or all zeros, and `at`, under the policy's `host_removal_key`, and the leaf's credential has `issued_at` not after `at`. Both depend only on the commit and the group.
+
+**The clock.** RFC 9420 has every receiver check the lifetime of each KeyPackage a commit adds against its own clock, and OpenMLS does. The same commit can then be valid for the adder and invalid for a member who processes it days later or whose clock is ahead, and the group splits. Sigilo bounds that instead of removing the check:
+
+- KeyPackages have a lifetime of 84 days, starting 1 hour before they're made (OpenMLS's default).
+- An adder MUST NOT use a KeyPackage whose `not_before` is less than one day behind its clock, or whose `not_after` is less than 31 days ahead (queue retention plus one day). The directory doesn't hand out one outside that window (06, section 6.6).
+- So every member whose clock is within one day of the adder's, processing the commit before it leaves the queue, reaches the same verdict.
+- A client that rejects a commit **only** for a lifetime MUST NOT treat it as stale: it stops processing that group, keeps its cursor and tells its user to fix the device's clock.
+- When joining from a Welcome or a GroupInfo, a client skips the lifetime check of the leaves already in the tree (RFC 9420, section 7.3): a leaf added long ago keeps its KeyPackage's lifetime until it commits.
 
 **Sending a commit.** After publishing a commit for epoch `n`, the client reads the queue up to the sequence number it got back (05, section 5.4). If no earlier valid commit for epoch `n` appears, its commit won: it merges the pending commit. Otherwise it discards the commit and retries on the new epoch, proposing again what is still needed. A client MUST recognize its own commit by the bytes it published, not by anything the MLS library reports about an incoming message: for a PrivateMessage, "this one is yours" rests on a sender index that any member can fake. It MUST NOT send anything in epoch `n + 1` before it knows its commit won (03, section 3.4).
 
@@ -97,7 +132,8 @@ A commit is valid if, and only if, all of these hold:
 - **Rejoining.** A device whose cursor is older than the queue's retention (05 returns `cursor_expired`) downloads the slot, opens it with its `resync_secret` and sends an external commit that removes its old leaf and adds a fresh one (RFC 9420, section 12.4.3.2). The new leaf has a new encryption key and **the same signature key** and credential: the signature key is how the old leaf is recognized as the joiner's own.
 - **When that fails.** If the slot doesn't open, a rotation happened while the device was away: someone was removed. The device asks the user's other devices, through the self group, to add it again with a Welcome. If none can, it sends a join request (section 4.8).
 - MLS secret state is never restored from a backup (architecture, section 10). A restored device always rejoins with a fresh leaf.
-- **Restoring a device.** The backup holds, for each device, its `device_id`, credential and signature key, and for each group its queue ID, knock key and rotation secret (architecture, section 10). The signature key is a long-term key, not epoch state. A restored client takes over one **lost** device and replaces its leaves with the external commit above. It MUST NOT take over a device that was stolen or is still in use: that one is revoked (01, section 1.6), and the restored client registers as a new device, which another of the user's devices adds, or a join request (section 4.8).
+- **Restoring a device.** The backup holds, for each device, its `device_id`, credential and signature key, and for each group its queue ID, knock key and rotation secret (architecture, section 10). The signature key is a long-term key, not epoch state. A restored client takes over one **lost** device and replaces its leaves with the external commit above. It MUST NOT take over a device that was stolen or is still in use: that one is revoked (01, section 1.6), and the restored client joins as a new device, as below.
+- **Adding a device with the recovery key.** A new device of a user who has the recovery key and no other device at hand opens each group's slot with the `resync_secret` from the backup and sends an external commit that only adds its own leaf. It's valid while the user still has a leaf in the group (section 4.5). If the user's other device was stolen, the new one then removes that leaf with its revocation as proof. Members see that the user added a device. A shared terminal set up this way wipes the recovery key afterwards (01, section 1.5).
 - A device that sees its own leaf removed by an external commit it didn't send MUST warn the user and stop using that group: someone else holds its signature key.
 
 ## 4.7 Moving to a new queue
@@ -125,14 +161,14 @@ struct {
 It goes to the group's queue as a `join_request` envelope (03) with `knock` (05, section 5.4). A member that may add users under the policy (and remove them, when there are leaves to remove), and processes it, checks that all of these hold, and otherwise ignores it:
 
 1. The KeyPackage passes 01, section 1.3, with the identity key this client **already pinned** for that `user_id`. Never a key it sees for the first time.
-2. The `user_id` has a leaf in the group, or this client removed the user's last leaf **only because that device was revoked**, not to take the user out of the group.
+2. The `user_id` has a leaf in the group, or this client removed the user's last leaf **only because that device was revoked**, not to take the user out of the group or because the host removed the user.
 3. The `device_id` isn't revoked and, as far as this client knows, was never in the group.
 
 If they hold, the client shows its user who is asking and which devices the request replaces, and keeps the request until the user answers. **It MUST NOT add a device without that answer**: whoever holds a user's recovery key can send a join request. If the user declines, the request is dropped. If they accept, the client checks again, removes the leaves named in `revocations` (each signature verifies under the same identity key) in a commit of their own (section 4.5, rule 4), then adds the device, and shows the group that the user added a device. If another member got there first, the device is already in and the request is dropped.
 
 ## 4.9 Open questions
 
-1. Deterministic validation across SDK versions (section 4.5).
+1. Deterministic validation across SDK versions (section 4.5), and whether the one-day clock bound is enough.
 2. Insider lockout and its recovery (section 4.7, and architecture section 8).
 3. Whether a GroupInfo extension inside the Welcome is the right channel for `SigiloRotation`, or an application message after the Welcome. OpenMLS 0.9.2 supports the extension.
 4. Last-writer-wins on the GroupInfo slot: a member that falls behind and uploads anyway leaves a stale GroupInfo until the next commit. Harmless for safety (an external commit against it is stale), but it delays resync.

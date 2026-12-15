@@ -25,7 +25,7 @@ Idempotent: the same host subject always gets the same `user_id`. The `user_id` 
 
 | Method and path | Body | What it does |
 | --- | --- | --- |
-| `POST /v0/me/devices` | `{ "credential": "<SigiloDeviceCredential>" }` | Registers a device. The directory checks the signature (01, section 1.3) and that `identity_key` is the user's current one |
+| `POST /v0/me/devices` | `{ "credential": "<SigiloDeviceCredential>", "host_device": "<optional>" }` | Registers a device. The directory checks the signature (01, section 1.3) and that `identity_key` is the user's current one. `host_device` is the host's own name for the device, so the host can remove it later (section 6.8) |
 | `POST /v0/me/revocations` | `{ "revocation": "<DeviceRevocationTBS>", "signature": "..." }` | Revokes a device (01, section 1.6) |
 | `GET /v0/users/{user_id}/devices` | — | Returns `identity_key`, `identity_changed_at`, every device credential and every revocation. Subject to the `fetch_keys` policy (section 6.7) |
 | `GET /v0/lookup?subject=<host subject>` | — | Returns the `user_id` of a host user. Subject to the `fetch_keys` policy |
@@ -44,7 +44,7 @@ The directory can store a forged credential only if it forges an Ed25519 signatu
 
 `POST /v0/users/{user_id}/key-packages/claim` → `{ "key_packages": ["<KeyPackage>", ...] }`
 
-- One KeyPackage per non-revoked device of the user. Each one-time KeyPackage is handed out once and then deleted. When a device has none left, the directory hands out its `last_resort` KeyPackage.
+- One KeyPackage per non-revoked, non-removed device of the user. Each one-time KeyPackage is handed out once and then deleted. When a device has none left, the directory hands out its `last_resort` KeyPackage. It never hands out one outside the window of 04, section 4.5; a device without a usable one is left out of the answer, and its devices refill before that happens.
 - Subject to the `fetch_keys` policy, except when the caller claims their own user's KeyPackages.
 - **Exhaustion.** Claims are rate-limited per requester. The requester is authenticated here, so the limit doesn't need anonymous tokens.
 - **What this reveals.** Each claim tells the directory "this host user fetched that one's keys": at first contact, and each time a user adds another to a group, though not which group. The directory SHOULD keep only the counters the rate limit needs, not a log of claims.
@@ -68,7 +68,14 @@ Sigilo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 over "t.<body>">
 - If the webhook doesn't answer within the configured timeout, the directory denies.
 - The host only ever sees its own subjects. It never sees `user_id`s, devices or keys.
 
-## 6.8 Open questions
+## 6.8 Host removals
+
+- The host removes a user, or one device, with `POST /v0/host/removals` and `{ "subject": "<host subject>", "host_device": "<optional>" }`, signed with the same HMAC key and header as the policy webhook (section 6.7), in the other direction. The directory signs a `HostRemovalTBS` (01, section 1.6) with `removed_at` set to now and `device_id` set to the device registered with that `host_device`, or all zeros.
+- `GET /v0/host-removal-key` returns the public key. A client creating a group puts it in the policy (04, section 4.3).
+- `GET /v0/removals?after=<n>` returns `{ "removals": [{ "n": <integer>, "removal": "<HostRemovalTBS>", "signature": "..." }] }`, the same list for every caller. Clients read it when they connect and every few minutes.
+- A removed user's devices are no longer served, and the user's identity key can't register new devices with an `issued_at` before `removed_at`.
+
+## 6.9 Open questions
 
 1. Host confirmation for replacing an identity key (section 6.3).
 2. Key transparency (architecture, section 17) will make the device list auditable. Until then, a malicious directory can hide a device or a revocation from a contact, though it can't forge one.

@@ -43,7 +43,7 @@ The three server roles can run as one binary, with the role chosen by configurat
 
 - **User identity key.** Each user has an Ed25519 identity key. It signs the credential of each of the user's devices, and it lives only on the user's trusted devices and in their encrypted backup. Clients pin a contact's identity key the first time they see it, and can compare it in person (QR or safety number). Key transparency comes later (section 17), but the credential format includes what it will need from the start.
 - **Device credentials.** Each MLS leaf carries a device credential: an opaque user ID, a device ID and the device's signature key, signed by the user identity key. Clients reject leaves whose chain doesn't verify. **The directory can't add a device to anyone**, because it doesn't have the user's identity key.
-- **Approving a new device.** An existing device signs the new device's credential after a QR code exchange. Without any device left, the recovery key restores the identity key from the backup (section 10).
+- **Approving a new device.** An existing device signs the new device's credential after a QR code exchange. Without another device at hand, the recovery key restores the identity key from the backup (section 10), and the new device adds itself to the user's groups by external commit. The members see that the user added a device.
 - **Self group.** Each user's devices form a private MLS group. It carries device approvals, settings, read state, and history transfer to a new device (section 10).
 - **Own devices add own devices.** When a user gets a new device, one of their existing devices adds it to every group they're in. Other members never fetch that user's new KeyPackages, so the directory doesn't learn who shares groups with that user.
 
@@ -67,7 +67,7 @@ struct {
 ## 7. Queues and ordering
 
 - **One queue per group**, with a random opaque ID. The delivery service gives each envelope a sequence number in that queue. That total order is the only consistency guarantee it provides.
-- **The first valid commit wins.** The delivery service doesn't look at commits, since it can't read them. Every client processes the queue in order and applies the first commit that is valid for its current epoch. Later commits for the same epoch are stale, and every honest client ignores them the same way. A device that sent a losing commit sees it lose and retries on the new epoch. This keeps the server simple, and invalid commits from a buggy or malicious member don't break the group. Membership rules, such as "only admins add members", live in the group's MLS application data, and every client checks them on each commit. Validation must be deterministic across SDK versions **[open]**.
+- **The first valid commit wins.** The delivery service doesn't look at commits, since it can't read them. Every client processes the queue in order and applies the first commit that is valid for its current epoch. Later commits for the same epoch are stale, and every honest client ignores them the same way. A device that sent a losing commit sees it lose and retries on the new epoch. This keeps the server simple, and invalid commits from a buggy or malicious member don't break the group. Membership rules, such as "only admins add members", live in the group's MLS application data, and every client checks them on each commit. Validation depends only on the commit and the group, never on what one client has seen, and on the clock only within a bound ([spec/04](../spec/04-group-state.md), section 4.5); it must also stay deterministic across SDK versions **[open]**.
 - **Cursors live on the client.** A device keeps the last sequence number it processed for each queue and asks for everything after it. The delivery service keeps no state per reader: no consumers, acknowledgments or read receipts. Otherwise it would store which devices read which queue.
 - **Retention is time-based only.** Envelopes expire after a configurable age (30 days by default), or sooner with a per-envelope TTL (section 12). "Delete when every device has fetched it" is out: it needs per-device state.
 - **Resync.** After each commit, the committer uploads the group's GroupInfo and ratchet tree, encrypted with the group's **resync key**. The delivery service keeps only the latest one per queue. A device that fell behind past retention downloads it and rejoins with an external commit (RFC 9420, section 12.4.3.2). The resync key comes from the group's **rotation secret**, which the members export at each epoch that removes someone, and which new members receive inside their Welcome ([spec/02](../spec/02-key-derivation.md), [spec/04](../spec/04-group-state.md)). So it rotates when someone is removed, and removed members can't rejoin. If a device missed that rotation, another member has to add it back.
@@ -93,7 +93,7 @@ struct {
 - **Join requests.** A device that can't get back in by itself, because it was its user's only one and was stolen, or the backup is out of date, knocks on the group's queue with a key that removals don't change. A member's app checks the signature against the identity key it pinned, and the device is added only after the member accepts ([spec/04](../spec/04-group-state.md), section 4.8).
 - **What this costs.** It lets a restored device replace its own leaf ([spec/04](../spec/04-group-state.md), section 4.6). Whoever steals the backup and its recovery key can do the same: act in the group's queue, including rotating its key, and take a device's place without contacts seeing a new key. The replaced device does notice, and warns its user. The same backup already holds the identity key, which can sign any device.
 - **History transfer.** A new device approved by an existing one receives the history directly through the self group (section 5), without the backup.
-- **New members** don't see earlier history, which is the MLS default. A host can let the inviter share the last N days as an encrypted bundle **[open]** whether that belongs in v1.
+- **New members** don't see earlier history, which is the MLS default. Sharing it isn't in v1.
 
 ## 11. Calls
 
@@ -122,7 +122,8 @@ The SDK derives the media key from the MLS exporter, and the host's SFU (for exa
 | Extension point | What the host provides |
 | --- | --- |
 | Identity | An OIDC provider. The directory and the token issuer check its JWTs against its JWKS |
-| Policy | A webhook: "may A fetch B's keys?", "may A create groups?". Without one, everyone may contact everyone |
+| Policy | A webhook: "may A fetch B's keys?" and "how many tokens does A get?". Without one, everyone may contact everyone. Rules inside a group, such as who adds members, live in the group and every client enforces them |
+| Removals | The host asks the directory to remove a user or a device; every client removes them from its groups and stops sending to them ([spec/01](../spec/01-identity.md), section 1.6) |
 | Key storage on the device | The key for the SDK's local database |
 | Storage | Postgres. Object storage that speaks S3 for attachments and backups |
 | Calls | The SFU. The SDK provides the key material |
@@ -152,9 +153,8 @@ The SDK derives the media key from the MLS exporter, and the host's SFU (for exa
 2. Deterministic commit validation across SDK versions, with policy semantics versioned in the group context (section 7).
 3. Stability of the PQ ciphersuite code points, and the migration path (MLS ReInit) when the RFC is published.
 4. Stability of the MIMI content format.
-5. Sharing history with new members (section 10).
-6. Whether the hardened mode should be the default for some deployments (section 13).
-7. Call key rotation: the transition before a sender switches keys (section 11).
+5. Whether the hardened mode should be the default for some deployments (section 13).
+6. Call key rotation: the transition before a sender switches keys (section 11).
 
 ## 19. Security invariants
 
@@ -172,6 +172,7 @@ Each one becomes an automated test or a CI check:
 10. Dependencies only use licenses from the allowlist. Copyleft dependencies would block the commercial license.
 11. A device that was given only the drop box can't decrypt anything in the backup, its own entries included.
 12. A join request is accepted only if it's signed under the identity key the member already pinned, and a person accepts it. A client never adds it on its own.
+13. Two clients given the same group state and the same commit reach the same verdict, whatever each one pinned or learned about revocations, and with clocks up to a day apart. Test: replay one queue through clients with different local state.
 
 ## 20. Engineering practices
 
@@ -190,7 +191,7 @@ Each one becomes an automated test or a CI check:
 
 ## 21. Roadmap
 
-0. **Specification v0 and design review.** Write the envelope, API and key derivations in `spec/`, and have an external cryptographer review this design before the code. It is the cheapest moment to fix it.
+0. **Specification v0 and design review.** Write the envelope, API and key derivations in `spec/`, and have an external cryptographer review this design. The review runs alongside the first code, and nothing is released before it.
 1. **Core.**
    - First a walking skeleton: two devices, one group, Postgres, end to end.
    - Then the formats that are hard to change later: envelope, user identity key and device credentials, PQ ciphersuite, content format.

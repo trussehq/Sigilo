@@ -49,7 +49,12 @@ A client MUST reject a leaf, a KeyPackage or a GroupInfo signer whose credential
 1. `credential_type` is `sigilo_device`.
 2. `signature` verifies under `identity_key` over a `DeviceCredentialTBS` built from the credential's fields and the leaf's `signature_key`.
 3. `identity_key` is the one the client has pinned for `user_id`, or, the first time, the one the directory returned for `user_id` (it's pinned from then on).
-4. The device isn't revoked (section 1.6).
+4. The device isn't revoked or removed (section 1.6).
+
+Checks 1 and 2 depend only on the bytes. Checks 3 and 4 depend on what this client has seen, so two members can disagree on them:
+
+- **Before using a KeyPackage or joining a group**, a client applies all four. It's its own decision.
+- **When processing a commit**, only checks 1 and 2 decide whether it's valid (04, section 4.5); otherwise members could split the group. If a leaf that a commit adds fails check 3, the client applies the commit, warns its user that the contact's identity key changed, and sends nothing more to that group until the user accepts the new key. If it fails check 4, the client applies the commit and removes the leaf (section 1.6). A `user_id` seen for the first time in a commit is pinned with the identity key of its leaf.
 
 Every leaf MUST list `sigilo_device` in its capabilities, and every group MUST require it with the `required_capabilities` extension, so a member with another credential type can't be added.
 
@@ -75,7 +80,7 @@ A new device `N` of a user who already has a device `A`:
 
 `N` MUST take the identity key to pin from **its own leaf in the self group's Welcome**, not from the directory. The Welcome comes end to end from `A`, so a directory that returned a forged identity key to `N` can't make `N` accept it: `A` would never add a leaf whose credential isn't signed by the real identity key.
 
-If the user has no device left, the recovery key opens the backup, which holds the identity private key and the signature keys of the user's devices. The restored client takes over a lost device (04, section 4.6). If that device was stolen, it generates new keys instead, signs its own new credential, and sends each group a join request (04, section 4.8). The backup format is outside v0.
+If the user has no device left, the recovery key opens the backup, which holds the identity private key and the signature keys of the user's devices. The restored client takes over a lost device (04, section 4.6). If that device was stolen, or the user is setting up one more device, it generates new keys, signs its own new credential and adds itself to each group by external commit (04, section 4.6); the members see it. Where that isn't possible, it sends a join request (04, section 4.8). The backup format is outside v0.
 
 ## 1.5 Self group
 
@@ -83,7 +88,7 @@ If the user has no device left, the recovery key opens the backup, which holds t
 - It carries device approvals, settings, read state and, later, history transfer.
 - **Trusted devices.** When approving `N`, the user says whether `N` is a personal device or a shared terminal. Only to a personal device MAY another device send the identity private key, in a self-group application message. A shared terminal keeps only its own credential, so it can't approve devices. It adds to the backup but can't read it (architecture, section 10): it receives the box ID and public key, never the recovery key. A terminal that is set up by typing the recovery key, because the user has no other device, MUST wipe it and the identity key once its credential is signed. A compromised terminal could capture both at that moment, so approving it from another device (section 1.4) is preferred. **[open]** the message format; it isn't on the wire of any server.
 
-## 1.6 Revoking a device
+## 1.6 Revoking a device and removing a user
 
 A trusted device revokes another by publishing to the directory:
 
@@ -95,13 +100,31 @@ struct {
 } DeviceRevocationTBS;
 ```
 
-signed with `SigiloSignWithLabel(identity_key, "device revocation", DeviceRevocationTBS)`. The directory serves the revocations with the device list (06, section 6.4). Then a device of the same user removes the revoked leaf from every group it is in.
+signed with `SigiloSignWithLabel(identity_key, "device revocation", DeviceRevocationTBS)`. The directory serves the revocations with the device list (06, section 6.4).
 
-A client MUST reject a new leaf whose device appears in a revocation it has seen. **[open]** how fast clients learn revocations of their contacts' devices: today, when they fetch the device list; key transparency (later) makes it auditable.
+The host can also remove a user, or one device of a user, when its own rules say so: an employee who leaves, a terminal taken out of service. The directory signs the removal with its **host removal key** and publishes it (06, section 6.8):
+
+```
+struct {
+  opaque user_id[16];
+  opaque device_id[16];   // all zeros: every device of the user
+  uint64 removed_at;
+} HostRemovalTBS;
+```
+
+signed with `SigiloSignWithLabel(host_removal_key, "host removal", HostRemovalTBS)`. It covers the devices whose credential has `issued_at` not after `removed_at`, so a user who comes back with new devices isn't removed again.
+
+A client that learns of a revocation or a host removal that covers a leaf in one of its groups:
+
+1. MUST NOT send application messages to that group until the leaf is gone;
+2. removes the leaf in a commit of its own, with the revocation or removal as proof (04, section 4.5), unless another member's commit removes it first; any member may, whatever the policy says;
+3. MUST NOT add that device again.
+
+The host can only remove this way: it can't add anyone or read anything. A directory that misuses the key can take people out of their groups, and they see it. **[open]** how fast clients learn revocations of their contacts' devices: today, when they fetch the device list; key transparency (later) makes it auditable.
 
 ## 1.7 Own devices add own devices
 
-When a user gets a new device, one of their existing devices adds it to each of their groups with an ordinary `Add` commit. Other members never fetch that user's new KeyPackages, so the directory doesn't learn who shares groups with that user. The other members' clients accept the `Add` because the new leaf's credential chains to the identity key they already pinned for that `user_id`.
+When a user gets a new device, one of their existing devices adds it to each of their groups with an ordinary `Add` commit. Each device also compares, from time to time, the user's devices in the self group with the user's leaves in each group, and adds any device that is missing and not revoked: one that was off when a Welcome expired, for example. An adder that finds no usable KeyPackage for a device (04, section 4.5) keeps the add pending and tries again later. Other members never fetch that user's new KeyPackages, so the directory doesn't learn who shares groups with that user. The other members' clients accept the `Add` because the new leaf's credential chains to the identity key they already pinned for that `user_id`.
 
 ## 1.8 Open questions
 
