@@ -1,0 +1,106 @@
+//! spec/05: the delivery service's frames and requests.
+
+use tls_codec::{TlsDeserialize, TlsDeserializeBytes, TlsSerialize, TlsSize, VLBytes};
+
+pub const MAX_FRAME: u32 = (1 << 24) + 1024;
+
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Hello {
+    pub version: u8,
+    pub nonce: [u8; 32],
+    pub max_frame_size: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+#[repr(u8)]
+pub enum RequestType {
+    CreateQueue = 1,
+    Publish = 2,
+    Fetch = 3,
+    CreateMailbox = 9,
+    PostWelcome = 10,
+    FetchMailbox = 11,
+}
+
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct ClientFrame {
+    pub request_id: u64,
+    pub request_type: RequestType,
+    pub body: VLBytes,
+    pub signature: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize)]
+pub struct SignedRequestTbs {
+    pub nonce: [u8; 32],
+    pub request_id: u64,
+    pub request_type: RequestType,
+    pub body: VLBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+#[repr(u8)]
+pub enum Status {
+    Ok = 0,
+    Malformed = 1,
+    BadSignature = 2,
+    UnknownMailbox = 4,
+    BadToken = 5,
+    IdTaken = 7,
+    EnvelopeRejected = 8,
+    Internal = 254,
+}
+
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Response {
+    pub request_id: u64,
+    pub status: Status,
+    pub body: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct CreateQueue {
+    pub token: VLBytes,
+    pub queue_id: [u8; 16],
+    pub auth_public_key: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Publish {
+    pub queue_id: [u8; 16],
+    pub envelope: VLBytes,
+    pub expires_in: u32,
+}
+
+/// Also the body of `FetchMailbox`, with the mailbox ID as `id`.
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Fetch {
+    pub id: [u8; 16],
+    pub after_seq: u64,
+    pub max: u16,
+}
+
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Item {
+    pub seq: u64,
+    pub received_at: u64,
+    pub envelope: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Items {
+    pub items: Vec<Item>,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct CreateMailbox {
+    pub token: VLBytes,
+    pub mailbox_id: [u8; 16],
+    pub mailbox_public_key: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct PostWelcome {
+    pub mailbox_id: [u8; 16],
+    pub envelope: VLBytes,
+}

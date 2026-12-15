@@ -131,7 +131,7 @@ struct { uint64 at; } SigiloLastSeen;   // seconds since the Unix epoch, by the 
 
 **The clock.** RFC 9420 has every receiver check the lifetime of each KeyPackage a commit adds against its own clock, and OpenMLS does. The same commit can then be valid for the adder and invalid for a member who processes it days later or whose clock is ahead, and the group splits. Sigilo bounds that instead of removing the check:
 
-- KeyPackages have a lifetime of 84 days, starting 1 hour before they're made (OpenMLS's default).
+- KeyPackages have a lifetime of 84 days, from 2 days before they're made to 82 days after. (OpenMLS's default starts 1 hour before, which under the next rule would leave a new KeyPackage unusable for most of its first day.)
 - An adder MUST NOT use a KeyPackage whose `not_before` is less than one day behind its clock, or whose `not_after` is less than 31 days ahead (queue retention plus one day). The directory doesn't hand out one outside that window (06, section 6.6).
 - So every member whose clock is within one day of the adder's, processing the commit before it leaves the queue, reaches the same verdict.
 - A client that rejects a commit **only** for a lifetime MUST NOT treat it as stale: it stops processing that group, keeps its cursor and tells its user to fix the device's clock.
