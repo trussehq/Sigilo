@@ -25,7 +25,7 @@ Idempotent: the same host subject always gets the same `user_id`. The `user_id` 
 
 | Method and path | Body | What it does |
 | --- | --- | --- |
-| `POST /v0/me/devices` | `{ "credential": "<SigiloDeviceCredential>", "host_device": "<optional>" }` | Registers a device. The directory checks the signature (01, section 1.3) and that `identity_key` is the user's current one. `host_device` is the host's own name for the device, so the host can remove it later (section 6.8) |
+| `POST /v0/me/devices` | `{ "credential": "<SigiloDeviceCredential>", "device_signature_key": "<SignaturePublicKey>", "host_device": "<optional>" }` | Registers a device. The credential doesn't carry the device's signature key (01, section 1.3), so it is sent next to it. The directory checks the signature over both (01, section 1.3), that `user_id` is the caller's, that `identity_key` is the user's current one, and that `issued_at` isn't more than 5 minutes ahead of its clock (a later one would escape a host removal, section 6.8). `host_device` is the host's own name for the device, so the host can remove it later (section 6.8) |
 | `POST /v0/me/revocations` | `{ "revocation": "<DeviceRevocationTBS>", "signature": "..." }` | Revokes a device (01, section 1.6) |
 | `GET /v0/users/{user_id}/devices` | — | Returns `identity_key`, `identity_changed_at`, every device credential and every revocation. Subject to the `fetch_keys` policy (section 6.7) |
 | `GET /v0/lookup?subject=<host subject>` | — | Returns the `user_id` of a host user. Subject to the `fetch_keys` policy |
@@ -79,3 +79,4 @@ Sigilo-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 over "t.<body>">
 
 1. Key transparency (architecture, section 17) will make the device list auditable. Until then, a malicious directory can hide a device or a revocation from a contact, though it can't forge one.
 2. Whether `GET /v0/users/{user_id}/devices` should need its own policy action, separate from claiming KeyPackages.
+3. A credential with `issued_at` far in the future escapes a host removal (section 6.8). The directory bounds it; a group can't, because commit validity can't depend on a clock (04, section 4.5).

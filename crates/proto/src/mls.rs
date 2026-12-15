@@ -117,19 +117,37 @@ pub struct LastSeen {
 }
 
 /// spec/01 §1.6: what an identity key signs to revoke one of the user's devices.
-#[derive(TlsSize, TlsSerialize)]
-struct DeviceRevocationTbs {
-    user_id: [u8; 16],
-    device_id: [u8; 16],
-    revoked_at: u64,
+#[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct DeviceRevocationTbs {
+    pub user_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub revoked_at: u64,
 }
 
-/// spec/01 §1.6: what the directory's host removal key signs.
-#[derive(TlsSize, TlsSerialize)]
-struct HostRemovalTbs {
-    user_id: [u8; 16],
-    device_id: [u8; 16],
-    removed_at: u64,
+impl DeviceRevocationTbs {
+    #[must_use]
+    pub fn verify(&self, identity_key: &[u8], signature: &[u8]) -> bool {
+        verify_with_label(identity_key, "device revocation", &tbs(self), signature)
+    }
+}
+
+/// spec/01 §1.6: what the directory's host removal key signs. An all-zero `device_id` means every device.
+#[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct HostRemovalTbs {
+    pub user_id: [u8; 16],
+    pub device_id: [u8; 16],
+    pub removed_at: u64,
+}
+
+impl HostRemovalTbs {
+    pub fn sign(&self, host_removal_key: &SigningKey) -> Vec<u8> {
+        sign_with_label(host_removal_key, "host removal", &tbs(self))
+    }
+
+    #[must_use]
+    pub fn verify(&self, host_removal_key: &[u8], signature: &[u8]) -> bool {
+        verify_with_label(host_removal_key, "host removal", &tbs(self), signature)
+    }
 }
 
 fn tbs(value: &impl Serialize) -> Vec<u8> {

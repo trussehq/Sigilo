@@ -312,6 +312,15 @@ impl Device {
         device_credential(&self.credential.credential).expect("made by this SDK").device_id
     }
 
+    /// This device's credential (spec/01 §1.3) and its signature public key, for the directory.
+    pub fn registration(&self) -> (Vec<u8>, Vec<u8>) {
+        let credential = device_credential(&self.credential.credential).expect("made by this SDK");
+        (
+            credential.tls_serialize_detached().expect("in-memory serialization"),
+            self.credential.signature_key.as_slice().to_vec(),
+        )
+    }
+
     /// The queue of a group, which the delivery service knows it by.
     pub fn queue_id(&self, group: &[u8]) -> Result<[u8; 16], Error> {
         Ok(self.group_row(group)?.queue.queue_id)

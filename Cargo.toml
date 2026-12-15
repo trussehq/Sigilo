@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/proto", "crates/server", "crates/client"]
+members = ["crates/proto", "crates/server", "crates/client", "crates/directory"]
 resolver = "2"
 
 [workspace.package]
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 sigilo-proto = { path = "crates/proto" }
 sigilo-server = { path = "crates/server" }
+sigilo-client = { path = "crates/client" }
 openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "0.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = "0.6"
@@ -30,6 +31,12 @@ axum = { version = "0.8", features = ["ws"] }
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
