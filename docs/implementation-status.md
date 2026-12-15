@@ -17,6 +17,7 @@ What the code does today against the specification, and what it leaves for later
 | Attachments (the pre-signed URLs) | 05 §5.8 | The content format is outside v0 |
 | Backup box: server, entries, restore, revocation of writers | 09 | |
 | Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
+| Ephemeral envelopes: send, receive, short life, an allowance of their own | 03 §3.1, 05 §5.4 | The SDK sends and receives bytes; what a signal says (typing, a read receipt) is the app's |
 
 ## Not done yet
 
@@ -35,7 +36,6 @@ What the code does today against the specification, and what it leaves for later
 
 **Delivery service**
 - A real S3-compatible `ObjectStore` with pre-signed URLs. Only the interface and the tests' store exist; the programs start without one, so attachments and boxes answer `not_found`. *shortcut*
-- `ephemeral` envelopes: `Publish` doesn't accept them yet (05 §5.4).
 - Read and subscription limits are per instance, so they grow with the number of instances.
 - An object whose deletion fails stays in the storage until the operator's lifecycle rule removes it. *shortcut*
 

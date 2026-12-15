@@ -89,12 +89,22 @@ pub struct Services {
 }
 
 pub async fn services() -> Services {
+    services_with(sigilo_server::Limits::default(), None).await
+}
+
+/// The services, with the delivery service's limits and the time between its retention sweeps set.
+pub async fn services_with(limits: sigilo_server::Limits, sweep_every: Option<std::time::Duration>) -> Services {
     let _starting = STARTING.lock().await;
     let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
     let pool = PgPool::connect(&database).await.unwrap();
     let host = Host::new();
     let store = FakeStore::start().await;
-    let options = sigilo_server::Options { objects: Some(std::sync::Arc::new(store.clone())), ..Default::default() };
+    let options = sigilo_server::Options {
+        objects: Some(std::sync::Arc::new(store.clone())),
+        limits,
+        sweep_every,
+        ..Default::default()
+    };
     let delivery = sigilo_server::app_with(pool.clone(), options).await.unwrap();
     let config =
         sigilo_directory::Config::new("sigilo".into(), host.jwks(), host.hmac_key.clone(), host.removal_key.clone());
@@ -177,7 +187,7 @@ impl Person {
 }
 
 pub fn from(sender: [u8; 16], content: &[u8]) -> Received {
-    Received { sender, content: content.to_vec() }
+    Received { sender, content: content.to_vec(), ephemeral: false }
 }
 
 /// The delivery service with tokens on, and the issuer that makes them. The names are what both are configured with.

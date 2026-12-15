@@ -94,3 +94,10 @@ CREATE TABLE IF NOT EXISTS box_entries (
     PRIMARY KEY (box_id, seq),
     UNIQUE (box_id, entry_id)
 );
+-- An item meant to be gone soon, an ephemeral envelope or a knock, doesn't make a reader's cursor expire when it
+-- goes (spec/05 §5.4); and ephemeral envelopes have a window of their own.
+ALTER TABLE queue_items ADD COLUMN IF NOT EXISTS transient boolean NOT NULL DEFAULT false;
+ALTER TABLE mailbox_items ADD COLUMN IF NOT EXISTS transient boolean NOT NULL DEFAULT false;
+ALTER TABLE queues ADD COLUMN IF NOT EXISTS eph_win bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS eph_win_count int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS eph_prev_count int NOT NULL DEFAULT 0;

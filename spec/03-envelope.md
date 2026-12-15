@@ -26,6 +26,8 @@ enum {
 | `welcome` | None (section 3.3) | A mailbox | 2^8 to 2^24 bytes |
 | `join_request` | The queue's `knock_key` (04, section 4.2) | A queue, with `knock` | 2^12 to 2^16 bytes |
 
+An `ephemeral` envelope carries an application message and nothing else: a commit or a proposal in one is ignored, because an envelope that expires would reach some members and not others. Each one uses up a generation of the sender's message ratchet, and a device that wasn't listening in the next minute never sees it, so the next message it does read from that sender can be many generations ahead. A client MUST accept a forward distance of at least 50 000 generations (the library's default is 1000), and SHOULD NOT keep ephemeral content: not in the history, not in a backup.
+
 The buckets are powers of two. A sender uses the smallest bucket that fits. Application content above 48 KiB SHOULD go as an attachment, so ordinary messages stay in the small buckets; the larger buckets exist for commits and Welcomes of large groups, where post-quantum keys and ciphertexts add about 1.2 KB per node. A Welcome carries the whole ratchet tree, about 2.6 KB per leaf: it passes 1 MiB at about 400 leaves. A group has at most the policy's `max_leaves` (04, section 4.3). With 500 leaves, a Welcome is about 1.3 MB and a commit with a mostly blank tree stays under 1 MiB.
 
 ## 3.2 Encrypted envelopes

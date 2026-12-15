@@ -119,7 +119,7 @@ struct {
   ```
 
   The same `after_seq` rules apply as for `Fetch` (`cursor_expired` if it is behind what the queue keeps). A connection can subscribe to many queues. A push can arrive between a request and its answer, so a client reads `request_id = 0` frames at any time. A client that gets an item that doesn't follow the last one it has, reads the queue with `Fetch` instead, and one it already has, drops. `Unsubscribe` is signed like `Subscribe`, and a queue's subscribers are known only to the connection that holds them.
-- **Retention.** An envelope is deleted when its age passes the queue's retention (30 days by default, set by the operator) or its `expires_in`, whichever is first. `ephemeral` envelopes are kept at most `ephemeral_ttl` (60 seconds by default) and only pushed to subscribers; `Fetch` doesn't return them after that.
+- **Retention.** An envelope is deleted when its age passes the queue's retention (30 days by default, set by the operator) or its `expires_in`, whichever is first. `ephemeral` envelopes are kept at most `ephemeral_ttl` (60 seconds by default, and fewer if `expires_in` says so) and only pushed to subscribers; `Fetch` doesn't return them after that. They take a sequence number like any envelope, but their going, like a knock's, doesn't make a reader's cursor expire: the oldest sequence number kept (`cursor_expired`) only moves for envelopes that were meant to last. A reader that was away only misses what it was never meant to keep.
 - The server keeps no state per reader: no acknowledgments, no read positions, no list of subscribers beyond the open connections.
 - **Several instances.** An instance that stores an item tells the others through the database (`NOTIFY` on commit), so a subscriber hears about an item stored by any instance. The notification only says which queue; each connection reads the items from its own last position. A connection also looks at its queues every five minutes, in case a notification got lost. The database connection that listens can't go through a pooler in transaction mode.
 
@@ -224,6 +224,7 @@ struct {
   |---|---|---|
   | envelopes per minute, all members together (300) | `Publish` to a queue | `rate_limited` |
   | bytes stored at once (256 MiB) | `Publish` to a queue | `quota_exceeded` |
+  | `ephemeral` envelopes per minute (120), apart from the members' messages | `Publish` to a queue | `rate_limited` |
   | `PostWelcome` per hour (120) | a mailbox | `rate_limited` |
   | bytes stored at once (64 MiB) | a mailbox | `quota_exceeded` |
   | `Knock` per day (24) | a queue | none: dropped, answers `ok` |

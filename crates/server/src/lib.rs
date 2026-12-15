@@ -192,6 +192,10 @@ pub struct Limits {
     pub box_requests_per_minute: u32,
     /// Seconds without a write after which a box is deleted.
     pub box_idle_expiry: u64,
+    /// Ephemeral envelopes published to one queue per minute, apart from the members' messages (spec/03 §3.1).
+    pub queue_ephemeral_per_minute: u32,
+    /// Seconds an ephemeral envelope is kept at most.
+    pub ephemeral_ttl: u64,
 }
 
 impl Default for Limits {
@@ -210,6 +214,8 @@ impl Default for Limits {
             box_writers: 64,
             box_requests_per_minute: 600,
             box_idle_expiry: 365 * 86_400,
+            queue_ephemeral_per_minute: 120,
+            ephemeral_ttl: 60,
         }
     }
 }
@@ -352,10 +358,11 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
             {
                 let sql = format!(
                     "WITH gone AS (DELETE FROM {items} WHERE expires_at <= $1 \
-                                   RETURNING {key}, seq, octet_length(envelope) AS size) \
+                                   RETURNING {key}, seq, octet_length(envelope) AS size, transient) \
                      UPDATE {owners} o SET purged_seq = GREATEST(o.purged_seq, g.top), \
                                            stored_bytes = GREATEST(o.stored_bytes - g.freed, 0) \
-                     FROM (SELECT {key}, max(seq) AS top, sum(size) AS freed FROM gone GROUP BY {key}) g \
+                     FROM (SELECT {key}, max(seq) FILTER (WHERE NOT transient) AS top, sum(size) AS freed \
+                           FROM gone GROUP BY {key}) g \
                      WHERE o.{key} = g.{key}"
                 );
                 if sqlx::query(&sql).bind(now() as i64).execute(&sweeper).await.is_err() {
@@ -716,6 +723,9 @@ struct Cap {
     window: u64,
     per_window: u32,
     bytes: u64,
+    /// Whether the envelope is meant to be gone soon (a knock, an ephemeral): its going is not a reason for a
+    /// reader behind it to be told its cursor expired.
+    transient: bool,
 }
 
 /// The sequence number is taken and the envelope stored in one statement, so each queue has a total order
@@ -751,7 +761,8 @@ async fn append<'e>(
                WHERE {key} = $1 AND ({before}) * ($9::bigint - $10::bigint) / $9::bigint + ({seen}) < $7 \
                  AND stored_bytes + $6 <= $8 \
                RETURNING last_seq), \
-         i AS (INSERT INTO {items} SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq) \
+         i AS (INSERT INTO {items} ({key}, seq, received_at, expires_at, envelope, transient) \
+               SELECT $1, last_seq, $2, $3, $4, $11 FROM n RETURNING seq) \
          SELECT (SELECT seq FROM i {notify}), (SELECT bytes + $6 > $8 FROM cur)"
     );
     let time = now();
@@ -766,6 +777,7 @@ async fn append<'e>(
         .bind(i64::try_from(cap.bytes).unwrap_or(i64::MAX))
         .bind(cap.window as i64)
         .bind((time % cap.window) as i64)
+        .bind(cap.transient)
         .fetch_one(executor)
         .await
         .map_err(database)?;
@@ -787,9 +799,10 @@ async fn check_cursor(pool: &PgPool, owner: Owner, id: &[u8], after_seq: u64) ->
         Owner::Queue => ("queue_items", "queues", "queue_id"),
         Owner::Mailbox => ("mailbox_items", "mailboxes", "mailbox_id"),
     };
-    // Everything up to `purged` is gone, deleted or expired and not swept yet.
+    // Everything up to `purged` is gone, deleted or expired and not swept yet. What was meant to be gone soon
+    // doesn't count: a reader that was offline while a typing signal came and went hasn't lost anything.
     let purged: i64 = sqlx::query_scalar(&format!(
-        "SELECT GREATEST(purged_seq, COALESCE((SELECT max(seq) FROM {items} WHERE {key} = $1 AND expires_at <= $2), 0)) \
+        "SELECT GREATEST(purged_seq, COALESCE((SELECT max(seq) FROM {items} WHERE {key} = $1 AND expires_at <= $2 AND NOT transient), 0)) \
          FROM {owners} WHERE {key} = $1"
     ))
     .bind(id)
@@ -845,18 +858,33 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             let r: Publish = parse(frame)?;
             authorize(pool, Owner::Queue, &r.queue_id, nonce, frame).await?;
             let envelope = r.envelope.as_slice();
-            if !matches!(inspect(envelope), Ok(Kind::Message | Kind::ExternalCommit)) {
+            let kind = inspect(envelope);
+            if !matches!(kind, Ok(Kind::Message | Kind::ExternalCommit | Kind::Ephemeral)) {
                 return Err(Status::EnvelopeRejected);
             }
-            let ttl = match u64::from(r.expires_in) {
-                0 => QUEUE_RETENTION,
-                t => t.min(QUEUE_RETENTION),
+            let cap = if kind == Ok(Kind::Ephemeral) {
+                // A signal that is kept for seconds, with an allowance of its own: typing indicators don't take
+                // the members' room to speak (spec/05 §5.4).
+                Cap {
+                    column: "eph_",
+                    window: 60,
+                    per_window: shared.limits.queue_ephemeral_per_minute,
+                    bytes: u64::MAX,
+                    transient: true,
+                }
+            } else {
+                Cap {
+                    column: "",
+                    window: 60,
+                    per_window: shared.limits.queue_envelopes_per_minute,
+                    bytes: shared.limits.queue_bytes,
+                    transient: false,
+                }
             };
-            let cap = Cap {
-                column: "",
-                window: 60,
-                per_window: shared.limits.queue_envelopes_per_minute,
-                bytes: shared.limits.queue_bytes,
+            let retention = if cap.transient { shared.limits.ephemeral_ttl } else { QUEUE_RETENTION };
+            let ttl = match u64::from(r.expires_in) {
+                0 => retention,
+                t => t.min(retention),
             };
             let seq =
                 append(pool, Owner::Queue, &r.queue_id, envelope, ttl, &cap).await?.ok_or(Status::BadSignature)?;
@@ -915,6 +943,7 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
                 window: 3600,
                 per_window: shared.limits.mailbox_welcomes_per_hour,
                 bytes: shared.limits.mailbox_bytes,
+                transient: false,
             };
             append(pool, Owner::Mailbox, &r.mailbox_id, envelope, MAILBOX_RETENTION, &cap)
                 .await?
@@ -934,8 +963,13 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             // (spec/05 §5.4); the token is spent either way. For the same reason a knock past the limit is
             // dropped without saying so. Knocks don't use up the members' allowance of envelopes, and they
             // aren't held to the queue's room: how many there can be, and how long they stay, bounds them.
-            let cap =
-                Cap { column: "knock_", window: 86_400, per_window: shared.limits.knocks_per_day, bytes: u64::MAX };
+            let cap = Cap {
+                column: "knock_",
+                window: 86_400,
+                per_window: shared.limits.knocks_per_day,
+                bytes: u64::MAX,
+                transient: true,
+            };
             match append(&mut *tx, Owner::Queue, &r.queue_id, envelope, KNOCK_RETENTION, &cap).await {
                 Ok(_) | Err(Status::RateLimited) => {}
                 Err(status) => return Err(status),

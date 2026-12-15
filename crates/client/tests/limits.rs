@@ -203,18 +203,19 @@ fn refused_with<T: std::fmt::Debug>(result: Result<T, Error>, status: Status) {
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_queue_holds_so_many_bytes_and_gets_the_room_back_when_items_expire() {
-    // 256-byte envelopes, room for three; expired items are swept every second.
+    // 256-byte envelopes, room for three; expired items are swept every second. Times are in whole seconds, so an
+    // envelope that lasts two is gone in one to two: the fourth is refused before the first can go.
     let url = server(Limits { queue_bytes: 1000, ..big() }, Some(Duration::from_secs(1))).await;
     let mut connection = Connection::connect(&url).await.unwrap();
     let (full, other) = (queue(&mut connection).await, queue(&mut connection).await);
 
     for n in 1..=3 {
-        publish(&mut connection, &full, n, 1).await.unwrap();
+        publish(&mut connection, &full, n, 2).await.unwrap();
     }
-    refused(publish(&mut connection, &full, 4, 1).await, Status::QuotaExceeded);
+    refused(publish(&mut connection, &full, 4, 2).await, Status::QuotaExceeded);
     publish(&mut connection, &other, 5, 0).await.unwrap();
 
-    // The three expire after a second and the sweep gives their room back.
+    // The three expire after a couple of seconds and the sweep gives their room back.
     let mut room = false;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(500)).await;

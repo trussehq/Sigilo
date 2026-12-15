@@ -31,7 +31,7 @@ fn device(n: u8) -> (tempfile::TempDir, Device) {
 }
 
 fn from(sender: [u8; 16], content: &[u8]) -> Received {
-    Received { sender, content: content.to_vec() }
+    Received { sender, content: content.to_vec(), ephemeral: false }
 }
 
 async fn next(device: &mut Device, connection: &mut Connection) -> Result<(Vec<u8>, Vec<Received>), Error> {

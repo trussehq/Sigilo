@@ -111,6 +111,9 @@ impl From<rusqlite::Error> for Error {
 pub struct Received {
     pub sender: [u8; 16],
     pub content: Vec<u8>,
+    /// A signal that was sent to be forgotten (typing, a read receipt): it isn't kept in the history, and a device
+    /// that wasn't listening in the next minute never sees it (spec/03 §3.1).
+    pub ephemeral: bool,
 }
 
 /// A message in a group's history.
@@ -175,8 +178,18 @@ fn capabilities() -> Capabilities {
     )
 }
 
+/// How far ahead of the last message a device has seen a sender's next one may be. Ephemeral envelopes use up
+/// generations of the sender's ratchet that a device that wasn't listening never sees (spec/03 §3.1), so the
+/// distance has to be far larger than the library's 1000.
+const MAXIMUM_FORWARD_DISTANCE: u32 = 50_000;
+
+fn ratchet() -> SenderRatchetConfiguration {
+    SenderRatchetConfiguration::new(5, MAXIMUM_FORWARD_DISTANCE)
+}
+
 fn join_config() -> MlsGroupJoinConfig {
     MlsGroupJoinConfig::builder()
+        .sender_ratchet_configuration(ratchet())
         .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
         .max_past_epochs(EPOCHS as usize - 1)
         .use_ratchet_tree_extension(true)
@@ -611,6 +624,7 @@ impl Device {
         let (id, auth) = self.atomically(|provider| {
             let group = MlsGroup::builder()
                 .ciphersuite(CIPHERSUITE)
+                .sender_ratchet_configuration(ratchet())
                 // We send PrivateMessages, and accept the PublicMessage of an external commit (spec/03 §3.1).
                 .with_wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
                 .with_capabilities(capabilities())
@@ -668,7 +682,7 @@ impl Device {
         content: &[u8],
     ) -> Result<u64, Error> {
         let secret = match kind {
-            Kind::Message => self.outer_secrets(group)?.into_iter().next(),
+            Kind::Message | Kind::Ephemeral => self.outer_secrets(group)?.into_iter().next(),
             _ => self.resync_secrets(row).into_iter().next(),
         }
         .ok_or(Error::Refused("no epoch secret"))?;
@@ -700,6 +714,29 @@ impl Device {
         let seq = self.publish(connection, group, &message).await?;
         self.db.execute("UPDATE messages SET seq = ? WHERE id = ?", params![seq as i64, id])?;
         Ok(())
+    }
+
+    /// Sends a signal that is meant to be forgotten at once: typing, a read receipt (spec/03 §3.1). It goes in an
+    /// envelope the delivery service keeps for seconds, it isn't stored in the history, and a device that isn't
+    /// listening then never sees it. It has to fit the smallest buckets: about 600 bytes.
+    pub async fn send_ephemeral(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        content: &[u8],
+    ) -> Result<(), Error> {
+        let row = self.group_row(group)?;
+        if !row.active {
+            return Err(Error::Removed);
+        }
+        let message = self.atomically(|provider| {
+            self.load(provider, group)?
+                .create_message(provider, &self.signer, content)
+                .map_err(Error::mls)?
+                .tls_serialize_detached()
+                .map_err(Error::mls)
+        })?;
+        self.publish_kind(connection, group, &row, Kind::Ephemeral, &message).await.map(drop)
     }
 
     /// Reads the queue to its end, applying the valid commits on the way. It also
@@ -1040,8 +1077,10 @@ impl Device {
         let opened = secrets.iter().find_map(|secret| {
             envelope::open(&self.crypto, secret, &row.queue.queue_id, item.envelope.as_slice()).ok()
         });
-        let message = match opened {
-            Some((Kind::Message | Kind::ExternalCommit, message)) => message,
+        let (message, ephemeral) = match opened {
+            Some((kind @ (Kind::Message | Kind::ExternalCommit | Kind::Ephemeral), message)) => {
+                (message, kind == Kind::Ephemeral)
+            }
             Some(_) => return Err(Failure::Skip),
             // Nobody in the group sealed it: a device outside knocked (spec/04 §4.8). It is kept for the user to
             // answer, or ignored, and either way the cursor moves on.
@@ -1080,14 +1119,20 @@ impl Device {
         let aad = processed.aad().to_vec();
         let external = matches!(processed.sender(), Sender::NewMemberCommit);
         match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(content) if ephemeral => {
+                // Nothing is kept: a device that didn't hear it never will.
+                Ok(Applied::Message(Received { sender: sender.user_id, content: content.into_bytes(), ephemeral }))
+            }
             ProcessedMessageContent::ApplicationMessage(content) => {
                 let content = content.into_bytes();
                 self.db.execute(
                     "INSERT INTO messages (group_id, seq, sender, content) VALUES (?, ?, ?, ?)",
                     params![group, item.seq as i64, sender.user_id, content],
                 )?;
-                Ok(Applied::Message(Received { sender: sender.user_id, content }))
+                Ok(Applied::Message(Received { sender: sender.user_id, content, ephemeral }))
             }
+            // A commit that expires would reach some members and not others: it only goes in lasting envelopes.
+            ProcessedMessageContent::StagedCommitMessage(_) if ephemeral => Err(Failure::Skip),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if !valid_commit(&mls, sender.user_id, &staged, &aad, external) {
                     return Err(Failure::Skip);
