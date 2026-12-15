@@ -1,0 +1,46 @@
+# For the design reviewer
+
+Sigilo is a design, not an implementation. We'd like it reviewed before we write the code (roadmap, step 0).
+
+Read [architecture.md](../architecture.md) sections 3, 7, 8 and 14, then the [spec](../../spec/README.md). The points below are where we're least sure, most important first.
+
+## Where we want your judgment
+
+1. **Insider lockout.** A malicious member can rotate the queue's authorization key and lock the others out (spec/05 §5.6, spec/04 §4.7). Is there a scheme where a server that can't read MLS only accepts a rotation that matches a committed epoch?
+2. **The rotation secret.** A secret that survives epochs until someone is removed drives resync and queue authorization (spec/02 §2.3, spec/04 §4.4). What does a removed or briefly compromised member keep that we haven't listed?
+3. **Deterministic commit validation** across SDK versions. If two clients disagree on one commit, the group forks (spec/04 §4.5).
+4. **Restoring from backup.** A restored device can't replace its old leaf (spec/04 §4.6). Should the backup hold the device signature key, or should the device count as new?
+5. **Outer layer and metadata.** What the delivery service still learns from kinds, sizes, timing and `KeyPackageRef`s (spec/03 §3.6, architecture §14).
+6. **Calls.** Shared media key, the transition window after a removal, and the lack of sender authentication inside a call (spec/08 §8.3).
+7. **Trust in the directory** before key transparency: pinning, hidden devices and hidden revocations (spec/01, spec/06 §6.8).
+
+## What we already checked
+
+A throwaway prototype (not in this repository) on OpenMLS 0.9.2 with `openmls_libcrux_crypto` 0.4.0, December 2026.
+
+| Claim | Result |
+| --- | --- |
+| X-Wing suite `0x004D` | Works, behind the feature `draft-ietf-mls-pq-ciphersuites` |
+| Custom credential type and custom extensions in KeyPackage, GroupContext and the Welcome's GroupInfo | Work |
+| `required_capabilities` keeps out a member with another credential type | Works |
+| A commit can be inspected and rejected, and another for the same epoch applied | Works |
+| External commit replaces the old leaf | Only when the signature key is the same |
+| State in SQLite encrypted with SQLCipher survives a restart | Works |
+| Adding and removing in one commit while sending the new rotation secret | Impossible: fixed in spec/04 §4.5 |
+
+### Cost by group size
+
+Leaves are devices. "Cold": everyone added in one commit. "Warm": every member has committed once, so the tree is full. One desktop core; point-of-sale hardware will be slower. Sizes are the MLS messages, before the envelope's padding.
+
+| Suite | Leaves | Tree | Create update | Join | Update commit | Welcome |
+| --- | --- | --- | --- | --- | --- | --- |
+| X-Wing | 50 | warm | 3 ms | 8 ms | 16 KB | 133 KB |
+| X25519 | 50 | warm | 1 ms | 4 ms | 1 KB | 14 KB |
+| X-Wing | 100 | cold | 6 ms | 10 ms | 126 KB | 148 KB |
+| X-Wing | 100 | warm | 5 ms | 17 ms | 18 KB | 265 KB |
+| X25519 | 100 | warm | 1 ms | 8 ms | 1 KB | 27 KB |
+| X-Wing | 500 | cold | 24 ms | 49 ms | 597 KB | 696 KB |
+| X-Wing | 500 | warm | 21 ms | 99 ms | 23 KB | 1.3 MB |
+| X25519 | 500 | warm | 4 ms | 40 ms | 1 KB | 132 KB |
+
+Time isn't the limit; bandwidth is. With X-Wing, commits and Welcomes are 8 to 16 times larger than with X25519.

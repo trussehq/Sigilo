@@ -22,9 +22,9 @@ enum {
 | `ephemeral` | `epoch_outer_secret` of the sender's epoch | A queue, kept for seconds (05, section 5.4) | 2^8 to 2^10 bytes |
 | `external_commit` | `resync_secret` | A queue | 2^8 to 2^20 bytes |
 | `group_info` | `resync_secret` | The queue's GroupInfo slot, never the queue itself | 2^12 to 2^24 bytes |
-| `welcome` | None (section 3.3) | A mailbox | 2^8 to 2^20 bytes |
+| `welcome` | None (section 3.3) | A mailbox | 2^8 to 2^24 bytes |
 
-The buckets are powers of two. A sender uses the smallest bucket that fits. Application content above 48 KiB SHOULD go as an attachment, so ordinary messages stay in the small buckets; the larger buckets exist for commits and Welcomes of large groups, where post-quantum keys and ciphertexts add about 1.2 KB per node.
+The buckets are powers of two. A sender uses the smallest bucket that fits. Application content above 48 KiB SHOULD go as an attachment, so ordinary messages stay in the small buckets; the larger buckets exist for commits and Welcomes of large groups, where post-quantum keys and ciphertexts add about 1.2 KB per node. A Welcome carries the whole ratchet tree, about 2.6 KB per leaf: it passes 1 MiB at about 400 leaves. **[open]** a maximum group size; commits reach 1 MiB near 850 leaves when most of the tree is blank.
 
 ## 3.2 Encrypted envelopes
 

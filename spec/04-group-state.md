@@ -83,16 +83,18 @@ A commit is valid if, and only if, all of these hold:
    - **Self group:** every leaf has the `user_id` of the group's creator.
    - **External commit:** valid only if it removes exactly one leaf and adds one leaf with that same `user_id` and `device_id`, that is, a device rejoining (section 4.6). Any other external commit is invalid.
    - **ReInit:** only an admin, and only to change the ciphersuite.
-4. It doesn't depend on anything outside the group: not the local clock, not local settings, not the directory. Every client must reach the same verdict from the same bytes **[open]** how to keep that true across SDK versions; `policy_version` is the start.
+4. It doesn't both add a leaf and start a rotation epoch (section 4.4). Removing someone else's leaf, or changing `sigilo_queue`, goes in a commit of its own, without any `Add`. Otherwise the adder can't fill in `SigiloRotation`: the new epoch's exporter doesn't exist until the commit is built, and the Welcome with its GroupInfo is sealed in that same step.
+5. It doesn't depend on anything outside the group: not the local clock, not local settings, not the directory. Every client must reach the same verdict from the same bytes **[open]** how to keep that true across SDK versions; `policy_version` is the start.
 
-**Sending a commit.** After publishing a commit for epoch `n`, the client reads the queue up to the sequence number it got back (05, section 5.4). If no earlier valid commit for epoch `n` appears, its commit won: it merges the pending commit. Otherwise it discards the commit and retries on the new epoch, proposing again what is still needed. It MUST NOT send anything in epoch `n + 1` before it knows its commit won (03, section 3.4).
+**Sending a commit.** After publishing a commit for epoch `n`, the client reads the queue up to the sequence number it got back (05, section 5.4). If no earlier valid commit for epoch `n` appears, its commit won: it merges the pending commit. Otherwise it discards the commit and retries on the new epoch, proposing again what is still needed. A client MUST recognize its own commit by the bytes it published, not by anything the MLS library reports about an incoming message: for a PrivateMessage, "this one is yours" rests on a sender index that any member can fake. It MUST NOT send anything in epoch `n + 1` before it knows its commit won (03, section 3.4).
 
 ## 4.6 Resync
 
 - **Uploading the GroupInfo.** The committer of a winning commit uploads a GroupInfo for the new epoch, as a `group_info` envelope, to the queue's slot (05, section 5.5). Another member MAY upload one if it has processed the queue to its end and the slot looks older than its epoch. The slot keeps only the latest upload.
-- **Rejoining.** A device whose cursor is older than the queue's retention (05 returns `cursor_expired`) downloads the slot, opens it with its `resync_secret` and sends an external commit that removes its old leaf and adds a fresh one, with new keys (RFC 9420, section 12.4.3.2).
+- **Rejoining.** A device whose cursor is older than the queue's retention (05 returns `cursor_expired`) downloads the slot, opens it with its `resync_secret` and sends an external commit that removes its old leaf and adds a fresh one (RFC 9420, section 12.4.3.2). The new leaf has a new encryption key and **the same signature key** and credential: the signature key is how the old leaf is recognized as the joiner's own.
 - **When that fails.** If the slot doesn't open, a rotation happened while the device was away: someone was removed. The device asks the user's other devices, through the self group, to add it again with a Welcome. If none can, it's out until another member adds it.
 - MLS secret state is never restored from a backup (architecture, section 10). A restored device always rejoins with fresh leaves.
+- **[open]** A restored device no longer has its old signature key, so it can't replace its old leaf as above. Either the backup also holds the device signature key (it isn't epoch state, and the backup already holds the identity key, which can sign a new device anyway), or a restored device counts as a new device and waits for a member to add it.
 
 ## 4.7 Moving to a new queue
 
@@ -102,5 +104,5 @@ A member who rotates the authorization key maliciously can lock the others out o
 
 1. Deterministic validation across SDK versions (section 4.5).
 2. Insider lockout and its recovery (section 4.7, and architecture section 8).
-3. Whether a GroupInfo extension inside the Welcome is the right channel for `SigiloRotation`, or an application message after the Welcome **[verify]** OpenMLS's support for custom GroupInfo extensions.
+3. Whether a GroupInfo extension inside the Welcome is the right channel for `SigiloRotation`, or an application message after the Welcome. OpenMLS 0.9.2 supports the extension.
 4. Last-writer-wins on the GroupInfo slot: a member that falls behind and uploads anyway leaves a stale GroupInfo until the next commit. Harmless for safety (an external commit against it is stale), but it delays resync.

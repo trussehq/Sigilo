@@ -94,7 +94,7 @@ struct {
 
 ## 11. Calls
 
-The SDK derives the media key from the MLS exporter, and the host's SFU (for example LiveKit with end-to-end encryption) carries the media. The key changes with every epoch, so someone who leaves stops hearing and someone who joins can't decrypt earlier media. Discord's [DAVE](https://daveprotocol.com/) does the same with MLS, and its design is the reference. The room name is derived from the exporter too, and the call invitation travels as an MLS message. **[open]** Check that per-epoch key rotation works with LiveKit's key provider without cutting media.
+The SDK derives the media key from the MLS exporter, and the host's SFU (for example LiveKit with end-to-end encryption) carries the media. The key changes with every epoch, so someone who leaves stops hearing and someone who joins can't decrypt earlier media. Discord's [DAVE](https://daveprotocol.com/) does the same with MLS, and its design is the reference. The room name is derived from the exporter too, and the call invitation travels as an MLS message. Rotation works with LiveKit without cutting media if receivers get the key before senders use it ([spec/08](../spec/08-calls.md), section 8.3).
 
 ## 12. Ephemeral data
 
@@ -151,7 +151,7 @@ The SDK derives the media key from the MLS exporter, and the host's SFU (for exa
 4. Stability of the MIMI content format.
 5. Sharing history with new members (section 10).
 6. Whether the hardened mode should be the default for some deployments (section 13).
-7. Per-epoch call key rotation with LiveKit (section 11).
+7. Call key rotation: the transition before a sender switches keys (section 11).
 
 ## 19. Security invariants
 
