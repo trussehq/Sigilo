@@ -93,8 +93,9 @@ A commit is valid if, and only if, all of these hold:
 - **Uploading the GroupInfo.** The committer of a winning commit uploads a GroupInfo for the new epoch, as a `group_info` envelope, to the queue's slot (05, section 5.5). Another member MAY upload one if it has processed the queue to its end and the slot looks older than its epoch. The slot keeps only the latest upload.
 - **Rejoining.** A device whose cursor is older than the queue's retention (05 returns `cursor_expired`) downloads the slot, opens it with its `resync_secret` and sends an external commit that removes its old leaf and adds a fresh one (RFC 9420, section 12.4.3.2). The new leaf has a new encryption key and **the same signature key** and credential: the signature key is how the old leaf is recognized as the joiner's own.
 - **When that fails.** If the slot doesn't open, a rotation happened while the device was away: someone was removed. The device asks the user's other devices, through the self group, to add it again with a Welcome. If none can, it's out until another member adds it.
-- MLS secret state is never restored from a backup (architecture, section 10). A restored device always rejoins with fresh leaves.
-- **[open]** A restored device no longer has its old signature key, so it can't replace its old leaf as above. Either the backup also holds the device signature key (it isn't epoch state, and the backup already holds the identity key, which can sign a new device anyway), or a restored device counts as a new device and waits for a member to add it.
+- MLS secret state is never restored from a backup (architecture, section 10). A restored device always rejoins with a fresh leaf.
+- **Restoring a device.** The backup holds, for each personal device, its `device_id`, credential and signature key (architecture, section 10). The signature key is a long-term key, not epoch state. A restored client takes over one **lost** device and replaces its leaves with the external commit above. It MUST NOT take over a device that was stolen or is still in use: that one is revoked (01, section 1.6), and the restored client registers as a new device that a member has to add.
+- A device that sees its own leaf removed by an external commit it didn't send MUST warn the user and stop using that group: someone else holds its signature key.
 
 ## 4.7 Moving to a new queue
 

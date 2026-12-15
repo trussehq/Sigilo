@@ -9,7 +9,7 @@ Read [architecture.md](../architecture.md) sections 3, 7, 8 and 14, then the [sp
 1. **Insider lockout.** A malicious member can rotate the queue's authorization key and lock the others out (spec/05 §5.6, spec/04 §4.7). Is there a scheme where a server that can't read MLS only accepts a rotation that matches a committed epoch?
 2. **The rotation secret.** A secret that survives epochs until someone is removed drives resync and queue authorization (spec/02 §2.3, spec/04 §4.4). What does a removed or briefly compromised member keep that we haven't listed?
 3. **Deterministic commit validation** across SDK versions. If two clients disagree on one commit, the group forks (spec/04 §4.5).
-4. **Restoring from backup.** A restored device can't replace its old leaf (spec/04 §4.6). Should the backup hold the device signature key, or should the device count as new?
+4. **Restoring from backup.** The backup holds each personal device's signature key so that a restored client can replace its own leaf (spec/04 §4.6, architecture §10). Is that a fair trade, given that the backup already holds the identity key? Is warning the replaced device enough?
 5. **Outer layer and metadata.** What the delivery service still learns from kinds, sizes, timing and `KeyPackageRef`s (spec/03 §3.6, architecture §14).
 6. **Calls.** Shared media key, the transition window after a removal, and the lack of sender authentication inside a call (spec/08 §8.3).
 7. **Trust in the directory** before key transparency: pinning, hidden devices and hidden revocations (spec/01, spec/06 §6.8).
@@ -24,13 +24,13 @@ A throwaway prototype (not in this repository) on OpenMLS 0.9.2 with `openmls_li
 | Custom credential type and custom extensions in KeyPackage, GroupContext and the Welcome's GroupInfo | Work |
 | `required_capabilities` keeps out a member with another credential type | Works |
 | A commit can be inspected and rejected, and another for the same epoch applied | Works |
-| External commit replaces the old leaf | Only when the signature key is the same |
+| External commit replaces the old leaf | Only when the signature key is the same; the replaced device, if still running, sees itself removed |
 | State in SQLite encrypted with SQLCipher survives a restart | Works |
 | Adding and removing in one commit while sending the new rotation secret | Impossible: fixed in spec/04 §4.5 |
 
 ### Cost by group size
 
-Leaves are devices. "Cold": everyone added in one commit. "Warm": every member has committed once, so the tree is full. One desktop core; point-of-sale hardware will be slower. Sizes are the MLS messages, before the envelope's padding.
+Leaves are devices. "Cold": everyone added in one commit. "Warm": every member has committed once, so the tree is full. One desktop core; slower machines will take longer. Sizes are the MLS messages, before the envelope's padding.
 
 | Suite | Leaves | Tree | Create update | Join | Update commit | Welcome |
 | --- | --- | --- | --- | --- | --- | --- |
