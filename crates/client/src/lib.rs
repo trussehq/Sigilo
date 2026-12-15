@@ -21,7 +21,7 @@ use openmls_libcrux_crypto::CryptoProvider;
 use rusqlite::{params, OptionalExtension};
 use sigilo_proto::{
     crypto::queue_auth_key,
-    crypto::sign_with_label,
+    crypto::{resync_secret, sign_with_label},
     envelope::{self, Kind},
     frames::{self, RequestType, Status},
     mls::{self, CommitData, RemovalProof, Revocation},
@@ -96,6 +96,8 @@ struct GroupRow {
     next_rotation_secret: Option<Vec<u8>>,
     cursor: u64,
     pending_commit: Option<Vec<u8>>,
+    pending_external: Option<Vec<u8>>,
+    group_info_stale: bool,
     active: bool,
 }
 
@@ -130,7 +132,11 @@ fn capabilities() -> Capabilities {
 }
 
 fn join_config() -> MlsGroupJoinConfig {
-    MlsGroupJoinConfig::builder().max_past_epochs(EPOCHS as usize - 1).use_ratchet_tree_extension(true).build()
+    MlsGroupJoinConfig::builder()
+        .wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .max_past_epochs(EPOCHS as usize - 1)
+        .use_ratchet_tree_extension(true)
+        .build()
 }
 
 fn device_credential(credential: &Credential) -> Option<mls::DeviceCredential> {
@@ -162,9 +168,12 @@ fn rotates(group: &MlsGroup, staged: &StagedCommit) -> bool {
     let devices = devices(group);
     let same =
         |a: &mls::DeviceCredential, b: &mls::DeviceCredential| (a.user_id, a.device_id) == (b.user_id, b.device_id);
+    // An external commit puts the new leaf in its update path, not in an Add.
     let added: Vec<_> = staged
         .add_proposals()
-        .filter_map(|a| device_credential(a.add_proposal().key_package().leaf_node().credential()))
+        .map(|a| a.add_proposal().key_package().leaf_node().credential().clone())
+        .chain(staged.update_path_leaf_node().map(|leaf| leaf.credential().clone()))
+        .filter_map(|credential| device_credential(&credential))
         .collect();
     staged.remove_proposals().any(|r| {
         devices
@@ -176,16 +185,19 @@ fn rotates(group: &MlsGroup, staged: &StagedCommit) -> bool {
 
 /// spec/04 §4.5, rules 2 to 4, for the commits that add and remove leaves. Anything else is
 /// rejected until its rules are implemented. `aad` is the commit's authenticated data.
-fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aad: &[u8]) -> bool {
+fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aad: &[u8], external: bool) -> bool {
     let Some(policy) =
         group.extensions().unknown(mls::EXT_POLICY).and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
     else {
         return false;
     };
     let proofs = if aad.is_empty() { Some(CommitData::default()) } else { CommitData::tls_deserialize_exact(aad).ok() };
-    let (Some(proofs), true) =
-        (proofs, staged.queued_proposals().all(|p| matches!(p.proposal(), Proposal::Add(_) | Proposal::Remove(_))))
-    else {
+    let known = |p: &QueuedProposal| match p.proposal() {
+        Proposal::Add(_) | Proposal::Remove(_) => true,
+        Proposal::ExternalInit(_) => external,
+        _ => false,
+    };
+    let (Some(proofs), true) = (proofs, staged.queued_proposals().all(known)) else {
         return false;
     };
     let admins = policy.admins.as_slice().as_chunks::<16>().0;
@@ -228,14 +240,25 @@ fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aa
             || may(policy.remove_members)
             || proofs.proofs.iter().any(|p| p.leaf_index == *index && p.verify(c, policy.host_removal_key.as_slice()))
     };
-    let size = (devices.len() + added.len()).saturating_sub(removed.len());
+    let size = (devices.len() + added.len() + usize::from(external)).saturating_sub(removed.len());
     // Removing someone else's leaf goes in a commit of its own, without any Add (rule 4).
     let rotation_with_add = !added.is_empty() && rotates(group, staged);
-    !rotation_with_add
+    // An external commit adds exactly one leaf, of a user who already has one, and removes nothing
+    // or only the same device's old leaf (rule 3).
+    let external_ok = !external
+        || (added.is_empty()
+            && users.contains(&committer)
+            && staged.update_path_leaf_node().and_then(|l| device_credential(l.credential())).is_some_and(|new| {
+                removed.len() <= 1
+                    && removed.iter().all(|(_, c)| (c.user_id, c.device_id) == (new.user_id, new.device_id))
+            }));
+    external_ok
+        && !rotation_with_add
         && (policy.max_leaves == 0 || size <= usize::from(policy.max_leaves))
         && added.iter().all(|leaf| leaf_is_valid(leaf) && may_add(leaf))
         && removed.iter().all(may_remove)
         && staged.update_path_leaf_node().is_none_or(leaf_is_valid)
+        && (!external || staged.update_path_leaf_node().is_some())
 }
 
 impl Device {
@@ -326,20 +349,41 @@ impl Device {
     }
 
     fn group_row(&self, group: &[u8]) -> Result<GroupRow, Error> {
-        #[allow(clippy::type_complexity)]
-        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64, Option<Vec<u8>>, bool)> = self
-            .db
+        self.db
             .query_row(
-                "SELECT queue_id, knock_key, rotation_secret, next_rotation_secret, cursor, pending_commit, active \
-                 FROM groups WHERE group_id = ?",
+                "SELECT queue_id, knock_key, rotation_secret, next_rotation_secret, cursor, pending_commit, \
+                 pending_external, group_info_stale, active FROM groups WHERE group_id = ?",
                 [group],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| {
+                    Ok((
+                        (r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?),
+                        GroupRow {
+                            queue: mls::Queue { queue_id: [0; 16], knock_key: [0; 32] },
+                            rotation_secret: r.get(2)?,
+                            next_rotation_secret: r.get(3)?,
+                            cursor: r.get::<_, i64>(4)? as u64,
+                            pending_commit: r.get(5)?,
+                            pending_external: r.get(6)?,
+                            group_info_stale: r.get(7)?,
+                            active: r.get(8)?,
+                        },
+                    ))
+                },
             )
-            .optional()?;
-        let (queue_id, knock_key, rotation_secret, next_rotation_secret, cursor, pending_commit, active) =
-            row.ok_or(Error::Refused("unknown group"))?;
-        let queue = mls::Queue { queue_id: array(queue_id)?, knock_key: array(knock_key)? };
-        Ok(GroupRow { queue, rotation_secret, next_rotation_secret, cursor: cursor as u64, pending_commit, active })
+            .optional()?
+            .ok_or(Error::Refused("unknown group"))
+            .and_then(|((queue_id, knock_key), row)| {
+                Ok(GroupRow { queue: mls::Queue { queue_id: array(queue_id)?, knock_key: array(knock_key)? }, ..row })
+            })
+    }
+
+    /// The `resync_secret`s that may be in use: the newest rotation's, and the one the server knows.
+    fn resync_secrets(&self, row: &GroupRow) -> Vec<Vec<u8>> {
+        row.next_rotation_secret
+            .iter()
+            .chain([&row.rotation_secret])
+            .map(|rotation| resync_secret(&self.crypto, rotation))
+            .collect()
     }
 
     fn auth(&self, row: &GroupRow) -> SigningKey {
@@ -435,6 +479,8 @@ impl Device {
         let (id, auth) = self.atomically(|provider| {
             let group = MlsGroup::builder()
                 .ciphersuite(CIPHERSUITE)
+                // We send PrivateMessages, and accept the PublicMessage of an external commit (spec/03 §3.1).
+                .with_wire_format_policy(MIXED_CIPHERTEXT_WIRE_FORMAT_POLICY)
                 .with_capabilities(capabilities())
                 .with_leaf_node_extensions(last_seen()?)
                 .map_err(Error::mls)?
@@ -467,18 +513,35 @@ impl Device {
             })?;
             return Err(e);
         }
+        // A failure here leaves the slot stale: the next `sync` uploads it.
+        let _ = self.upload_group_info(connection, &id).await;
         Ok(id)
     }
 
-    /// Sends the envelope and returns its sequence number.
+    /// Sends a message of the group's current epoch and returns its sequence number.
     async fn publish(&self, connection: &mut Connection, group: &[u8], message: &[u8]) -> Result<u64, Error> {
         let row = self.group_row(group)?;
-        let secret = self.outer_secrets(group)?.into_iter().next().ok_or(Error::Refused("no epoch secret"))?;
-        let envelope =
-            envelope::seal(&self.crypto, Kind::Message, &secret, &row.queue.queue_id, rand::random(), message)
-                .map_err(Error::mls)?;
+        self.publish_kind(connection, group, &row, Kind::Message, message).await
+    }
+
+    /// Sends an envelope to the group's queue and returns its sequence number.
+    async fn publish_kind(
+        &self,
+        connection: &mut Connection,
+        group: &[u8],
+        row: &GroupRow,
+        kind: Kind,
+        content: &[u8],
+    ) -> Result<u64, Error> {
+        let secret = match kind {
+            Kind::Message => self.outer_secrets(group)?.into_iter().next(),
+            _ => self.resync_secrets(row).into_iter().next(),
+        }
+        .ok_or(Error::Refused("no epoch secret"))?;
+        let envelope = envelope::seal(&self.crypto, kind, &secret, &row.queue.queue_id, rand::random(), content)
+            .map_err(Error::mls)?;
         let request = frames::Publish { queue_id: row.queue.queue_id, envelope: VLBytes::new(envelope), expires_in: 0 };
-        let seq = connection.request(RequestType::Publish, &request, Some(&self.auth(&row))).await?;
+        let seq = connection.request(RequestType::Publish, &request, Some(&self.auth(row))).await?;
         Ok(u64::from_be_bytes(array(seq)?))
     }
 
@@ -522,8 +585,25 @@ impl Device {
             }
             self.register_rotation(connection, group).await?;
             let row = self.group_row(group)?;
+            // An external commit that moved this device on and isn't in the queue yet.
+            if let Some(commit) = &row.pending_external {
+                let seq = self.publish_kind(connection, group, &row, Kind::ExternalCommit, commit).await?;
+                self.db.execute(
+                    "UPDATE groups SET cursor = ?, pending_external = NULL WHERE group_id = ?",
+                    params![seq as i64, group],
+                )?;
+                continue;
+            }
             let request = frames::Fetch { id: row.queue.queue_id, after_seq: row.cursor, max: 100 };
-            let body = connection.request(RequestType::Fetch, &request, Some(&self.auth(&row))).await?;
+            let body = match connection.request(RequestType::Fetch, &request, Some(&self.auth(&row))).await {
+                Ok(body) => body,
+                // Away for longer than the queue keeps things: come back with an external commit.
+                Err(Error::Server(Status::CursorExpired)) => {
+                    self.resync(connection, group).await?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let items = frames::Items::tls_deserialize_exact(body).map_err(Error::transport)?.items;
             if items.is_empty() {
                 // A commit of ours that the queue doesn't have yet: publish it, then read it back.
@@ -532,6 +612,7 @@ impl Device {
                     published = true;
                     continue;
                 }
+                self.upload_group_info(connection, group).await?;
                 self.deliver_welcome(connection, group).await?;
                 return Ok((received, won));
             }
@@ -574,6 +655,98 @@ impl Device {
             [group],
         )?;
         Ok(())
+    }
+
+    /// Uploads the GroupInfo of the current epoch to the queue's slot if this device's last commit
+    /// made the slot stale (spec/04 §4.6).
+    async fn upload_group_info(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let row = self.group_row(group)?;
+        if !row.group_info_stale {
+            return Ok(());
+        }
+        let provider = self.provider();
+        let info = self
+            .load(&provider, group)?
+            .export_group_info(provider.crypto(), &self.signer, true)
+            .map_err(Error::mls)?
+            .tls_serialize_detached()
+            .map_err(Error::mls)?;
+        let secret = self.resync_secrets(&row).swap_remove(0);
+        let envelope =
+            envelope::seal(&self.crypto, Kind::GroupInfo, &secret, &row.queue.queue_id, rand::random(), &info)
+                .map_err(Error::mls)?;
+        let request = frames::PutGroupInfo { queue_id: row.queue.queue_id, envelope: VLBytes::new(envelope) };
+        connection.request(RequestType::PutGroupInfo, &request, Some(&self.auth(&row))).await?;
+        self.db.execute("UPDATE groups SET group_info_stale = 0 WHERE group_id = ?", [group])?;
+        Ok(())
+    }
+
+    /// Comes back to a group after being away for longer than its queue keeps things: takes the
+    /// GroupInfo from the slot and sends an external commit that replaces this device's old leaf with
+    /// a new one, with the same signature key (spec/04 §4.6). What was said meanwhile isn't recovered.
+    ///
+    /// shortcut: the device doesn't check that its commit beat a competing one for the same epoch. If
+    /// it lost, nothing it reads opens and the next `receive` resyncs again; spec/04 §4.9 asks how to know.
+    async fn resync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let row = self.group_row(group)?;
+        let request = frames::GetGroupInfo { queue_id: row.queue.queue_id };
+        let envelope = match connection.request(RequestType::GetGroupInfo, &request, Some(&self.auth(&row))).await {
+            Ok(envelope) => envelope,
+            Err(Error::Server(Status::NotFound)) => {
+                return Err(Error::Refused("the group has no GroupInfo to rejoin from"))
+            }
+            Err(e) => return Err(e),
+        };
+        // If nothing opens it, someone was removed while this device was away: its secrets are old.
+        let opened = self.resync_secrets(&row).iter().find_map(|secret| {
+            envelope::open(&self.crypto, secret, &row.queue.queue_id, &envelope)
+                .ok()
+                .filter(|(k, _)| *k == Kind::GroupInfo)
+        });
+        let (_, info) = opened.ok_or(Error::Refused(
+            "the group changed while this device was away: ask another device of the user to add it again",
+        ))?;
+        let MlsMessageBodyIn::GroupInfo(info) =
+            MlsMessageIn::tls_deserialize_exact(info).map_err(Error::mls)?.extract()
+        else {
+            return Err(Error::Refused("not a GroupInfo"));
+        };
+        self.atomically(|provider| {
+            let parameters =
+                LeafNodeParameters::builder().with_capabilities(capabilities()).with_extensions(last_seen()?).build();
+            // The old leaf is found by its signature key, and removed in the same commit.
+            let (mls, bundle) = MlsGroup::external_commit_builder()
+                .with_config(join_config())
+                .skip_lifetime_validation()
+                .build_group(provider, info, self.credential.clone())
+                .map_err(Error::mls)?
+                .leaf_node_parameters(parameters)
+                .load_psks(provider.storage())
+                .map_err(Error::mls)?
+                .build(provider.rand(), provider.crypto(), &self.signer, |_| true)
+                .map_err(Error::mls)?
+                .finalize(provider)
+                .map_err(Error::mls)?;
+            if mls
+                .extensions()
+                .unknown(mls::EXT_QUEUE)
+                .and_then(|e| mls::Queue::tls_deserialize_exact(&e.0).ok())
+                .map(|q| q.queue_id)
+                != Some(row.queue.queue_id)
+            {
+                return Err(Error::Refused("that GroupInfo is of another group"));
+            }
+            for member in mls.members() {
+                self.accept(&member.credential, &member.signature_key)?;
+            }
+            self.new_epoch(&mls, &row.queue)?;
+            self.db.execute(
+                "UPDATE groups SET pending_external = ?, pending_commit = NULL, pending_welcome = NULL, \
+                 pending_mailbox = NULL, group_info_stale = 1 WHERE group_id = ?",
+                params![bundle.commit().tls_serialize_detached().map_err(Error::mls)?, group],
+            )?;
+            Ok(())
+        })
     }
 
     async fn deliver_welcome(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
@@ -648,17 +821,19 @@ impl Device {
     fn apply_inner(&self, provider: &Provider<'_>, group: &[u8], item: &frames::Item) -> Result<Applied, Failure> {
         let row = self.group_row(group)?;
         // Envelopes this device can't open come from epochs it doesn't have.
-        let opened = self.outer_secrets(group)?.iter().find_map(|secret| {
+        let secrets = [self.outer_secrets(group)?, self.resync_secrets(&row)].concat();
+        let opened = secrets.iter().find_map(|secret| {
             envelope::open(&self.crypto, secret, &row.queue.queue_id, item.envelope.as_slice()).ok()
         });
-        let Some((Kind::Message, message)) = opened else { return Err(Failure::Skip) };
+        let Some((Kind::Message | Kind::ExternalCommit, message)) = opened else { return Err(Failure::Skip) };
         let mut mls = self.load(provider, group)?;
         // Our own commit is recognized by its bytes, never by what MLS says (spec/04 §4.5).
         if row.pending_commit.as_deref() == Some(message.as_slice()) {
             let rotation = mls.pending_commit().is_some_and(|staged| rotates(&mls, staged));
             mls.merge_pending_commit(provider).map_err(Error::mls)?;
             self.merged(&mls, &row.queue, rotation)?;
-            self.db.execute("UPDATE groups SET pending_commit = NULL WHERE group_id = ?", [group])?;
+            self.db
+                .execute("UPDATE groups SET pending_commit = NULL, group_info_stale = 1 WHERE group_id = ?", [group])?;
             return Ok(Applied::OwnCommit);
         }
         let message = MlsMessageIn::tls_deserialize_exact(message).map_err(|_| Failure::Skip)?;
@@ -676,6 +851,7 @@ impl Device {
         };
         let sender = device_credential(processed.credential()).ok_or(Failure::Skip)?;
         let aad = processed.aad().to_vec();
+        let external = matches!(processed.sender(), Sender::NewMemberCommit);
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(content) => {
                 let content = content.into_bytes();
@@ -686,8 +862,16 @@ impl Device {
                 Ok(Applied::Message(Received { sender: sender.user_id, content }))
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
-                if !valid_commit(&mls, sender.user_id, &staged, &aad) {
+                if !valid_commit(&mls, sender.user_id, &staged, &aad, external) {
                     return Err(Failure::Skip);
+                }
+                // Someone else took this device's place with its signature key: this device is out
+                // and its user must know (spec/04 §4.6).
+                let replaced = external
+                    && staged.remove_proposals().any(|r| r.remove_proposal().removed() == mls.own_leaf_index());
+                if replaced {
+                    self.leave(provider, &mut mls)?;
+                    return Ok(Applied::Removed);
                 }
                 let (removed, rotation) = (staged.self_removed(), rotates(&mls, &staged));
                 // Another commit won this epoch: ours, and the Welcome that went with it, are void.
@@ -742,7 +926,7 @@ impl Device {
             let row = self.group_row(group)?;
             let staged = stage(self, provider, &mut mls, &row)?;
             // Our own commit has to pass the rules everyone else applies to it.
-            if !mls.pending_commit().is_some_and(|c| valid_commit(&mls, self.user_id, c, &staged.aad)) {
+            if !mls.pending_commit().is_some_and(|c| valid_commit(&mls, self.user_id, c, &staged.aad, false)) {
                 return Err(Error::Refused("the group's rules don't allow this"));
             }
             self.db.execute(

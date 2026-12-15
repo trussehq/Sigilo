@@ -43,10 +43,16 @@ pub async fn app(pool: PgPool) -> Result<Router, sqlx::Error> {
         let mut every = tokio::time::interval(Duration::from_secs(600));
         loop {
             every.tick().await;
-            for sql in
-                ["DELETE FROM queue_items WHERE expires_at <= $1", "DELETE FROM mailbox_items WHERE expires_at <= $1"]
+            // Each sweep also records, per queue, the highest sequence number it deleted.
+            for (items, owners, key) in
+                [("queue_items", "queues", "queue_id"), ("mailbox_items", "mailboxes", "mailbox_id")]
             {
-                if sqlx::query(sql).bind(now() as i64).execute(&sweeper).await.is_err() {
+                let sql = format!(
+                    "WITH gone AS (DELETE FROM {items} WHERE expires_at <= $1 RETURNING {key}, seq) \
+                     UPDATE {owners} o SET purged_seq = GREATEST(o.purged_seq, g.top) \
+                     FROM (SELECT {key}, max(seq) AS top FROM gone GROUP BY {key}) g WHERE o.{key} = g.{key}"
+                );
+                if sqlx::query(&sql).bind(now() as i64).execute(&sweeper).await.is_err() {
                     eprintln!("retention sweep failed");
                 }
             }
@@ -225,7 +231,25 @@ async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Sta
              WHERE mailbox_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4"
         }
     };
-    // shortcut: no cursor_expired yet; add it with resync.
+    // Everything up to `purged` is gone, deleted or expired and not swept yet.
+    // shortcut: an item with a short `expires_in` counts as gone for every reader behind it, and the
+    // response doesn't carry the oldest sequence number kept; the SDK doesn't use it.
+    let (items, owners, key) = match owner {
+        Owner::Queue => ("queue_items", "queues", "queue_id"),
+        Owner::Mailbox => ("mailbox_items", "mailboxes", "mailbox_id"),
+    };
+    let purged: i64 = sqlx::query_scalar(&format!(
+        "SELECT GREATEST(purged_seq, COALESCE((SELECT max(seq) FROM {items} WHERE {key} = $1 AND expires_at <= $2), 0)) \
+         FROM {owners} WHERE {key} = $1"
+    ))
+    .bind(&fetch.id[..])
+    .bind(now() as i64)
+    .fetch_one(pool)
+    .await
+    .map_err(database)?;
+    if i64::try_from(fetch.after_seq).map_err(|_| Status::Malformed)? < purged {
+        return Err(Status::CursorExpired);
+    }
     let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(sql)
         .bind(&fetch.id[..])
         .bind(i64::try_from(fetch.after_seq).map_err(|_| Status::Malformed)?)
@@ -264,6 +288,30 @@ async fn handle(pool: &PgPool, nonce: &[u8; 32], frame: &ClientFrame) -> Result<
             };
             let seq = append(pool, Owner::Queue, &r.queue_id, envelope, ttl).await?.ok_or(Status::BadSignature)?;
             Ok(seq.to_be_bytes().to_vec())
+        }
+        RequestType::PutGroupInfo => {
+            let r: PutGroupInfo = parse(frame)?;
+            authorize(pool, Owner::Queue, &r.queue_id, nonce, frame).await?;
+            if inspect(r.envelope.as_slice()) != Ok(Kind::GroupInfo) {
+                return Err(Status::EnvelopeRejected);
+            }
+            sqlx::query("INSERT INTO group_infos VALUES ($1, $2) ON CONFLICT (queue_id) DO UPDATE SET envelope = $2")
+                .bind(&r.queue_id[..])
+                .bind(r.envelope.as_slice())
+                .execute(pool)
+                .await
+                .map_err(database)?;
+            Ok(Vec::new())
+        }
+        RequestType::GetGroupInfo => {
+            let r: GetGroupInfo = parse(frame)?;
+            authorize(pool, Owner::Queue, &r.queue_id, nonce, frame).await?;
+            sqlx::query_scalar("SELECT envelope FROM group_infos WHERE queue_id = $1")
+                .bind(&r.queue_id[..])
+                .fetch_optional(pool)
+                .await
+                .map_err(database)?
+                .ok_or(Status::NotFound)
         }
         RequestType::RotateQueueKey => {
             let r: RotateQueueKey = parse(frame)?;

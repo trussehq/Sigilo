@@ -17,6 +17,8 @@ pub enum RequestType {
     CreateQueue = 1,
     Publish = 2,
     Fetch = 3,
+    PutGroupInfo = 6,
+    GetGroupInfo = 7,
     RotateQueueKey = 8,
     CreateMailbox = 9,
     PostWelcome = 10,
@@ -49,6 +51,9 @@ pub enum Status {
     BadToken = 5,
     IdTaken = 7,
     EnvelopeRejected = 8,
+    /// The device's cursor is older than what the queue keeps (spec/05 §5.4).
+    CursorExpired = 9,
+    NotFound = 10,
     Internal = 254,
 }
 
@@ -117,4 +122,15 @@ pub struct RotateQueueKeyTbs {
 pub struct RotateQueueKey {
     pub tbs: RotateQueueKeyTbs,
     pub rotation_signature: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct PutGroupInfo {
+    pub queue_id: [u8; 16],
+    pub envelope: VLBytes,
+}
+
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct GetGroupInfo {
+    pub queue_id: [u8; 16],
 }

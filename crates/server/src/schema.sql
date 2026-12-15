@@ -8,6 +8,12 @@ CREATE TABLE IF NOT EXISTS queues (
 -- the key before the last rotation, valid for a while (spec/05 §5.6)
 ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_auth_key bytea;
 ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_valid_until bigint NOT NULL DEFAULT 0;
+-- the highest sequence number the retention sweep has deleted (spec/05 §5.4)
+ALTER TABLE queues ADD COLUMN IF NOT EXISTS purged_seq bigint NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS group_infos (
+    queue_id bytea PRIMARY KEY REFERENCES queues ON DELETE CASCADE,
+    envelope bytea NOT NULL
+);
 CREATE TABLE IF NOT EXISTS queue_items (
     queue_id bytea NOT NULL REFERENCES queues ON DELETE CASCADE,
     seq bigint NOT NULL,
@@ -21,6 +27,7 @@ CREATE TABLE IF NOT EXISTS mailboxes (
     auth_key bytea NOT NULL,
     last_seq bigint NOT NULL DEFAULT 0
 );
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS purged_seq bigint NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS mailbox_items (
     mailbox_id bytea NOT NULL REFERENCES mailboxes ON DELETE CASCADE,
     seq bigint NOT NULL,

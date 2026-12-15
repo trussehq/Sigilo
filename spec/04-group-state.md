@@ -186,3 +186,5 @@ If they hold, the client shows its user who is asking and which devices the requ
 3. Whether a GroupInfo extension inside the Welcome is the right channel for `SigiloRotation`, or an application message after the Welcome. OpenMLS 0.9.2 supports the extension.
 4. Last-writer-wins on the GroupInfo slot: a member that falls behind and uploads anyway leaves a stale GroupInfo until the next commit. Harmless for safety (an external commit against it is stale), but it delays resync.
 5. Leaving a group. A member can't commit its own removal in MLS (RFC 9420, section 12.4), so leaving takes a `Remove` or `SelfRemove` proposal that another member commits. This section doesn't say who commits it, or what a group with no other member awake does meanwhile. The implementation only removes other leaves for now.
+6. How a device that sent an external commit knows it won. A commit of the previous epoch that came first is under an outer secret the device can't derive, so it can't read the queue up to its own commit as section 4.5 asks. The implementation doesn't check: if it lost, nothing the device reads opens, and the device resyncs again.
+

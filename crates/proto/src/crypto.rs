@@ -66,3 +66,8 @@ pub fn queue_auth_key(crypto: &impl OpenMlsCrypto, rotation_secret: &[u8], queue
     let seed = expand_with_label(crypto, rotation_secret, "queue auth", queue_id, 32);
     SigningKey::from_bytes(&seed.try_into().expect("32 bytes"))
 }
+
+/// spec/02 §2.3: the outer secret of `external_commit` and `group_info` envelopes.
+pub fn resync_secret(crypto: &impl OpenMlsCrypto, rotation_secret: &[u8]) -> Vec<u8> {
+    expand_with_label(crypto, rotation_secret, "resync", &[], 32)
+}

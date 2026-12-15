@@ -75,6 +75,10 @@ CREATE TABLE IF NOT EXISTS groups (
     next_rotation_secret BLOB,
     -- 0 once this device is out of the group
     active INTEGER NOT NULL DEFAULT 1,
+    -- the GroupInfo slot needs this epoch's GroupInfo (we committed and haven't uploaded it)
+    group_info_stale INTEGER NOT NULL DEFAULT 1,
+    -- an external commit of ours that already moved this device on, not yet published (spec/04 §4.6)
+    pending_external BLOB,
     -- a commit of ours, staged and not yet seen back in the queue
     pending_commit BLOB,
     -- the Welcome of a commit that won, and the mailbox it goes to

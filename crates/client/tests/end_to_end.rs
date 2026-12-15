@@ -305,3 +305,35 @@ async fn a_revoked_device_can_be_removed_by_any_member_with_the_revocation() {
     carol1.send(&mut c1c, &carols1, b"sigo yo").await.unwrap();
     assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), [from(pc.user_id, b"sigo yo")]);
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_away_for_longer_than_the_queue_keeps_comes_back_with_an_external_commit() {
+    let (url, pool) = server().await;
+    let (mut ac, mut bc) = (Connection::connect(&url).await.unwrap(), Connection::connect(&url).await.unwrap());
+    let ((pa, mut alice), (pb, mut bob)) = (Phone::new(1), Phone::new(2));
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+
+    // Bob's phone is off while Alice writes, and the queue forgets what she wrote.
+    alice.send(&mut ac, &group, b"mientras dormias").await.unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    let queue = alice.queue_id(&group).unwrap().to_vec();
+    sqlx::query("UPDATE queue_items SET expires_at = 0 WHERE queue_id = $1").bind(&queue).execute(&pool).await.unwrap();
+
+    // Bob comes back by himself: the server says his cursor is too old and he rejoins with the
+    // GroupInfo in the slot. What was said meanwhile is lost; what comes after isn't.
+    assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), []);
+    bob.send(&mut bc, &bobs, b"volvi").await.unwrap();
+    assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from(pb.user_id, b"volvi")]);
+    alice.send(&mut ac, &group, b"bienvenido").await.unwrap();
+    assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), [from(pa.user_id, b"bienvenido")]);
+    assert_eq!(bob.history(&bobs).unwrap(), [sent(pb.user_id, b"volvi"), sent(pa.user_id, b"bienvenido")]);
+
+    // Restarting Bob's phone doesn't undo it.
+    drop(bob);
+    let mut bob = pb.reopen();
+    bob.send(&mut bc, &bobs, b"sigo aca").await.unwrap();
+    assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from(pb.user_id, b"sigo aca")]);
+}
