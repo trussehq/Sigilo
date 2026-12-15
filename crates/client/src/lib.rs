@@ -697,6 +697,64 @@ impl Device {
         Ok(self.sync(connection, group).await?.0)
     }
 
+    /// Reads the group's queue to its end, like [`Device::receive`], and asks the delivery service to push
+    /// whatever is stored in it from then on (spec/05 §5.4). The pushes come out of [`Device::next_event`].
+    /// Returns what was waiting.
+    pub async fn subscribe(&mut self, connection: &mut Connection, group: &[u8]) -> Result<Vec<Received>, Error> {
+        let (received, _) = self.sync(connection, group).await?;
+        let row = self.group_row(group)?;
+        let request = frames::Subscribe { queue_id: row.queue.queue_id, after_seq: row.cursor };
+        match connection.request(RequestType::Subscribe, &request, Some(&self.auth(&row))).await {
+            Ok(_) => Ok(received),
+            // The queue's key changed since the last read: the same answer as a fetch.
+            Err(Error::Server(Status::BadSignature)) => Err(Error::KeyOutdated),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stops the pushes of a group's queue.
+    pub async fn unsubscribe(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        let row = self.group_row(group)?;
+        let request = frames::Subscribe { queue_id: row.queue.queue_id, after_seq: row.cursor };
+        connection.request(RequestType::Unsubscribe, &request, Some(&self.auth(&row))).await?;
+        Ok(())
+    }
+
+    /// Waits for the next item the delivery service pushes and applies it, as [`Device::receive`] would:
+    /// returns the group it belongs to and the messages it brought (a commit brings none). Where a push
+    /// doesn't follow the last one this device has, it reads the queue instead. Nothing else can use the
+    /// connection while this waits, so an application that also sends puts it in a `select!`.
+    pub async fn next_event(&mut self, connection: &mut Connection) -> Result<(GroupId, Vec<Received>), Error> {
+        loop {
+            let push = connection.next_push().await?;
+            // A push for a queue this device doesn't have, or has left: nothing to do.
+            let group: Option<Vec<u8>> = self
+                .db
+                .query_row("SELECT group_id FROM groups WHERE queue_id = ? AND active", [&push.queue_id[..]], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(group) = group else { continue };
+            let row = self.group_row(&group)?;
+            let item = &push.item;
+            let received = if item.seq <= row.cursor {
+                continue;
+            } else if item.seq != row.cursor + 1 {
+                // A gap: something earlier didn't come, so read it all.
+                self.receive(connection, &group).await?
+            } else {
+                match self.apply(&group, item)? {
+                    Applied::Message(message) => vec![message],
+                    Applied::Removed => return Err(Error::Removed),
+                    // A commit leaves work: register the rotation, upload the GroupInfo, deliver the Welcomes.
+                    Applied::Commit | Applied::OwnCommit => self.sync(connection, &group).await?.0,
+                    Applied::Skipped => Vec::new(),
+                }
+            };
+            return Ok((group, received));
+        }
+    }
+
     /// Returns what arrived and whether this device's own pending commit won.
     async fn sync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(Vec<Received>, bool), Error> {
         let (mut received, mut won, mut published) = (Vec::new(), false, false);

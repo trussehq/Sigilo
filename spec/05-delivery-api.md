@@ -109,9 +109,19 @@ struct {
 
 - A `Knock` is stored like any other item, with the queue's retention. The envelope MUST be a `join_request` (`envelope_rejected` otherwise, and the token isn't spent). The server answers `ok` whether or not the queue exists, so it can't be used to find IDs, and the token is spent either way, in the same transaction.
 - `seq` is assigned in the same transaction that stores the envelope: per queue it starts at 1, grows by one and has no gaps. That total order is the only consistency guarantee of the service.
-- `Subscribe` first sends what is stored after `after_seq` and then pushes new items as `QueueItem` frames until `Unsubscribe` or disconnect.
+- `Subscribe` answers `ok`, then sends what is stored after `after_seq` and then pushes new items until `Unsubscribe` or disconnect. A push is a `Response` with `request_id = 0`, `status = ok` and this body, one per item and in `seq` order:
+
+  ```
+  struct {
+    opaque    queue_id[16];
+    QueueItem item;
+  } Push;
+  ```
+
+  The same `after_seq` rules apply as for `Fetch` (`cursor_expired` if it is behind what the queue keeps). A connection can subscribe to many queues. A push can arrive between a request and its answer, so a client reads `request_id = 0` frames at any time. A client that gets an item that doesn't follow the last one it has, reads the queue with `Fetch` instead, and one it already has, drops. `Unsubscribe` is signed like `Subscribe`, and a queue's subscribers are known only to the connection that holds them.
 - **Retention.** An envelope is deleted when its age passes the queue's retention (30 days by default, set by the operator) or its `expires_in`, whichever is first. `ephemeral` envelopes are kept at most `ephemeral_ttl` (60 seconds by default) and only pushed to subscribers; `Fetch` doesn't return them after that.
 - The server keeps no state per reader: no acknowledgments, no read positions, no list of subscribers beyond the open connections.
+- **Several instances.** An instance that stores an item tells the others through the database (`NOTIFY` on commit), so a subscriber hears about an item stored by any instance. The notification only says which queue; each connection reads the items from its own last position. A connection also looks at its queues every five minutes, in case a notification got lost. The database connection that listens can't go through a pooler in transaction mode.
 
 ## 5.5 GroupInfo slot
 

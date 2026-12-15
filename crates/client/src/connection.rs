@@ -1,5 +1,7 @@
 //! One WebSocket to the delivery service (spec/05 §5.2 and §5.3).
 
+use std::collections::VecDeque;
+
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use sigilo_proto::{crypto::sign_with_label, frames::*};
@@ -13,6 +15,8 @@ pub struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     nonce: [u8; 32],
     last_request_id: u64,
+    /// Items the server pushed while this side was waiting for the answer to something else.
+    pushed: VecDeque<Push>,
 }
 
 impl Connection {
@@ -22,7 +26,7 @@ impl Connection {
         if hello.version != 0 {
             return Err(Error::Refused("unknown protocol version"));
         }
-        Ok(Self { socket, nonce: hello.nonce, last_request_id: 0 })
+        Ok(Self { socket, nonce: hello.nonce, last_request_id: 0, pushed: VecDeque::new() })
     }
 
     /// Sends a request, signed with `key` when the operation needs one.
@@ -48,7 +52,16 @@ impl Connection {
             .tls_serialize_detached()
             .map_err(Error::transport)?;
         self.socket.send(Message::Binary(frame.into())).await.map_err(Error::transport)?;
-        let response = Response::tls_deserialize_exact(receive(&mut self.socket).await?).map_err(Error::transport)?;
+        let response = loop {
+            let response =
+                Response::tls_deserialize_exact(receive(&mut self.socket).await?).map_err(Error::transport)?;
+            // What the server pushes can come between a request and its answer: keep it for `next_push`.
+            if response.request_id == 0 {
+                self.pushed.push_back(push_of(&response)?);
+                continue;
+            }
+            break response;
+        };
         if response.request_id != request_id {
             return Err(Error::Refused("response to another request"));
         }
@@ -57,6 +70,23 @@ impl Connection {
             status => Err(Error::Server(status)),
         }
     }
+    /// The next item the server pushes for a queue this connection subscribed to (spec/05 §5.4): one that
+    /// came earlier while waiting for an answer, or the next one to arrive. It's the only thing to read
+    /// while idle, so it works in a `select!` with whatever else the application waits for.
+    pub async fn next_push(&mut self) -> Result<Push, Error> {
+        if let Some(push) = self.pushed.pop_front() {
+            return Ok(push);
+        }
+        let response = Response::tls_deserialize_exact(receive(&mut self.socket).await?).map_err(Error::transport)?;
+        if response.request_id != 0 {
+            return Err(Error::Refused("an answer nobody asked for"));
+        }
+        push_of(&response)
+    }
+}
+
+fn push_of(response: &Response) -> Result<Push, Error> {
+    Push::tls_deserialize_exact(response.body.as_slice()).map_err(Error::transport)
 }
 
 async fn receive(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Result<Vec<u8>, Error> {

@@ -4,6 +4,7 @@
 //! every output (spec/05 §5.10).
 
 use std::{
+    collections::HashMap,
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -36,6 +37,9 @@ const MAX_ITEMS: u16 = 100;
 const MIN_ATTACHMENT: u64 = 1 << 10;
 const MAX_ATTACHMENT: u64 = 1 << 30;
 const ATTACHMENT_RETENTION: u64 = 30 * 86_400;
+/// A subscriber also looks at its queues now and then, in case a notification got lost (the listener's
+/// connection dropped, say).
+const SAFETY_POLL: Duration = Duration::from_secs(300);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs()
@@ -204,7 +208,39 @@ pub async fn app_with(
             }
         }
     });
-    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens, attachments }))
+    let (wake, _) = tokio::sync::broadcast::channel(1024);
+    tokio::spawn(listen(pool.clone(), wake.clone()));
+    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens, attachments, wake }))
+}
+
+/// What wakes a subscriber.
+#[derive(Clone, Copy)]
+enum Wake {
+    /// Something was stored in this queue.
+    Queue([u8; 16]),
+    /// Notifications may have been lost: look at everything.
+    All,
+}
+
+/// Turns Postgres' `NOTIFY sigilo_queue` into wake-ups, so a subscriber hears about an item stored by any
+/// instance of the service. It needs a connection that isn't behind a transaction-mode pooler.
+async fn listen(pool: PgPool, wake: tokio::sync::broadcast::Sender<Wake>) {
+    loop {
+        if let Ok(mut listener) = sqlx::postgres::PgListener::connect_with(&pool).await {
+            if listener.listen("sigilo_queue").await.is_ok() {
+                let _ = wake.send(Wake::All);
+                while let Ok(note) = listener.recv().await {
+                    let id: Option<[u8; 16]> = (0..16)
+                        .map(|i| note.payload().get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+                        .collect::<Option<Vec<u8>>>()
+                        .and_then(|v| v.try_into().ok());
+                    let _ = wake.send(id.map_or(Wake::All, Wake::Queue));
+                }
+            }
+        }
+        eprintln!("the notification listener was lost");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
 }
 
 #[derive(Clone)]
@@ -212,6 +248,7 @@ struct Shared {
     pool: PgPool,
     tokens: Option<Arc<TokenPolicy>>,
     attachments: Option<Arc<dyn AttachmentStore>>,
+    wake: tokio::sync::broadcast::Sender<Wake>,
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(shared): State<Shared>) -> HttpResponse {
@@ -225,21 +262,116 @@ async fn connection(mut socket: WebSocket, shared: Shared) {
         return;
     }
     let mut expected = 1u64;
-    while let Some(Ok(message)) = socket.recv().await {
-        let Message::Binary(bytes) = message else { continue };
-        // A frame that doesn't parse, or a request_id out of order, ends the connection.
-        let Ok(frame) = ClientFrame::tls_deserialize_exact(bytes) else { break };
-        if frame.request_id != expected {
-            break;
-        }
-        expected += 1;
-        let (status, body) = match handle(&shared, &nonce, &frame).await {
-            Ok(body) => (Status::Ok, body),
-            Err(status) => (status, Vec::new()),
+    let mut wake = shared.wake.subscribe();
+    // The queues this connection subscribed to, and the last sequence number it was sent from each.
+    let mut subscriptions: HashMap<[u8; 16], u64> = HashMap::new();
+    let mut safety = tokio::time::interval(SAFETY_POLL);
+    loop {
+        let check: Vec<[u8; 16]> = tokio::select! {
+            message = socket.recv() => {
+                let Some(Ok(message)) = message else { break };
+                let Message::Binary(bytes) = message else { continue };
+                // A frame that doesn't parse, or a request_id out of order, ends the connection.
+                let Ok(frame) = ClientFrame::tls_deserialize_exact(bytes) else { break };
+                if frame.request_id != expected {
+                    break;
+                }
+                expected += 1;
+                let mut subscribed = None;
+                let result = match frame.request_type {
+                    RequestType::Subscribe | RequestType::Unsubscribe => {
+                        subscription(&shared.pool, &nonce, &frame, &mut subscriptions).await.map(|queue| {
+                            subscribed = queue;
+                            Vec::new()
+                        })
+                    }
+                    _ => handle(&shared, &nonce, &frame).await,
+                };
+                let (status, body) = match result {
+                    Ok(body) => (Status::Ok, body),
+                    Err(status) => (status, Vec::new()),
+                };
+                let response = Response { request_id: frame.request_id, status, body: VLBytes::new(body) };
+                if send(&mut socket, &response).await.is_err() {
+                    break;
+                }
+                // What is stored after `after_seq` goes out right after the answer.
+                subscribed.into_iter().collect()
+            }
+            note = wake.recv() => match note {
+                Ok(Wake::Queue(queue)) if subscriptions.contains_key(&queue) => vec![queue],
+                Ok(Wake::Queue(_)) => continue,
+                Ok(Wake::All) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    subscriptions.keys().copied().collect()
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            _ = safety.tick() => subscriptions.keys().copied().collect(),
         };
-        let response = Response { request_id: frame.request_id, status, body: VLBytes::new(body) };
-        if send(&mut socket, &response).await.is_err() {
-            break;
+        for queue in check {
+            if push_new(&mut socket, &shared.pool, &mut subscriptions, queue).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// `Subscribe` and `Unsubscribe` (spec/05 §5.4). Returns the queue to send what's stored from, if it's a new
+/// subscription.
+async fn subscription(
+    pool: &PgPool,
+    nonce: &[u8; 32],
+    frame: &ClientFrame,
+    subscriptions: &mut HashMap<[u8; 16], u64>,
+) -> Result<Option<[u8; 16]>, Status> {
+    let request: Subscribe = parse(frame)?;
+    authorize(pool, Owner::Queue, &request.queue_id, nonce, frame).await?;
+    if frame.request_type == RequestType::Unsubscribe {
+        subscriptions.remove(&request.queue_id);
+        return Ok(None);
+    }
+    // The same rule as a fetch: a reader too far behind has to resync instead.
+    check_cursor(pool, Owner::Queue, &request.queue_id, request.after_seq).await?;
+    subscriptions.insert(request.queue_id, request.after_seq);
+    Ok(Some(request.queue_id))
+}
+
+/// Sends a subscriber what was stored in `queue` since the last thing it was sent, as pushes. A read that
+/// fails sends nothing: the next wake-up reads again from the same place.
+async fn push_new(
+    socket: &mut WebSocket,
+    pool: &PgPool,
+    subscriptions: &mut HashMap<[u8; 16], u64>,
+    queue: [u8; 16],
+) -> Result<(), ()> {
+    loop {
+        let Some(&last) = subscriptions.get(&queue) else { return Ok(()) };
+        let rows: Vec<(i64, i64, Vec<u8>)> = match sqlx::query_as(
+            "SELECT seq, received_at, envelope FROM queue_items \
+             WHERE queue_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4",
+        )
+        .bind(&queue[..])
+        .bind(last as i64)
+        .bind(now() as i64)
+        .bind(i64::from(MAX_ITEMS))
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                eprintln!("database error");
+                return Ok(());
+            }
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (seq, received_at, envelope) in rows {
+            let item = Item { seq: seq as u64, received_at: received_at as u64, envelope: VLBytes::new(envelope) };
+            let body = Push { queue_id: queue, item }.tls_serialize_detached().map_err(drop)?;
+            // request_id 0 marks what the server sends on its own.
+            send(socket, &Response { request_id: 0, status: Status::Ok, body: VLBytes::new(body) }).await?;
+            subscriptions.insert(queue, seq as u64);
         }
     }
 }
@@ -394,8 +526,10 @@ async fn append<'e>(
 ) -> Result<Option<u64>, Status> {
     let sql = match owner {
         Owner::Queue => {
-            "WITH n AS (UPDATE queues SET last_seq = last_seq + 1 WHERE queue_id = $1 RETURNING last_seq) \
-             INSERT INTO queue_items SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq"
+            // The NOTIFY goes out when the transaction commits, and wakes the connections that subscribed.
+            "WITH n AS (UPDATE queues SET last_seq = last_seq + 1 WHERE queue_id = $1 RETURNING last_seq), \
+             i AS (INSERT INTO queue_items SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq) \
+             SELECT seq FROM i WHERE pg_notify('sigilo_queue', encode($1, 'hex'))::text IS NOT NULL"
         }
         Owner::Mailbox => {
             "WITH n AS (UPDATE mailboxes SET last_seq = last_seq + 1 WHERE mailbox_id = $1 RETURNING last_seq) \
@@ -414,6 +548,31 @@ async fn append<'e>(
     Ok(seq.map(|s| s as u64))
 }
 
+/// `after_seq` has to be newer than what the retention has deleted (spec/05 §5.4).
+///
+/// shortcut: an item with a short `expires_in` counts as gone for every reader behind it, and the
+/// response doesn't carry the oldest sequence number kept; the SDK doesn't use it.
+async fn check_cursor(pool: &PgPool, owner: Owner, id: &[u8], after_seq: u64) -> Result<(), Status> {
+    let (items, owners, key) = match owner {
+        Owner::Queue => ("queue_items", "queues", "queue_id"),
+        Owner::Mailbox => ("mailbox_items", "mailboxes", "mailbox_id"),
+    };
+    // Everything up to `purged` is gone, deleted or expired and not swept yet.
+    let purged: i64 = sqlx::query_scalar(&format!(
+        "SELECT GREATEST(purged_seq, COALESCE((SELECT max(seq) FROM {items} WHERE {key} = $1 AND expires_at <= $2), 0)) \
+         FROM {owners} WHERE {key} = $1"
+    ))
+    .bind(id)
+    .bind(now() as i64)
+    .fetch_one(pool)
+    .await
+    .map_err(database)?;
+    if i64::try_from(after_seq).map_err(|_| Status::Malformed)? < purged {
+        return Err(Status::CursorExpired);
+    }
+    Ok(())
+}
+
 async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Status> {
     let sql = match owner {
         Owner::Queue => {
@@ -425,25 +584,7 @@ async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Sta
              WHERE mailbox_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4"
         }
     };
-    // Everything up to `purged` is gone, deleted or expired and not swept yet.
-    // shortcut: an item with a short `expires_in` counts as gone for every reader behind it, and the
-    // response doesn't carry the oldest sequence number kept; the SDK doesn't use it.
-    let (items, owners, key) = match owner {
-        Owner::Queue => ("queue_items", "queues", "queue_id"),
-        Owner::Mailbox => ("mailbox_items", "mailboxes", "mailbox_id"),
-    };
-    let purged: i64 = sqlx::query_scalar(&format!(
-        "SELECT GREATEST(purged_seq, COALESCE((SELECT max(seq) FROM {items} WHERE {key} = $1 AND expires_at <= $2), 0)) \
-         FROM {owners} WHERE {key} = $1"
-    ))
-    .bind(&fetch.id[..])
-    .bind(now() as i64)
-    .fetch_one(pool)
-    .await
-    .map_err(database)?;
-    if i64::try_from(fetch.after_seq).map_err(|_| Status::Malformed)? < purged {
-        return Err(Status::CursorExpired);
-    }
+    check_cursor(pool, owner, &fetch.id, fetch.after_seq).await?;
     let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(sql)
         .bind(&fetch.id[..])
         .bind(i64::try_from(fetch.after_seq).map_err(|_| Status::Malformed)?)
@@ -586,5 +727,7 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             authorize(pool, Owner::Mailbox, &r.id, nonce, frame).await?;
             read(pool, Owner::Mailbox, &r).await
         }
+        // The connection answers these: they need its list of subscriptions.
+        RequestType::Subscribe | RequestType::Unsubscribe => Err(Status::Internal),
     }
 }

@@ -17,6 +17,8 @@ pub enum RequestType {
     CreateQueue = 1,
     Publish = 2,
     Fetch = 3,
+    Subscribe = 4,
+    Unsubscribe = 5,
     PutGroupInfo = 6,
     GetGroupInfo = 7,
     RotateQueueKey = 8,
@@ -159,4 +161,18 @@ pub struct CreateAttachment {
 pub struct AttachmentUrls {
     pub upload_url: VLBytes,
     pub download_url: VLBytes,
+}
+
+/// Signed with the queue key. `Unsubscribe` has the same body (spec/05 §5.4).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Subscribe {
+    pub queue_id: [u8; 16],
+    pub after_seq: u64,
+}
+
+/// What the server sends on its own to a subscriber: a `Response` with `request_id = 0` and this as its body.
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct Push {
+    pub queue_id: [u8; 16],
+    pub item: Item,
 }
