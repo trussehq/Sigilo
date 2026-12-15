@@ -87,9 +87,10 @@ struct {
 ## 10. Keys on the device, backup and history
 
 - **Local database.** OpenMLS state and history live in SQLite (`openmls_sqlite_storage`), encrypted with a key the **host app provides**. A shared terminal can wrap it with a PIN plus a secret the host's server holds. A personal device can use the OS keychain.
-- **Backup.** It holds message history, the user identity key, settings, the resync key of each group, and the signature key, ID and credential of each personal device. It is encrypted with a **256-bit random recovery key** shown as words, so no password-based key derivation is needed. It is chunked, padded and stored in object storage under random IDs.
-- **MLS secret state is never backed up or restored.** Restoring old epoch secrets could reuse keys and nonces. A restored device always starts with fresh leaves and joins its groups again: by external commit when it takes over a lost device and still has the current resync key, otherwise through another member.
-- **What the device signature key in the backup costs.** It lets a restored device replace its own leaf ([spec/04](../spec/04-group-state.md), section 4.6). Whoever steals the backup and its recovery key could do the same, and contacts would see no new key; the replaced device does notice, and warns its user. The same backup already holds the identity key, which can sign any device.
+- **Backup.** It holds message history, the user identity key, settings, each device's signature key, ID and credential, and for each group its queue ID and **rotation secret** (the resync key and the queue's authorization key both come from it, [spec/02](../spec/02-key-derivation.md)). It is encrypted to a public key, chunked, padded and stored in object storage.
+- **The drop box.** The backup is a box that devices can only add to. A **256-bit random recovery key**, shown as words, yields three things: a box ID, an HPKE key pair and a read key. A device that backs up is given only the box ID and the HPKE **public** key. It encrypts every entry to that key and signs it, so a later entry replaces an earlier one and a stranger's is ignored. Listing, reading and deleting need the read key. A shared terminal can therefore back up its history and keys without being able to read the backup, not even its own entries. The backup format and API are outside v0.
+- **MLS secret state is never backed up or restored.** Restoring old epoch secrets could reuse keys and nonces. A restored device always starts with fresh leaves and joins its groups again: by external commit when it takes over a lost device and the backup's rotation secret is still current, otherwise through another member.
+- **What this costs.** It lets a restored device replace its own leaf ([spec/04](../spec/04-group-state.md), section 4.6). Whoever steals the backup and its recovery key can do the same: act in the group's queue, including rotating its key, and take a device's place without contacts seeing a new key. The replaced device does notice, and warns its user. The same backup already holds the identity key, which can sign any device.
 - **History transfer.** A new device approved by an existing one receives the history directly through the self group (section 5), without the backup.
 - **New members** don't see earlier history, which is the MLS default. A host can let the inviter share the last N days as an encrypted bundle **[open]** whether that belongs in v1.
 
@@ -162,12 +163,13 @@ Each one becomes an automated test or a CI check:
 2. Nothing the delivery service stores links two queues or two mailboxes: no per-reader state, no identity, no shared keys.
 3. No log line, metric label or trace attribute contains a queue ID, mailbox ID, IP address or token. Test: run the integration suite with canary IDs and search every output for them.
 4. The directory and the delivery service use different databases and credentials.
-5. Epoch secrets, ratchets and HPKE private keys are never written to the backup.
+5. Epoch secrets, ratchets and MLS HPKE private keys are never written to the backup.
 6. A leaf whose device credential isn't signed by the user identity key is rejected.
 7. After a removal, the removed device can neither read nor write the queue.
 8. Every envelope size is one of the padding sizes.
 9. Every parser that touches network input is fuzzed.
 10. Dependencies only use licenses from the allowlist. Copyleft dependencies would block the commercial license.
+11. A device that was given only the drop box can't decrypt anything in the backup, its own entries included.
 
 ## 20. Engineering practices
 
