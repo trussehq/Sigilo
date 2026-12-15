@@ -21,13 +21,11 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use hmac::{Hmac, Mac};
 use jsonwebtoken::jwk::JwkSet;
 use openmls::prelude::{Credential, CredentialType, KeyPackageIn, ProtocolVersion};
 use openmls_libcrux_crypto::CryptoProvider;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::Sha256;
 use sigilo_proto::mls::{self, DeviceCredential, DeviceRevocationTbs, HostRemovalTbs};
 use sqlx::PgPool;
 use tls_codec::{Deserialize as _, Serialize as _, VLBytes};
@@ -38,7 +36,8 @@ const MIN_AGE: u64 = DAY;
 const MIN_REMAINING: u64 = 31 * DAY;
 const MAX_STOCK_PER_DEVICE: i64 = 1_000;
 const REPLACE_LOGIN_MAX_AGE: u64 = 600;
-const WEBHOOK_SKEW: u64 = 300;
+/// How far in the future a device credential's `issued_at` may be.
+const ISSUED_AT_SKEW: u64 = 300;
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs()
@@ -46,10 +45,22 @@ fn now() -> u64 {
 
 /// Who may fetch whose keys: the host's decision (spec/06 §6.7).
 ///
-/// shortcut: only the trait and an allow-everything policy; the signed webhook comes with an HTTP client.
 pub trait Policy: Send + Sync {
     fn fetch_keys<'a>(&'a self, requester: &'a str, target: &'a str)
         -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+}
+
+/// With the host's policy URL, its answer decides (spec/06 §6.7); a host that doesn't answer in time denies.
+impl Policy for sigilo_webhook::Webhook {
+    fn fetch_keys<'a>(
+        &'a self,
+        requester: &'a str,
+        target: &'a str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.ask(&json!({ "action": "fetch_keys", "requester": requester, "target": target })).await.allow
+        })
+    }
 }
 
 /// Without a webhook, everyone may (spec/06 §6.7).
@@ -348,7 +359,7 @@ async fn register_device(State(s): State<AppState>, auth: Authed, Json(body): Js
         return Err(bad("the credential isn't this user's, or its signature is wrong"));
     }
     // A later `issued_at` would escape a host removal (spec/06 §6.8).
-    if credential.issued_at > now() + WEBHOOK_SKEW {
+    if credential.issued_at > now() + ISSUED_AT_SKEW {
         return Err(bad("issued_at is in the future"));
     }
     let revoked: bool =
@@ -679,26 +690,7 @@ async fn claim(State(s): State<AppState>, auth: Authed, Path(user_id): Path<Stri
 /// The host's request, signed like the policy webhook, in the other direction (spec/06 §6.7, §6.8).
 fn verify_host_signature(config: &Config, headers: &HeaderMap, body: &[u8]) -> Api<()> {
     let header = headers.get("sigilo-signature").and_then(|v| v.to_str().ok()).ok_or(forbidden("not signed"))?;
-    let (mut time, mut mac_hex) = (None, None);
-    for part in header.split(',') {
-        match part.split_once('=') {
-            Some(("t", t)) => time = t.parse::<u64>().ok(),
-            Some(("v1", v)) => mac_hex = Some(v),
-            _ => {}
-        }
-    }
-    let (time, mac_hex) = time.zip(mac_hex).ok_or(forbidden("malformed signature"))?;
-    if now().abs_diff(time) > WEBHOOK_SKEW {
-        return Err(forbidden("the signature is too old"));
-    }
-    let expected: Vec<u8> = (0..mac_hex.len() / 2)
-        .map(|i| u8::from_str_radix(mac_hex.get(2 * i..2 * i + 2).unwrap_or("zz"), 16))
-        .collect::<Result<_, _>>()
-        .map_err(|_| forbidden("malformed signature"))?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(&config.hmac_key).map_err(|_| forbidden("no key"))?;
-    mac.update(format!("{time}.").as_bytes());
-    mac.update(body);
-    mac.verify_slice(&expected).map_err(|_| forbidden("wrong signature"))
+    sigilo_webhook::verify(&config.hmac_key, header, body, now()).map_err(forbidden)
 }
 
 #[derive(Deserialize)]

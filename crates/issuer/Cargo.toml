@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sigilo-proto.workspace = true
 sigilo-hostjwt.workspace = true
+sigilo-webhook.workspace = true
 tls_codec.workspace = true
 tokio.workspace = true
 axum.workspace = true

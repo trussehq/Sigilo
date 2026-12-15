@@ -186,12 +186,8 @@ pub struct TokenServices {
 pub const ISSUER_NAME: &str = "issuer.test";
 pub const ORIGIN_NAME: &str = "delivery.test";
 
-/// `quota` tokens per subject and day.
-pub async fn token_services(quota: u32) -> TokenServices {
-    let _starting = STARTING.lock().await;
-    let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
-    let pool = PgPool::connect(&database).await.unwrap();
-    let host = Host::new();
+/// Starts a token issuer on its own and returns its URL.
+pub async fn start_issuer(pool: &PgPool, host: &Host, quota: u32, policy: Option<sigilo_webhook::Webhook>) -> String {
     let entry = sigilo_issuer::KeyEntry {
         key: sigilo_proto::token::IssuerKey::generate().unwrap(),
         not_before: now() - 60,
@@ -199,10 +195,30 @@ pub async fn token_services(quota: u32) -> TokenServices {
     };
     let mut config = sigilo_issuer::Config::new("sigilo".into(), host.jwks(), vec![entry]);
     config.quota = quota;
+    config.policy = policy;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let url = format!("http://{}", listener.local_addr().unwrap());
     let router = sigilo_issuer::app(pool.clone(), config).await.unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// An issuer alone, with the host's policy if given.
+pub async fn issuer_only(quota: u32, policy: Option<sigilo_webhook::Webhook>) -> (String, Host) {
+    let _starting = STARTING.lock().await;
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database).await.unwrap();
+    let host = Host::new();
+    (start_issuer(&pool, &host, quota, policy).await, host)
+}
+
+/// `quota` tokens per subject and day.
+pub async fn token_services(quota: u32) -> TokenServices {
+    let _starting = STARTING.lock().await;
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database).await.unwrap();
+    let host = Host::new();
+    let issuer = start_issuer(&pool, &host, quota, None).await;
 
     // The delivery service learns the public keys the way anyone does, from the issuer.
     let keys = sigilo_client::Issuer::new(&issuer, "", ISSUER_NAME, ORIGIN_NAME).keys().await.unwrap();
@@ -212,4 +228,30 @@ pub async fn token_services(quota: u32) -> TokenServices {
     let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, delivery).await.unwrap() });
     TokenServices { delivery: url, issuer, host }
+}
+
+/// A host that answers the policy webhook with `decide`, after checking the signature with `key`.
+pub async fn fake_host(
+    key: Vec<u8>,
+    decide: impl Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+) -> String {
+    use axum::{body::Bytes, http::HeaderMap, routing::post, Json, Router};
+    let decide = std::sync::Arc::new(decide);
+    let router = Router::new().route(
+        "/",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let (key, decide) = (key.clone(), decide.clone());
+            async move {
+                let header = headers.get("sigilo-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                if sigilo_webhook::verify(&key, header, &body, now()).is_err() {
+                    return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})));
+                }
+                (StatusCode::OK, Json(decide(&serde_json::from_slice(&body).unwrap())))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
 }

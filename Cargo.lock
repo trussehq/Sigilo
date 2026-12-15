@@ -3160,6 +3160,7 @@ dependencies = [
  "sigilo-issuer",
  "sigilo-proto",
  "sigilo-server",
+ "sigilo-webhook",
  "sqlx",
  "tempfile",
  "tls_codec",
@@ -3187,6 +3188,7 @@ dependencies = [
  "sigilo-client",
  "sigilo-hostjwt",
  "sigilo-proto",
+ "sigilo-webhook",
  "sqlx",
  "tempfile",
  "tls_codec",
@@ -3213,6 +3215,7 @@ dependencies = [
  "serde_json",
  "sigilo-hostjwt",
  "sigilo-proto",
+ "sigilo-webhook",
  "sqlx",
  "tls_codec",
  "tokio",
@@ -3242,6 +3245,17 @@ dependencies = [
  "sqlx",
  "tls_codec",
  "tokio",
+]
+
+[[package]]
+name = "sigilo-webhook"
+version = "0.0.0"
+dependencies = [
+ "hmac 0.12.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

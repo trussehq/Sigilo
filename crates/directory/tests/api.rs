@@ -442,3 +442,55 @@ async fn the_host_removes_a_user_or_a_device_and_everyone_can_check_it() {
     let body = json!({ "credential": b64(&credential), "device_signature_key": key(&signature_key) });
     assert_eq!(call(&app, "POST", "/v0/me/devices", Some(&ana.token), Some(body)).await.0, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn the_hosts_signed_webhook_decides_who_may_fetch_keys() {
+    use axum::{body::Bytes, http::HeaderMap, routing::post, Json};
+    use std::time::Duration;
+
+    let key = b"shared with the host".to_vec();
+    let secret = unique("secreto");
+    let denied = secret.clone();
+    let hmac_key = key.clone();
+    let router = Router::new().route(
+        "/",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let (key, denied) = (hmac_key.clone(), denied.clone());
+            async move {
+                let header = headers.get("sigilo-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                if sigilo_webhook::verify(&key, header, &body, now()).is_err() {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({})));
+                }
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["action"], "fetch_keys");
+                (StatusCode::OK, Json(json!({ "allow": request["target"] != denied.as_str() })))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let host = Host::new();
+    let webhook = sigilo_webhook::Webhook::new(&url, key.clone(), Duration::from_secs(2));
+    let app = directory(&host, move |c| c.policy = Arc::new(webhook)).await;
+    let (mut ana, bruno) = (person(&app, &host, "ana", None).await, person(&app, &host, "bruno", None).await);
+    upload(&app, &mut ana, 2).await;
+    let hidden = call(&app, "POST", "/v0/register", Some(&host.token(&secret)), None).await.1;
+    let hidden = hidden["user_id"].as_str().unwrap().to_string();
+
+    // The host says yes for one and no for the other.
+    assert_eq!(claim(&app, &bruno, &ana).await.0, StatusCode::OK);
+    let path = format!("/v0/users/{hidden}/key-packages/claim");
+    assert_eq!(call(&app, "POST", &path, Some(&bruno.token), None).await.0, StatusCode::FORBIDDEN);
+
+    // A host that doesn't answer, or signs with another key, means no.
+    for webhook in [
+        sigilo_webhook::Webhook::new("http://127.0.0.1:1/", key, Duration::from_secs(1)),
+        sigilo_webhook::Webhook::new(&url, b"another key".to_vec(), Duration::from_secs(1)),
+    ] {
+        let app = directory(&host, move |c| c.policy = Arc::new(webhook)).await;
+        assert_eq!(claim(&app, &bruno, &ana).await.0, StatusCode::FORBIDDEN);
+    }
+}

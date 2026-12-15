@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/proto", "crates/server", "crates/client", "crates/directory", "crates/hostjwt", "crates/issuer"]
+members = ["crates/proto", "crates/server", "crates/client", "crates/directory", "crates/hostjwt", "crates/issuer", "crates/webhook"]
 resolver = "2"
 
 [workspace.package]
@@ -16,6 +16,7 @@ sigilo-client = { path = "crates/client" }
 sigilo-directory = { path = "crates/directory" }
 sigilo-hostjwt = { path = "crates/hostjwt" }
 sigilo-issuer = { path = "crates/issuer" }
+sigilo-webhook = { path = "crates/webhook" }
 openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "0.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = "0.6"

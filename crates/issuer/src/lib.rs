@@ -46,11 +46,14 @@ pub struct Config {
     pub quota: u32,
     /// Seconds.
     pub period: u64,
+    /// The host's policy (spec/06 §6.7): it can refuse a user, or give them another quota. Without it, everyone
+    /// gets `quota`.
+    pub policy: Option<sigilo_webhook::Webhook>,
 }
 
 impl Config {
     pub fn new(audience: String, jwks: JwkSet, keys: Vec<KeyEntry>) -> Self {
-        Self { audience, issuer: None, jwks, keys, quota: 64, period: 86_400 }
+        Self { audience, issuer: None, jwks, keys, quota: 64, period: 86_400, policy: None }
     }
 }
 
@@ -156,10 +159,19 @@ async fn issue(State(s): State<AppState>, caller: Caller, Json(body): Json<Issue
         work.push((key, request));
     }
 
+    let mut quota = s.config.quota;
+    if let Some(policy) = &s.config.policy {
+        let answer = policy.ask(&json!({ "action": "issue_tokens", "requester": caller.0.subject })).await;
+        if !answer.allow {
+            return Err(ApiError(StatusCode::FORBIDDEN, "the host doesn't allow tokens for this user"));
+        }
+        quota = answer.quota.unwrap_or(quota);
+    }
+
     // The quota is taken before anything is signed, in one statement.
     let period = (at / s.config.period) as i64;
     sqlx::query("DELETE FROM token_quota WHERE period < $1").bind(period - 1).execute(&s.pool).await?;
-    let quota = i64::from(s.config.quota);
+    let quota = i64::from(quota);
     let taken: Option<i32> = if n as i64 > quota {
         None
     } else {

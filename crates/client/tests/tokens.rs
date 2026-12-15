@@ -92,3 +92,51 @@ async fn queues_and_mailboxes_cost_one_anonymous_token_each() {
     let ok = connection.request(RequestType::CreateQueue, &create_queue(kept, ids[3]), None).await;
     assert!(ok.is_ok(), "{ok:?}");
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn the_hosts_policy_can_refuse_a_user_or_give_them_another_quota() {
+    use std::time::Duration;
+    let key = b"shared with the host".to_vec();
+    let host_url = fake_host(key.clone(), |request| {
+        assert_eq!(request["action"], "issue_tokens");
+        let subject = request["requester"].as_str().unwrap();
+        match subject.split('-').next().unwrap() {
+            "ana" => serde_json::json!({ "allow": true, "quota": 2 }),
+            "bruno" => serde_json::json!({ "allow": true }),
+            _ => serde_json::json!({ "allow": false }),
+        }
+    })
+    .await;
+    let policy = sigilo_webhook::Webhook::new(&host_url, key, Duration::from_secs(2));
+    let (url, host) = issuer_only(5, Some(policy)).await;
+    let who = |name: &str| {
+        Issuer::new(&url, &host.token(&format!("{name}-{}", rand::random::<u32>()), false), ISSUER_NAME, ORIGIN_NAME)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut device =
+        Device::create(&dir.path().join("d.db"), &rand::random(), &SigningKey::from_bytes(&rand::random()), [1; 16])
+            .unwrap();
+
+    // The host's quota replaces the configured one, whichever way it goes.
+    let ana = who("ana");
+    device.fetch_tokens(&ana, 2).await.unwrap();
+    assert!(matches!(device.fetch_tokens(&ana, 1).await, Err(Error::Issuer(429, _))));
+    let bruno = who("bruno");
+    device.fetch_tokens(&bruno, 5).await.unwrap();
+    assert!(matches!(device.fetch_tokens(&bruno, 1).await, Err(Error::Issuer(429, _))));
+    // The host says no.
+    let refused = device.fetch_tokens(&who("mallory"), 1).await;
+    assert!(matches!(refused, Err(Error::Issuer(403, _))), "{refused:?}");
+
+    // A host that is down, or whose key isn't ours, doesn't answer yes.
+    for policy in [
+        sigilo_webhook::Webhook::new("http://127.0.0.1:1/", b"k".to_vec(), Duration::from_secs(1)),
+        sigilo_webhook::Webhook::new(&host_url, b"another key".to_vec(), Duration::from_secs(1)),
+    ] {
+        let (url, host) = issuer_only(5, Some(policy)).await;
+        let issuer = Issuer::new(&url, &host.token("ana-x", false), ISSUER_NAME, ORIGIN_NAME);
+        let refused = device.fetch_tokens(&issuer, 1).await;
+        assert!(matches!(refused, Err(Error::Issuer(403, _))), "{refused:?}");
+    }
+}

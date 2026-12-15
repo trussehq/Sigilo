@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sigilo-proto.workspace = true
 sigilo-hostjwt.workspace = true
+sigilo-webhook.workspace = true
 openmls.workspace = true
 openmls_libcrux_crypto.workspace = true
 tls_codec.workspace = true
@@ -20,11 +21,12 @@ sqlx = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
-hmac.workspace = true
-sha2.workspace = true
 jsonwebtoken.workspace = true
 
 [dev-dependencies]
+# The tests sign by hand, so they don't share the code they check.
+hmac.workspace = true
+sha2.workspace = true
 sigilo-client.workspace = true
 ed25519-dalek = { workspace = true, features = ["pkcs8"] }
 tempfile.workspace = true
