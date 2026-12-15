@@ -111,10 +111,39 @@ pub struct ReAdd {
     pub device_id: [u8; 16],
 }
 
+/// [`SelfMessage::kind`] of an [`IdentityRequest`].
+pub const SELF_IDENTITY_REQUEST: u8 = 2;
+
+/// [`SelfMessage::kind`] of an [`IdentityKeyFor`].
+pub const SELF_IDENTITY_KEY: u8 = 3;
+
+/// A device asks the user's trusted devices for the identity key, and says which public key to seal it to: a
+/// fresh one that only this device holds the private half of, so that a shared terminal in the same self
+/// group, which reads every message of it, can't open the answer (spec/01 §1.5).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct IdentityRequest {
+    pub device_id: [u8; 16],
+    pub public_key: VLBytes,
+}
+
+/// The answer: the identity key, sealed with HPKE to the `public_key` of an [`IdentityRequest`] of `device_id`.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct IdentityKeyFor {
+    pub device_id: [u8; 16],
+    pub kem_output: VLBytes,
+    pub ciphertext: VLBytes,
+}
+
+impl SelfMessage {
+    pub fn encode(kind: u8, body: &impl Serialize) -> Vec<u8> {
+        let body = VLBytes::new(body.tls_serialize_detached().expect("in-memory serialization"));
+        Self { kind, body }.tls_serialize_detached().expect("in-memory serialization")
+    }
+}
+
 impl ReAdd {
     pub fn message(&self) -> Vec<u8> {
-        let body = VLBytes::new(self.tls_serialize_detached().expect("in-memory serialization"));
-        SelfMessage { kind: SELF_READD, body }.tls_serialize_detached().expect("in-memory serialization")
+        SelfMessage::encode(SELF_READD, self)
     }
 }
 

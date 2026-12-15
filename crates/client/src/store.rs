@@ -72,6 +72,10 @@ CREATE TABLE IF NOT EXISTS enrollment (
     only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
     user_id BLOB NOT NULL, device_id BLOB NOT NULL, signature_public_key BLOB NOT NULL
 );
+-- the identity key, on a trusted device only (spec/01 §1.5)
+CREATE TABLE IF NOT EXISTS identity_key (only_row INTEGER PRIMARY KEY CHECK (only_row = 1), key BLOB NOT NULL);
+-- the keys this device asked for the identity key with, until the answer comes
+CREATE TABLE IF NOT EXISTS identity_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS mailboxes (
     mailbox_id BLOB PRIMARY KEY, seed BLOB NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
 );

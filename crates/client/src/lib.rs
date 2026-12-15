@@ -20,14 +20,18 @@ use ed25519_dalek::SigningKey;
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
+use openmls_traits::{crypto::OpenMlsCrypto, types::HpkeCiphertext};
 use rusqlite::{params, OptionalExtension};
-pub use sigilo_proto::mls::DeviceApprovalRequest;
+pub use sigilo_proto::mls::{DeviceApprovalRequest, IdentityRequest};
 use sigilo_proto::{
     crypto::queue_auth_key,
     crypto::{resync_secret, sign_with_label},
     envelope::{self, Kind},
     frames::{self, RequestType, Status},
-    mls::{self, CommitData, ReAdd, RemovalProof, Revocation, SelfMessage, SELF_READD},
+    mls::{
+        self, CommitData, IdentityKeyFor, ReAdd, RemovalProof, Revocation, SelfMessage, SELF_IDENTITY_KEY,
+        SELF_IDENTITY_REQUEST, SELF_READD,
+    },
 };
 use store::Provider;
 
@@ -1313,6 +1317,18 @@ impl From<rusqlite::Error> for Failure {
     }
 }
 
+/// What [`Device::answer_other_devices`] did and what it leaves to the application.
+#[derive(Debug, Default)]
+pub struct Answered {
+    /// The groups where it put a device of the user back.
+    pub readded: Vec<GroupId>,
+    /// Devices asking for the identity key: the application asks the user whether to answer each with
+    /// [`Device::send_identity_key`].
+    pub identity_requests: Vec<IdentityRequest>,
+    /// This device got the identity key it asked for.
+    pub identity_key_received: bool,
+}
+
 /// A group's leaves, this device's own among them, and the host removal key in its policy.
 struct View {
     members: Vec<(LeafNodeIndex, mls::DeviceCredential)>,
@@ -1657,8 +1673,9 @@ impl Device {
         self.send(connection, &own, &message.message()).await
     }
 
-    /// Reads the self group and does what the user's other devices ask of this one: for now, putting a device
-    /// that lost a group back in it. Returns the groups where it did.
+    /// Reads the self group and does what the user's other devices ask of this one. Putting a device that
+    /// lost a group back in it is done here; what needs the user's say-so, an identity key to hand out, is
+    /// returned for the application to ask about (spec/01 §1.5).
     ///
     /// shortcut: a request this device can't do right now (no KeyPackage, a commit that lost) is read once and
     /// dropped; the device that asked asks again when it still can't read. Two devices answering the same
@@ -1667,22 +1684,129 @@ impl Device {
         &mut self,
         directory: &Directory,
         connection: &mut Connection,
-    ) -> Result<Vec<GroupId>, Error> {
+    ) -> Result<Answered, Error> {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
-        let mut done = Vec::new();
+        let mut answered = Answered::default();
         for message in self.receive(connection, &own).await? {
-            let readd = SelfMessage::tls_deserialize_exact(&message.content)
-                .ok()
-                .filter(|m| m.kind == SELF_READD)
-                .and_then(|m| ReAdd::tls_deserialize_exact(m.body.as_slice()).ok());
-            let Some(readd) = readd else { continue };
-            match self.re_add(directory, connection, readd.group_id.as_slice(), readd.device_id, &own).await {
-                Ok(()) => done.push(readd.group_id.as_slice().to_vec()),
-                Err(Error::Refused(_) | Error::Removed) => {}
-                Err(e) => return Err(e),
+            let Some(message) = SelfMessage::tls_deserialize_exact(&message.content).ok() else { continue };
+            match message.kind {
+                SELF_READD => {
+                    let Ok(readd) = ReAdd::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    match self.re_add(directory, connection, readd.group_id.as_slice(), readd.device_id, &own).await {
+                        Ok(()) => answered.readded.push(readd.group_id.as_slice().to_vec()),
+                        Err(Error::Refused(_) | Error::Removed) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                SELF_IDENTITY_REQUEST => {
+                    let Ok(request) = IdentityRequest::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    // Only a device of the self group, which is every sender here, and not this one.
+                    if request.device_id != self.device_id() {
+                        answered.identity_requests.push(request);
+                    }
+                }
+                SELF_IDENTITY_KEY => {
+                    let Ok(sealed) = IdentityKeyFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    answered.identity_key_received |=
+                        sealed.device_id == self.device_id() && self.take_identity_key(&own, &sealed)?;
+                }
+                _ => {}
             }
         }
-        Ok(done)
+        Ok(answered)
+    }
+
+    /// This device wants the user's identity key, because the user said it's a personal device and not a shared
+    /// terminal (spec/01 §1.5). It sends a fresh public key through the self group; a trusted device's
+    /// application asks its user and answers with [`Device::send_identity_key`].
+    pub async fn request_identity_key(&mut self, connection: &mut Connection) -> Result<(), Error> {
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        let pair = self
+            .crypto
+            .derive_hpke_keypair(CIPHERSUITE.hpke_config(), &rand::random::<[u8; 32]>())
+            .map_err(Error::mls)?;
+        self.db.execute("INSERT INTO identity_requests VALUES (?, ?)", params![pair.public, &*pair.private])?;
+        // Old requests that never got an answer don't pile up.
+        self.db.execute(
+            "DELETE FROM identity_requests WHERE rowid NOT IN (SELECT rowid FROM identity_requests ORDER BY rowid DESC LIMIT 3)",
+            [],
+        )?;
+        let request = IdentityRequest { device_id: self.device_id(), public_key: VLBytes::new(pair.public) };
+        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_REQUEST, &request)).await
+    }
+
+    /// Gives the identity key to the device that made `request`, sealed to the key in it, so that no other
+    /// device of the self group can read it. The application checks with the user first that the device is a
+    /// personal one.
+    pub async fn send_identity_key(
+        &mut self,
+        connection: &mut Connection,
+        request: &IdentityRequest,
+    ) -> Result<(), Error> {
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        let identity = self.identity_key()?.ok_or(Error::Refused("this device doesn't hold the identity key"))?;
+        if request.device_id == self.device_id()
+            || !self.view(&own)?.members.iter().any(|(_, c)| c.device_id == request.device_id)
+        {
+            return Err(Error::Refused("that isn't another device of this user"));
+        }
+        let info = [b"Sigilo v0 identity key".as_slice(), &self.user_id, &request.device_id].concat();
+        let sealed = self
+            .crypto
+            .hpke_seal(CIPHERSUITE.hpke_config(), request.public_key.as_slice(), &info, &own, &identity.to_bytes())
+            .map_err(Error::mls)?;
+        let body = IdentityKeyFor {
+            device_id: request.device_id,
+            kem_output: sealed.kem_output,
+            ciphertext: sealed.ciphertext,
+        };
+        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_KEY, &body)).await
+    }
+
+    /// Opens an identity key sent to this device. A key that isn't the one pinned for this user is dropped.
+    fn take_identity_key(&self, own: &[u8], sealed: &IdentityKeyFor) -> Result<bool, Error> {
+        let info = [b"Sigilo v0 identity key".as_slice(), &self.user_id, &sealed.device_id].concat();
+        let ciphertext =
+            HpkeCiphertext { kem_output: sealed.kem_output.clone(), ciphertext: sealed.ciphertext.clone() };
+        let mut statement = self.db.prepare("SELECT secret FROM identity_requests ORDER BY rowid DESC")?;
+        let secrets: Vec<Vec<u8>> = statement.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for secret in secrets {
+            let Ok(plain) = self.crypto.hpke_open(CIPHERSUITE.hpke_config(), &ciphertext, &secret, &info, own) else {
+                continue;
+            };
+            let Ok(seed) = <[u8; 32]>::try_from(plain) else { return Ok(false) };
+            let identity = SigningKey::from_bytes(&seed);
+            if self.keep_identity_key(&identity).is_err() {
+                return Ok(false);
+            }
+            self.db.execute("DELETE FROM identity_requests", [])?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Keeps the identity key on this device, so it can approve other devices. It has to be the one pinned for
+    /// this user. A shared terminal never keeps it.
+    pub fn keep_identity_key(&self, identity: &SigningKey) -> Result<(), Error> {
+        let pinned: Vec<u8> =
+            self.db.query_row("SELECT identity_key FROM pins WHERE user_id = ?", [self.user_id], |r| r.get(0))?;
+        if pinned != identity.verifying_key().to_bytes() {
+            return Err(Error::Refused("that isn't this user's identity key"));
+        }
+        self.db.execute("INSERT OR REPLACE INTO identity_key VALUES (1, ?)", [identity.to_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    /// The identity key, if this device holds it.
+    pub fn identity_key(&self) -> Result<Option<SigningKey>, Error> {
+        let seed: Option<Vec<u8>> = self.db.query_row("SELECT key FROM identity_key", [], |r| r.get(0)).optional()?;
+        seed.map(|seed| Ok(SigningKey::from_bytes(&array(seed)?))).transpose()
+    }
+
+    /// Wipes the identity key from this device, as a terminal does once its credential is signed.
+    pub fn forget_identity_key(&self) -> Result<(), Error> {
+        self.db.execute("DELETE FROM identity_key", [])?;
+        Ok(())
     }
 
     async fn re_add(

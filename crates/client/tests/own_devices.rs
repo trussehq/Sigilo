@@ -123,8 +123,8 @@ async fn a_device_that_lost_a_group_while_it_was_off_is_put_back_by_another_devi
     // It asks, through the self group, and its user's phone puts it back with a new leaf.
     tablet.device.upload_key_packages(&tablet.directory, tablet.mailbox, 3).await.unwrap();
     tablet.device.ask_to_be_added_again(&mut tablet.connection, &tablet_group).await.unwrap();
-    let done = ana.device.answer_other_devices(&ana.directory, &mut ana.connection).await.unwrap();
-    assert_eq!(done, std::slice::from_ref(&group));
+    let answered = ana.device.answer_other_devices(&ana.directory, &mut ana.connection).await.unwrap();
+    assert_eq!(answered.readded, std::slice::from_ref(&group));
     assert_eq!(tablet.join().await, group);
 
     dora.receive(&dora_group).await.unwrap();
@@ -143,4 +143,52 @@ async fn a_device_that_lost_a_group_while_it_was_off_is_put_back_by_another_devi
         let read = left.receive(&group).await;
         assert!(matches!(read, Err(Error::Removed | Error::KeyOutdated)), "{read:?}");
     }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn the_identity_key_reaches_only_the_personal_device_that_asked_and_the_user_allowed() {
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    // Both ask; the user only says yes to the tablet.
+    assert!(tablet.device.identity_key().unwrap().is_none());
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    terminal.device.request_identity_key(&mut terminal.connection).await.unwrap();
+
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.identity_requests.len(), 2);
+    let for_tablet = answered
+        .identity_requests
+        .iter()
+        .find(|r| r.device_id == tablet.device.device_id())
+        .expect("the tablet's request");
+    phone.device.send_identity_key(&mut phone.connection, for_tablet).await.unwrap();
+
+    // The terminal reads the self group too, and gets nothing out of it.
+    let seen = terminal.device.answer_other_devices(&terminal.directory, &mut terminal.connection).await.unwrap();
+    assert!(!seen.identity_key_received);
+    assert!(terminal.device.identity_key().unwrap().is_none());
+    let seen = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(seen.identity_key_received);
+    assert_eq!(tablet.device.identity_key().unwrap().unwrap().to_bytes(), phone.identity.to_bytes());
+
+    // With it the tablet approves a device of its own, and the terminal can't.
+    let dir = tempfile::tempdir().unwrap();
+    let request = Device::request_approval(&dir.path().join("new.db"), &[3; 32], phone.user_id).unwrap();
+    let identity = tablet.device.identity_key().unwrap().unwrap();
+    tablet.device.approve_device(&tablet.directory, &identity, &request).await.unwrap();
+    let mut other = Device::request_approval(&dir.path().join("other.db"), &[4; 32], phone.user_id).unwrap();
+    other.device_id = [9; 16];
+    assert!(terminal.device.identity_key().unwrap().is_none());
+
+    // A device that isn't in the self group can't be sent it, and nobody but the holder can.
+    let stranger =
+        sigilo_client::IdentityRequest { device_id: [7; 16], public_key: tls_codec::VLBytes::new(vec![0; 32]) };
+    assert!(matches!(phone.device.send_identity_key(&mut phone.connection, &stranger).await, Err(Error::Refused(_))));
+    let refused = terminal.device.send_identity_key(&mut terminal.connection, for_tablet).await;
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
 }
