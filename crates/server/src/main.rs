@@ -6,7 +6,9 @@
 //! - `SIGILO_ISSUER_NAME` and `SIGILO_ORIGIN_NAME`: the names that make up the fixed challenge (spec/07 §7.2);
 //! - the limits of spec/05 §5.9, per queue or mailbox: `SIGILO_LIMIT_QUEUE_PER_MINUTE` (300),
 //!   `SIGILO_LIMIT_QUEUE_BYTES` (256 MiB), `SIGILO_LIMIT_KNOCKS_PER_DAY` (24),
-//!   `SIGILO_LIMIT_WELCOMES_PER_HOUR` (120), `SIGILO_LIMIT_MAILBOX_BYTES` (64 MiB);
+//!   `SIGILO_LIMIT_WELCOMES_PER_HOUR` (120), `SIGILO_LIMIT_MAILBOX_BYTES` (64 MiB),
+//!   `SIGILO_LIMIT_QUEUE_READS_PER_MINUTE` (1200), `SIGILO_LIMIT_MAILBOX_READS_PER_MINUTE` (600),
+//!   `SIGILO_LIMIT_QUEUE_SUBSCRIBERS` (2000);
 //! - `SIGILO_DEV_NO_TOKENS=1` instead of the three above: nothing costs a token. For development only.
 //!
 //! `CreateAttachment` answers `not_found` until an object storage is plugged in (`app_with`).
@@ -49,6 +51,9 @@ async fn main() -> Result<(), Failure> {
         knocks_per_day: number("SIGILO_LIMIT_KNOCKS_PER_DAY", 24)?.try_into()?,
         mailbox_welcomes_per_hour: number("SIGILO_LIMIT_WELCOMES_PER_HOUR", 120)?.try_into()?,
         mailbox_bytes: number("SIGILO_LIMIT_MAILBOX_BYTES", 64 << 20)?,
+        queue_reads_per_minute: number("SIGILO_LIMIT_QUEUE_READS_PER_MINUTE", 1200)?.try_into()?,
+        mailbox_reads_per_minute: number("SIGILO_LIMIT_MAILBOX_READS_PER_MINUTE", 600)?.try_into()?,
+        queue_subscribers: number("SIGILO_LIMIT_QUEUE_SUBSCRIBERS", 2000)?.try_into()?,
     };
     let router = app_with(pool, Options { tokens: policy, limits, ..Options::default() }).await?;
     let listen = std::env::var("SIGILO_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());

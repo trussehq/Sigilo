@@ -67,3 +67,7 @@ DO $$ BEGIN
             COALESCE((SELECT sum(octet_length(envelope)) FROM mailbox_items WHERE mailbox_id = m.mailbox_id), 0);
     END IF;
 END $$;
+-- The window before the current one, for the sliding count.
+ALTER TABLE queues ADD COLUMN IF NOT EXISTS prev_count int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS knock_prev_count int NOT NULL DEFAULT 0;
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS prev_count int NOT NULL DEFAULT 0;

@@ -37,6 +37,9 @@ fn big() -> Limits {
         knocks_per_day: 1_000_000,
         mailbox_welcomes_per_hour: 1_000_000,
         mailbox_bytes: 1 << 40,
+        queue_reads_per_minute: 1_000_000,
+        mailbox_reads_per_minute: 1_000_000,
+        queue_subscribers: 1_000_000,
     }
 }
 
@@ -95,9 +98,105 @@ async fn a_queue_takes_so_many_envelopes_a_minute_whoever_sends_them() {
         .unwrap();
     assert_eq!(last, 3);
 
-    // The next minute starts again from nothing.
-    sqlx::query("UPDATE queues SET win = win - 1 WHERE queue_id = $1").bind(&busy.id[..]).execute(&pool).await.unwrap();
+    // Two minutes on, nothing of it counts any more.
+    sqlx::query("UPDATE queues SET win = win - 2 WHERE queue_id = $1").bind(&busy.id[..]).execute(&pool).await.unwrap();
     publish(&mut another, &busy, 6, 0).await.unwrap();
+}
+
+fn seconds_into_the_minute() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() % 60
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn the_rate_slides_so_a_window_boundary_doesnt_let_twice_the_rate_through() {
+    let url = server(Limits { queue_envelopes_per_minute: 60, ..big() }, None).await;
+    let mut connection = Connection::connect(&url).await.unwrap();
+    let busy = queue(&mut connection).await;
+    // Somewhere in the first half of a minute.
+    while !(5..30).contains(&seconds_into_the_minute()) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // The queue took its 60 in the last minute. Of them, as much as still overlaps keeps counting: the share of
+    // the minute that has passed since is free. A fixed window would let the 60 through at once.
+    let pool = pool().await;
+    sqlx::query("UPDATE queues SET win = $2, win_count = 60 WHERE queue_id = $1")
+        .bind(&busy.id[..])
+        .bind((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 60 - 1) as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = seconds_into_the_minute();
+    let mut taken = 0;
+    while publish(&mut connection, &busy, taken as u8, 0).await.is_ok() {
+        taken += 1;
+    }
+    let after = seconds_into_the_minute();
+    // At second `e`, 60 - e of the last minute's still count, so `e` envelopes fit.
+    assert!((before..=after).contains(&taken), "{taken} taken between second {before} and {after}");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn reads_are_limited_per_queue_too() {
+    use sigilo_proto::frames::{Fetch, Subscribe};
+    let url = server(Limits { queue_reads_per_minute: 3, ..big() }, None).await;
+    let mut connection = Connection::connect(&url).await.unwrap();
+    let (read, other) = (queue(&mut connection).await, queue(&mut connection).await);
+    let fetch = |queue: &Queue| Fetch { id: queue.id, after_seq: 0, max: 10 };
+
+    // Three reads a minute on a queue, whoever makes them; another queue has its own.
+    let mut second = Connection::connect(&url).await.unwrap();
+    connection.request(RequestType::Fetch, &fetch(&read), Some(&read.key)).await.unwrap();
+    second.request(RequestType::Fetch, &fetch(&read), Some(&read.key)).await.unwrap();
+    connection.request(RequestType::Fetch, &fetch(&read), Some(&read.key)).await.unwrap();
+    let refused = second.request(RequestType::Fetch, &fetch(&read), Some(&read.key)).await;
+    refused_with(refused, Status::RateLimited);
+    connection.request(RequestType::Fetch, &fetch(&other), Some(&other.key)).await.unwrap();
+    // A subscription is a read too.
+    let subscribe = |queue: &Queue| Subscribe { queue_id: queue.id, after_seq: 0 };
+    let refused = second.request(RequestType::Subscribe, &subscribe(&read), Some(&read.key)).await;
+    refused_with(refused, Status::RateLimited);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_queue_has_so_many_subscribers() {
+    use sigilo_proto::frames::Subscribe;
+    let url = server(Limits { queue_subscribers: 2, ..big() }, None).await;
+    let mut connection = Connection::connect(&url).await.unwrap();
+    let other = queue(&mut connection).await;
+    let subscribe = |queue: &Queue| Subscribe { queue_id: queue.id, after_seq: 0 };
+
+    // Two subscribers a queue: a third has to wait for one to leave, or to hang up.
+    let (mut one, mut two, mut three) = (
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+    );
+    one.request(RequestType::Subscribe, &subscribe(&other), Some(&other.key)).await.unwrap();
+    two.request(RequestType::Subscribe, &subscribe(&other), Some(&other.key)).await.unwrap();
+    let refused = three.request(RequestType::Subscribe, &subscribe(&other), Some(&other.key)).await;
+    refused_with(refused, Status::QuotaExceeded);
+    // The same connection subscribing again takes no second place.
+    one.request(RequestType::Subscribe, &subscribe(&other), Some(&other.key)).await.unwrap();
+    two.request(RequestType::Unsubscribe, &subscribe(&other), Some(&other.key)).await.unwrap();
+    three.request(RequestType::Subscribe, &subscribe(&other), Some(&other.key)).await.unwrap();
+    drop(one);
+    let mut place = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if two.request(RequestType::Subscribe, &subscribe(&other), Some(&other.key)).await.is_ok() {
+            place = true;
+            break;
+        }
+    }
+    assert!(place, "a hung-up connection kept its place");
+}
+
+fn refused_with<T: std::fmt::Debug>(result: Result<T, Error>, status: Status) {
+    assert!(matches!(&result, Err(Error::Server(s)) if *s == status), "{result:?}");
 }
 
 #[tokio::test]

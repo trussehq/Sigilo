@@ -227,8 +227,11 @@ struct {
   | `PostWelcome` per hour (120) | a mailbox | `rate_limited` |
   | bytes stored at once (64 MiB) | a mailbox | `quota_exceeded` |
   | `Knock` per day (24) | a queue | none: dropped, answers `ok` |
+  | `Fetch` and `Subscribe` per minute, all readers together (1200) | a queue | `rate_limited` |
+  | `FetchMailbox` per minute (600) | a mailbox | `rate_limited` |
+  | subscribers at once (2000) | a queue | `quota_exceeded` |
 
-  A request that is refused takes no sequence number and nothing from the allowance. The rate is counted in fixed windows (a minute, an hour, a day), so around a boundary a queue can take up to twice its rate for a moment. The room comes back when the retention deletes an item. The envelope size is bounded by its bucket (03, section 3.1), and the GroupInfo slot holds one envelope, so neither counts here.
+  A request that is refused takes no sequence number and nothing from the allowance. The rates are counted in a sliding window of a minute, an hour or a day: the count of the current window plus the share of the last one that still overlaps, so a boundary doesn't let twice the rate through. Reads and subscribers are counted in memory by each instance, because counting a read in the database would turn it into a write on the row that every publisher waits for; with several instances those limits are that many times larger. Only a request with a valid signature is counted, so nobody can use up a queue's reads without its key. A subscription is released when the connection unsubscribes or hangs up. The room comes back when the retention deletes an item. The envelope size is bounded by its bucket (03, section 3.1), and the GroupInfo slot holds one envelope, so neither counts here.
 
 ## 5.10 What the delivery service MUST NOT do
 

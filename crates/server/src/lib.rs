@@ -167,6 +167,13 @@ pub struct Limits {
     pub mailbox_welcomes_per_hour: u32,
     /// Bytes stored in one mailbox at once.
     pub mailbox_bytes: u64,
+    /// Fetches and subscriptions on one queue per minute, by all its readers together. Counted by each
+    /// instance on its own.
+    pub queue_reads_per_minute: u32,
+    /// The same for a mailbox, which one device reads.
+    pub mailbox_reads_per_minute: u32,
+    /// Connections subscribed to one queue at once, on each instance.
+    pub queue_subscribers: u32,
 }
 
 impl Default for Limits {
@@ -177,6 +184,94 @@ impl Default for Limits {
             knocks_per_day: 24,
             mailbox_welcomes_per_hour: 120,
             mailbox_bytes: 64 << 20,
+            queue_reads_per_minute: 1200,
+            mailbox_reads_per_minute: 600,
+            queue_subscribers: 2000,
+        }
+    }
+}
+
+/// Counts per owner in a sliding window, in memory: the reads. A read doesn't change anything in the database,
+/// so counting it there would turn every read into a write on the row every publisher waits for. Each instance
+/// counts on its own, so with several the limit is that many times larger.
+#[derive(Default)]
+struct Windows(std::sync::Mutex<HashMap<[u8; 16], (u64, u32, u32)>>);
+
+impl Windows {
+    /// Takes one from `id`'s allowance of `max` per `window` seconds, if there is any left. The estimate is
+    /// the current window's count plus the previous window's, weighted by how much of it still overlaps.
+    fn take(&self, id: &[u8; 16], at: u64, window: u64, max: u32) -> bool {
+        let this = at / window;
+        let mut all = self.0.lock().expect("nobody panics holding the lock");
+        let (seen, current, previous) = all.entry(*id).or_insert((this, 0, 0));
+        match this.saturating_sub(*seen) {
+            0 => {}
+            1 => (*previous, *current, *seen) = (*current, 0, this),
+            _ => (*previous, *current, *seen) = (0, 0, this),
+        }
+        let estimate = u64::from(*previous) * (window - at % window) / window + u64::from(*current);
+        if estimate >= u64::from(max) {
+            return false;
+        }
+        *current += 1;
+        true
+    }
+
+    /// Forgets owners that haven't been read for two windows.
+    fn forget_idle(&self, at: u64, window: u64) {
+        self.0.lock().expect("nobody panics holding the lock").retain(|_, (seen, ..)| at / window <= *seen + 1);
+    }
+}
+
+/// How many connections are subscribed to each queue, in this instance.
+#[derive(Default)]
+struct Subscribers(std::sync::Mutex<HashMap<[u8; 16], u32>>);
+
+impl Subscribers {
+    fn add(&self, queue: &[u8; 16], max: u32) -> bool {
+        let mut all = self.0.lock().expect("nobody panics holding the lock");
+        let count = all.entry(*queue).or_insert(0);
+        if *count >= max {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn remove(&self, queue: &[u8; 16]) {
+        let mut all = self.0.lock().expect("nobody panics holding the lock");
+        if let Some(count) = all.get_mut(queue) {
+            *count -= 1;
+            if *count == 0 {
+                all.remove(queue);
+            }
+        }
+    }
+}
+
+/// A connection's subscriptions, and the last sequence number it was sent from each. When it goes, so do they.
+struct Held {
+    last: HashMap<[u8; 16], u64>,
+    counts: Arc<Subscribers>,
+}
+
+impl std::ops::Deref for Held {
+    type Target = HashMap<[u8; 16], u64>;
+    fn deref(&self) -> &Self::Target {
+        &self.last
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.last
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        for queue in self.last.keys() {
+            self.counts.remove(queue);
         }
     }
 }
@@ -219,6 +314,8 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
             .await?;
     }
     let sweeper = pool.clone();
+    let reads = Arc::new(Reads::default());
+    let forgetting = reads.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(sweep_every.unwrap_or(Duration::from_secs(600)));
         loop {
@@ -240,6 +337,8 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
                     eprintln!("retention sweep failed");
                 }
             }
+            forgetting.queues.forget_idle(now(), 60);
+            forgetting.mailboxes.forget_idle(now(), 60);
             if sqlx::query("DELETE FROM attachments WHERE expires_at <= $1")
                 .bind(now() as i64)
                 .execute(&sweeper)
@@ -252,7 +351,15 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
     });
     let (wake, _) = tokio::sync::broadcast::channel(1024);
     tokio::spawn(listen(pool.clone(), wake.clone()));
-    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared { pool, tokens, attachments, limits, wake }))
+    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(Shared {
+        pool,
+        tokens,
+        attachments,
+        limits,
+        wake,
+        reads,
+        subscribers: Arc::default(),
+    }))
 }
 
 /// What wakes a subscriber.
@@ -292,6 +399,15 @@ struct Shared {
     attachments: Option<Arc<dyn AttachmentStore>>,
     limits: Limits,
     wake: tokio::sync::broadcast::Sender<Wake>,
+    reads: Arc<Reads>,
+    subscribers: Arc<Subscribers>,
+}
+
+/// Reads counted per queue and per mailbox.
+#[derive(Default)]
+struct Reads {
+    queues: Windows,
+    mailboxes: Windows,
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(shared): State<Shared>) -> HttpResponse {
@@ -307,7 +423,7 @@ async fn connection(mut socket: WebSocket, shared: Shared) {
     let mut expected = 1u64;
     let mut wake = shared.wake.subscribe();
     // The queues this connection subscribed to, and the last sequence number it was sent from each.
-    let mut subscriptions: HashMap<[u8; 16], u64> = HashMap::new();
+    let mut subscriptions = Held { last: HashMap::new(), counts: shared.subscribers.clone() };
     let mut safety = tokio::time::interval(SAFETY_POLL);
     loop {
         let check: Vec<[u8; 16]> = tokio::select! {
@@ -323,7 +439,7 @@ async fn connection(mut socket: WebSocket, shared: Shared) {
                 let mut subscribed = None;
                 let result = match frame.request_type {
                     RequestType::Subscribe | RequestType::Unsubscribe => {
-                        subscription(&shared.pool, &nonce, &frame, &mut subscriptions).await.map(|queue| {
+                        subscription(&shared, &nonce, &frame, &mut subscriptions).await.map(|queue| {
                             subscribed = queue;
                             Vec::new()
                         })
@@ -362,31 +478,38 @@ async fn connection(mut socket: WebSocket, shared: Shared) {
 /// `Subscribe` and `Unsubscribe` (spec/05 §5.4). Returns the queue to send what's stored from, if it's a new
 /// subscription.
 async fn subscription(
-    pool: &PgPool,
+    shared: &Shared,
     nonce: &[u8; 32],
     frame: &ClientFrame,
-    subscriptions: &mut HashMap<[u8; 16], u64>,
+    subscriptions: &mut Held,
 ) -> Result<Option<[u8; 16]>, Status> {
+    let pool = &shared.pool;
     let request: Subscribe = parse(frame)?;
     authorize(pool, Owner::Queue, &request.queue_id, nonce, frame).await?;
     if frame.request_type == RequestType::Unsubscribe {
-        subscriptions.remove(&request.queue_id);
+        if subscriptions.last.remove(&request.queue_id).is_some() {
+            subscriptions.counts.remove(&request.queue_id);
+        }
         return Ok(None);
+    }
+    if !shared.reads.queues.take(&request.queue_id, now(), 60, shared.limits.queue_reads_per_minute) {
+        return Err(Status::RateLimited);
     }
     // The same rule as a fetch: a reader too far behind has to resync instead.
     check_cursor(pool, Owner::Queue, &request.queue_id, request.after_seq).await?;
-    subscriptions.insert(request.queue_id, request.after_seq);
+    // A queue holds so many subscribers; one that is already subscribed only moves its cursor.
+    if !subscriptions.last.contains_key(&request.queue_id)
+        && !subscriptions.counts.add(&request.queue_id, shared.limits.queue_subscribers)
+    {
+        return Err(Status::QuotaExceeded);
+    }
+    subscriptions.last.insert(request.queue_id, request.after_seq);
     Ok(Some(request.queue_id))
 }
 
 /// Sends a subscriber what was stored in `queue` since the last thing it was sent, as pushes. A read that
 /// fails sends nothing: the next wake-up reads again from the same place.
-async fn push_new(
-    socket: &mut WebSocket,
-    pool: &PgPool,
-    subscriptions: &mut HashMap<[u8; 16], u64>,
-    queue: [u8; 16],
-) -> Result<(), ()> {
+async fn push_new(socket: &mut WebSocket, pool: &PgPool, subscriptions: &mut Held, queue: [u8; 16]) -> Result<(), ()> {
     loop {
         let Some(&last) = subscriptions.get(&queue) else { return Ok(()) };
         let rows: Vec<(i64, i64, Vec<u8>)> = match sqlx::query_as(
@@ -569,8 +692,8 @@ struct Cap {
 
 /// The sequence number is taken and the envelope stored in one statement, so each queue has a total order
 /// without gaps: the row lock serializes the writers. The same statement counts the envelope against the
-/// owner's allowance (a fixed window, so up to twice the rate can pass around a boundary), so there is no
-/// gap between checking a limit and using it. `None` if the owner doesn't exist.
+/// owner's allowance (a sliding window: the count of this window plus the part of the last one that still
+/// overlaps), so there is no gap between checking a limit and using it. `None` if the owner doesn't exist.
 async fn append<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     owner: Owner,
@@ -590,11 +713,15 @@ async fn append<'e>(
         Owner::Mailbox => ("mailboxes", "mailbox_items", "mailbox_id", ""),
     };
     let c = cap.column;
+    // Envelopes in the window so far, and in the one before it (which counts for the part that still overlaps).
+    let seen = format!("CASE WHEN {c}win = $5 THEN {c}win_count ELSE 0 END");
+    let before = format!("CASE WHEN {c}win = $5 THEN {c}prev_count WHEN {c}win = $5 - 1 THEN {c}win_count ELSE 0 END");
     let sql = format!(
-        "WITH cur AS (SELECT {c}win AS win, {c}win_count AS n, stored_bytes AS bytes FROM {owners} WHERE {key} = $1), \
-         n AS (UPDATE {owners} SET last_seq = last_seq + 1, {c}win = $5, stored_bytes = stored_bytes + $6, \
-                 {c}win_count = CASE WHEN {c}win = $5 THEN {c}win_count + 1 ELSE 1 END \
-               WHERE {key} = $1 AND ({c}win <> $5 OR {c}win_count < $7) AND stored_bytes + $6 <= $8 \
+        "WITH cur AS (SELECT stored_bytes AS bytes FROM {owners} WHERE {key} = $1), \
+         n AS (UPDATE {owners} SET last_seq = last_seq + 1, stored_bytes = stored_bytes + $6, \
+                 {c}prev_count = {before}, {c}win_count = {seen} + 1, {c}win = $5 \
+               WHERE {key} = $1 AND ({before}) * ($9::bigint - $10::bigint) / $9::bigint + ({seen}) < $7 \
+                 AND stored_bytes + $6 <= $8 \
                RETURNING last_seq), \
          i AS (INSERT INTO {items} SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq) \
          SELECT (SELECT seq FROM i {notify}), (SELECT bytes + $6 > $8 FROM cur)"
@@ -609,6 +736,8 @@ async fn append<'e>(
         .bind(envelope.len() as i64)
         .bind(i64::from(cap.per_window))
         .bind(i64::try_from(cap.bytes).unwrap_or(i64::MAX))
+        .bind(cap.window as i64)
+        .bind((time % cap.window) as i64)
         .fetch_one(executor)
         .await
         .map_err(database)?;
@@ -737,6 +866,9 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
         RequestType::Fetch => {
             let r: Fetch = parse(frame)?;
             authorize(pool, Owner::Queue, &r.id, nonce, frame).await?;
+            if !shared.reads.queues.take(&r.id, now(), 60, shared.limits.queue_reads_per_minute) {
+                return Err(Status::RateLimited);
+            }
             read(pool, Owner::Queue, &r).await
         }
         RequestType::CreateMailbox => {
@@ -818,6 +950,9 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
         RequestType::FetchMailbox => {
             let r: Fetch = parse(frame)?;
             authorize(pool, Owner::Mailbox, &r.id, nonce, frame).await?;
+            if !shared.reads.mailboxes.take(&r.id, now(), 60, shared.limits.mailbox_reads_per_minute) {
+                return Err(Status::RateLimited);
+            }
             read(pool, Owner::Mailbox, &r).await
         }
         // The connection answers these: they need its list of subscriptions.
