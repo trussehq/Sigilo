@@ -4,7 +4,15 @@
 
 Sigilo is a delivery service plus a client SDK for group messaging over [MLS (RFC 9420)](https://www.rfc-editor.org/rfc/rfc9420.html), built on [OpenMLS](https://github.com/openmls/openmls). It is built to go inside other products. You run the server next to your app, your app talks to it through the SDK, and the server delivers encrypted messages without learning who is in each conversation.
 
-> **Status: design stage. Do not use in production.** There is no code yet. The design is public so it can be reviewed early. We will publish an external security review before the first release we consider usable.
+> **Status: early development. Do not use in production.** There's a first skeleton: devices create a group, add each other and exchange messages through the delivery service. Much of the specification isn't implemented yet, and it hasn't had its external security review, which we will publish before the first release we consider usable.
+
+## Trying it
+
+```
+cargo test -- --include-ignored   # SIGILO_TEST_DATABASE_URL: an empty Postgres database
+```
+
+The end-to-end test is in [crates/client/tests](crates/client/tests/end_to_end.rs). The server has no anonymous tokens yet, so it only starts with `SIGILO_DEV_NO_TOKENS=1`.
 
 ## Why
 
@@ -84,4 +92,4 @@ Sigilo is a project by [Trussé](https://trusse.com.ar).
 
 ## En español
 
-Sigilo es un servicio de entrega y un SDK para mensajería con cifrado de extremo a extremo sobre MLS (RFC 9420). Está pensado para usarse dentro de otros sistemas: el servidor entrega los mensajes cifrados sin saber quién habla con quién. **Está en etapa de diseño: todavía no hay código y no se debe usar en producción.** Tiene licencia doble: AGPL-3.0 para todos, y una licencia comercial para usarlo dentro de software cerrado ([COMMERCIAL.md](COMMERCIAL.md)). Es un proyecto de [Trussé](https://trusse.com.ar).
+Sigilo es un servicio de entrega y un SDK para mensajería con cifrado de extremo a extremo sobre MLS (RFC 9420). Está pensado para usarse dentro de otros sistemas: el servidor entrega los mensajes cifrados sin saber quién habla con quién. **Está en desarrollo inicial: hay un primer esqueleto que manda mensajes de punta a punta, falta gran parte de la especificación y no se debe usar en producción.** Tiene licencia doble: AGPL-3.0 para todos, y una licencia comercial para usarlo dentro de software cerrado ([COMMERCIAL.md](COMMERCIAL.md)). Es un proyecto de [Trussé](https://trusse.com.ar).

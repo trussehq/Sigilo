@@ -1,0 +1,29 @@
+[package]
+name = "sigilo-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sigilo-proto.workspace = true
+openmls.workspace = true
+openmls_libcrux_crypto.workspace = true
+openmls_basic_credential.workspace = true
+openmls_traits.workspace = true
+tls_codec.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+sigilo-server.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+
+[lints]
+workspace = true

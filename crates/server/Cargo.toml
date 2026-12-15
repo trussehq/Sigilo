@@ -1,0 +1,19 @@
+[package]
+name = "sigilo-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sigilo-proto.workspace = true
+tls_codec.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+tokio.workspace = true
+axum.workspace = true
+sqlx.workspace = true
+
+[lints]
+workspace = true

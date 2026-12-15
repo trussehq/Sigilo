@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/proto", "crates/server"]
+members = ["crates/proto", "crates/server", "crates/client"]
 resolver = "2"
 
 [workspace.package]
@@ -16,7 +16,7 @@ openmls = { version = "0.9.2", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_libcrux_crypto = { version = "0.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
 openmls_basic_credential = "0.6"
 openmls_traits = "0.6"
-tls_codec = { version = "0.4", features = ["derive", "mls"] }
+tls_codec = { version = "0.5", features = ["derive", "mls"] }
 ed25519-dalek = "2"
 rand = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }

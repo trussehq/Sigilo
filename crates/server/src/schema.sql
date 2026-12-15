@@ -1,0 +1,28 @@
+-- The delivery service's database. Nothing here names a user or a device,
+-- and nothing links two queues or two mailboxes (spec/05 §5.10).
+CREATE TABLE IF NOT EXISTS queues (
+    queue_id bytea PRIMARY KEY,
+    auth_key bytea NOT NULL,
+    last_seq bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS queue_items (
+    queue_id bytea NOT NULL REFERENCES queues ON DELETE CASCADE,
+    seq bigint NOT NULL,
+    received_at bigint NOT NULL,
+    expires_at bigint NOT NULL,
+    envelope bytea NOT NULL,
+    PRIMARY KEY (queue_id, seq)
+);
+CREATE TABLE IF NOT EXISTS mailboxes (
+    mailbox_id bytea PRIMARY KEY,
+    auth_key bytea NOT NULL,
+    last_seq bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mailbox_items (
+    mailbox_id bytea NOT NULL REFERENCES mailboxes ON DELETE CASCADE,
+    seq bigint NOT NULL,
+    received_at bigint NOT NULL,
+    expires_at bigint NOT NULL,
+    envelope bytea NOT NULL,
+    PRIMARY KEY (mailbox_id, seq)
+);

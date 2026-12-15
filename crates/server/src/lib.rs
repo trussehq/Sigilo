@@ -1,0 +1,258 @@
+//! The delivery service (spec/05): ordered queues and mailboxes of opaque envelopes.
+//!
+//! It never logs anything about a request: IDs, keys and addresses stay out of
+//! every output (spec/05 §5.10).
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket},
+        State, WebSocketUpgrade,
+    },
+    response::Response as HttpResponse,
+    routing::get,
+    Router,
+};
+use ed25519_dalek::VerifyingKey;
+use sigilo_proto::{
+    crypto::verify_with_label,
+    envelope::{inspect, Kind},
+    frames::*,
+};
+use sqlx::PgPool;
+use tls_codec::{Deserialize, Serialize, VLBytes};
+
+const QUEUE_RETENTION: u64 = 30 * 86_400;
+const MAILBOX_RETENTION: u64 = 180 * 86_400;
+const MAX_ITEMS: u16 = 100;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after 1970").as_secs()
+}
+
+/// Creates the tables and returns the router. Anonymous tokens (spec/07) aren't
+/// implemented yet: anyone can create queues and mailboxes.
+///
+/// shortcut: no tokens, rate limits or quotas; add them before any deployment.
+pub async fn app(pool: PgPool) -> Result<Router, sqlx::Error> {
+    sqlx::raw_sql(include_str!("schema.sql")).execute(&pool).await?;
+    let sweeper = pool.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            every.tick().await;
+            for sql in
+                ["DELETE FROM queue_items WHERE expires_at <= $1", "DELETE FROM mailbox_items WHERE expires_at <= $1"]
+            {
+                if sqlx::query(sql).bind(now() as i64).execute(&sweeper).await.is_err() {
+                    eprintln!("retention sweep failed");
+                }
+            }
+        }
+    });
+    Ok(Router::new().route("/v0/ws", get(upgrade)).with_state(pool))
+}
+
+async fn upgrade(ws: WebSocketUpgrade, State(pool): State<PgPool>) -> HttpResponse {
+    ws.max_message_size(MAX_FRAME as usize).on_upgrade(move |socket| connection(socket, pool))
+}
+
+async fn connection(mut socket: WebSocket, pool: PgPool) {
+    let nonce: [u8; 32] = rand::random();
+    let hello = Hello { version: 0, nonce, max_frame_size: MAX_FRAME };
+    if send(&mut socket, &hello).await.is_err() {
+        return;
+    }
+    let mut expected = 1u64;
+    while let Some(Ok(message)) = socket.recv().await {
+        let Message::Binary(bytes) = message else { continue };
+        // A frame that doesn't parse, or a request_id out of order, ends the connection.
+        let Ok(frame) = ClientFrame::tls_deserialize_exact(bytes) else { break };
+        if frame.request_id != expected {
+            break;
+        }
+        expected += 1;
+        let (status, body) = match handle(&pool, &nonce, &frame).await {
+            Ok(body) => (Status::Ok, body),
+            Err(status) => (status, Vec::new()),
+        };
+        let response = Response { request_id: frame.request_id, status, body: VLBytes::new(body) };
+        if send(&mut socket, &response).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn send(socket: &mut WebSocket, value: &impl Serialize) -> Result<(), ()> {
+    let bytes = value.tls_serialize_detached().map_err(drop)?;
+    socket.send(Message::Binary(bytes.into())).await.map_err(drop)
+}
+
+fn parse<T: Deserialize>(frame: &ClientFrame) -> Result<T, Status> {
+    T::tls_deserialize_exact(frame.body.as_slice()).map_err(|_| Status::Malformed)
+}
+
+fn database(_: sqlx::Error) -> Status {
+    eprintln!("database error");
+    Status::Internal
+}
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Queue,
+    Mailbox,
+}
+
+/// spec/05 §5.3. A missing resource and a wrong signature answer the same.
+async fn authorize(
+    pool: &PgPool,
+    owner: Owner,
+    id: &[u8],
+    nonce: &[u8; 32],
+    frame: &ClientFrame,
+) -> Result<(), Status> {
+    let sql = match owner {
+        Owner::Queue => "SELECT auth_key FROM queues WHERE queue_id = $1",
+        Owner::Mailbox => "SELECT auth_key FROM mailboxes WHERE mailbox_id = $1",
+    };
+    let key: Vec<u8> =
+        sqlx::query_scalar(sql).bind(id).fetch_optional(pool).await.map_err(database)?.ok_or(Status::BadSignature)?;
+    let tbs = SignedRequestTbs {
+        nonce: *nonce,
+        request_id: frame.request_id,
+        request_type: frame.request_type,
+        body: frame.body.clone(),
+    }
+    .tls_serialize_detached()
+    .map_err(|_| Status::Malformed)?;
+    if verify_with_label(&key, "request", &tbs, frame.signature.as_slice()) {
+        Ok(())
+    } else {
+        Err(Status::BadSignature)
+    }
+}
+
+async fn create(pool: &PgPool, owner: Owner, token: &[u8], id: &[u8], key: &[u8]) -> Result<Vec<u8>, Status> {
+    if !token.is_empty() {
+        return Err(Status::BadToken);
+    }
+    let valid = <[u8; 32]>::try_from(key).is_ok_and(|k| VerifyingKey::from_bytes(&k).is_ok());
+    if !valid {
+        return Err(Status::Malformed);
+    }
+    let sql = match owner {
+        Owner::Queue => "INSERT INTO queues (queue_id, auth_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        Owner::Mailbox => "INSERT INTO mailboxes (mailbox_id, auth_key) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    };
+    let done = sqlx::query(sql).bind(id).bind(key).execute(pool).await.map_err(database)?;
+    if done.rows_affected() == 1 {
+        Ok(Vec::new())
+    } else {
+        Err(Status::IdTaken)
+    }
+}
+
+/// The sequence number is taken and the envelope stored in one statement, so each
+/// queue has a total order without gaps: the row lock serializes the writers.
+async fn append(pool: &PgPool, owner: Owner, id: &[u8], envelope: &[u8], ttl: u64) -> Result<Option<u64>, Status> {
+    let sql = match owner {
+        Owner::Queue => {
+            "WITH n AS (UPDATE queues SET last_seq = last_seq + 1 WHERE queue_id = $1 RETURNING last_seq) \
+             INSERT INTO queue_items SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq"
+        }
+        Owner::Mailbox => {
+            "WITH n AS (UPDATE mailboxes SET last_seq = last_seq + 1 WHERE mailbox_id = $1 RETURNING last_seq) \
+             INSERT INTO mailbox_items SELECT $1, last_seq, $2, $3, $4 FROM n RETURNING seq"
+        }
+    };
+    let time = now();
+    let seq: Option<i64> = sqlx::query_scalar(sql)
+        .bind(id)
+        .bind((time - time % 60) as i64)
+        .bind((time + ttl) as i64)
+        .bind(envelope)
+        .fetch_optional(pool)
+        .await
+        .map_err(database)?;
+    Ok(seq.map(|s| s as u64))
+}
+
+async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Status> {
+    let sql = match owner {
+        Owner::Queue => {
+            "SELECT seq, received_at, envelope FROM queue_items \
+             WHERE queue_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4"
+        }
+        Owner::Mailbox => {
+            "SELECT seq, received_at, envelope FROM mailbox_items \
+             WHERE mailbox_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4"
+        }
+    };
+    // shortcut: no cursor_expired yet; add it with resync.
+    let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(sql)
+        .bind(&fetch.id[..])
+        .bind(i64::try_from(fetch.after_seq).map_err(|_| Status::Malformed)?)
+        .bind(now() as i64)
+        .bind(i64::from(fetch.max.min(MAX_ITEMS)))
+        .fetch_all(pool)
+        .await
+        .map_err(database)?;
+    let items = rows
+        .into_iter()
+        .map(|(seq, received_at, envelope)| Item {
+            seq: seq as u64,
+            received_at: received_at as u64,
+            envelope: VLBytes::new(envelope),
+        })
+        .collect();
+    Items { items }.tls_serialize_detached().map_err(|_| Status::Internal)
+}
+
+async fn handle(pool: &PgPool, nonce: &[u8; 32], frame: &ClientFrame) -> Result<Vec<u8>, Status> {
+    match frame.request_type {
+        RequestType::CreateQueue => {
+            let r: CreateQueue = parse(frame)?;
+            create(pool, Owner::Queue, r.token.as_slice(), &r.queue_id, r.auth_public_key.as_slice()).await
+        }
+        RequestType::Publish => {
+            let r: Publish = parse(frame)?;
+            authorize(pool, Owner::Queue, &r.queue_id, nonce, frame).await?;
+            let envelope = r.envelope.as_slice();
+            if !matches!(inspect(envelope), Ok(Kind::Message | Kind::ExternalCommit)) {
+                return Err(Status::EnvelopeRejected);
+            }
+            let ttl = match u64::from(r.expires_in) {
+                0 => QUEUE_RETENTION,
+                t => t.min(QUEUE_RETENTION),
+            };
+            let seq = append(pool, Owner::Queue, &r.queue_id, envelope, ttl).await?.ok_or(Status::BadSignature)?;
+            Ok(seq.to_be_bytes().to_vec())
+        }
+        RequestType::Fetch => {
+            let r: Fetch = parse(frame)?;
+            authorize(pool, Owner::Queue, &r.id, nonce, frame).await?;
+            read(pool, Owner::Queue, &r).await
+        }
+        RequestType::CreateMailbox => {
+            let r: CreateMailbox = parse(frame)?;
+            create(pool, Owner::Mailbox, r.token.as_slice(), &r.mailbox_id, r.mailbox_public_key.as_slice()).await
+        }
+        RequestType::PostWelcome => {
+            let r: PostWelcome = parse(frame)?;
+            let envelope = r.envelope.as_slice();
+            if inspect(envelope) != Ok(Kind::Welcome) {
+                return Err(Status::EnvelopeRejected);
+            }
+            append(pool, Owner::Mailbox, &r.mailbox_id, envelope, MAILBOX_RETENTION)
+                .await?
+                .ok_or(Status::UnknownMailbox)?;
+            Ok(Vec::new())
+        }
+        RequestType::FetchMailbox => {
+            let r: Fetch = parse(frame)?;
+            authorize(pool, Owner::Mailbox, &r.id, nonce, frame).await?;
+            read(pool, Owner::Mailbox, &r).await
+        }
+    }
+}
