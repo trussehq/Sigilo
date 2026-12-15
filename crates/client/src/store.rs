@@ -1,0 +1,109 @@
+//! The device's database: SQLite encrypted with SQLCipher, with a key the host
+//! application provides (architecture §10). OpenMLS keeps its state in it, and
+//! so does everything else a device needs to survive a restart.
+
+use std::path::Path;
+
+use openmls_libcrux_crypto::CryptoProvider;
+use openmls_sqlite_storage::{Codec, SqliteStorageProvider};
+use openmls_traits::OpenMlsProvider;
+use rusqlite::Connection;
+use zeroize::Zeroizing;
+
+use crate::Error;
+
+#[derive(Default)]
+pub struct Json;
+
+impl Codec for Json {
+    type Error = serde_json::Error;
+
+    fn to_vec<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, Self::Error> {
+        serde_json::to_vec(value)
+    }
+
+    fn from_slice<T: serde::de::DeserializeOwned>(slice: &[u8]) -> Result<T, Self::Error> {
+        serde_json::from_slice(slice)
+    }
+}
+
+/// OpenMLS's view of the database: borrowed for one operation, so the connection
+/// stays with the device and transactions can wrap several writes.
+pub struct Provider<'a> {
+    pub crypto: &'a CryptoProvider,
+    storage: SqliteStorageProvider<Json, &'a Connection>,
+}
+
+impl<'a> Provider<'a> {
+    pub fn new(crypto: &'a CryptoProvider, db: &'a Connection) -> Self {
+        Self { crypto, storage: SqliteStorageProvider::new(db) }
+    }
+}
+
+impl<'a> OpenMlsProvider for Provider<'a> {
+    type CryptoProvider = CryptoProvider;
+    type RandProvider = CryptoProvider;
+    type StorageProvider = SqliteStorageProvider<Json, &'a Connection>;
+
+    fn storage(&self) -> &Self::StorageProvider {
+        &self.storage
+    }
+
+    fn crypto(&self) -> &Self::CryptoProvider {
+        self.crypto
+    }
+
+    fn rand(&self) -> &Self::RandProvider {
+        self.crypto
+    }
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS device (
+    only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+    user_id BLOB NOT NULL, signature_public_key BLOB NOT NULL, credential BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pins (user_id BLOB PRIMARY KEY, identity_key BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS mailboxes (
+    mailbox_id BLOB PRIMARY KEY, seed BLOB NOT NULL, cursor INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS groups (
+    group_id BLOB PRIMARY KEY,
+    queue_id BLOB NOT NULL, knock_key BLOB NOT NULL, rotation_secret BLOB NOT NULL,
+    cursor INTEGER NOT NULL DEFAULT 0,
+    -- a commit of ours, staged and not yet seen back in the queue
+    pending_commit BLOB,
+    -- the Welcome of a commit that won, and the mailbox it goes to
+    pending_welcome BLOB, pending_mailbox BLOB
+);
+CREATE TABLE IF NOT EXISTS outer_secrets (
+    group_id BLOB NOT NULL, epoch INTEGER NOT NULL, secret BLOB NOT NULL,
+    PRIMARY KEY (group_id, epoch)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id BLOB NOT NULL, seq INTEGER, sender BLOB NOT NULL, content BLOB NOT NULL
+);
+";
+
+fn store_error(e: impl std::fmt::Display) -> Error {
+    Error::Store(e.to_string())
+}
+
+/// Opens the database with `key`, creating it if it doesn't exist.
+pub fn open(path: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
+    let mut db = Connection::open(path).map_err(store_error)?;
+    let hex: Zeroizing<String> = Zeroizing::new(key.iter().map(|b| format!("{b:02x}")).collect());
+    let pragma = Zeroizing::new(format!("x'{}'", hex.as_str()));
+    db.pragma_update(None, "key", pragma.as_str()).map_err(store_error)?;
+    // A build of SQLite without SQLCipher would keep the file in the clear.
+    db.query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))
+        .map_err(|_| Error::Refused("this SQLite is not SQLCipher"))?;
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .map_err(|_| Error::Refused("wrong key, or not a Sigilo database"))?;
+    // Deleted rows, outer secrets of old epochs among them, are overwritten.
+    db.pragma_update(None, "secure_delete", "ON").map_err(store_error)?;
+    SqliteStorageProvider::<Json, &mut Connection>::new(&mut db).run_migrations().map_err(store_error)?;
+    db.execute_batch(SCHEMA).map_err(store_error)?;
+    Ok(db)
+}
