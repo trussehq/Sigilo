@@ -103,8 +103,6 @@ async fn revoked_and_removed_devices_are_taken_out_of_the_groups() {
     // and it's not added again
     ana.device.add_user(&ana.directory, &mut ana.connection, &group, bruno.user_id).await.unwrap();
 
-    // The queue key changed with the tablet's removal, and the server only keeps the previous key for a few
-    // minutes: a device that falls two rotations behind can't read its queue any more (spec/05 §5.11).
     carla.receive(&carla_group).await.unwrap();
 
     // The host removes Carla. Every member that runs it applies the same removal, but only the first commit counts.

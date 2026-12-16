@@ -155,7 +155,9 @@ struct {
 ```
 
 - The committer sends it once its commit has won (04, section 4.5). If it doesn't (it went offline), any other member who processed the commit MAY send it: every member computes the same new key. A rotation to the key already registered succeeds without changes.
-- The server keeps the previous key valid for `rotation_grace` (10 minutes by default), so requests in flight still pass.
+- The server keeps the previous key valid for `rotation_grace` (10 minutes by default), so requests in flight still pass. It can't change the key: only the current one does, so a removed member doesn't get to replace the key in those minutes.
+- **Old keys read, and nothing else.** When a key is replaced the server keeps it, with the queue's last `seq` at that moment, for the queue's retention. A `Fetch` signed with it returns the items after `after_seq` up to that `seq`, and `bad_signature` once there are none: an old key never gets an empty answer, so its reader can't take it for the end of the queue. It doesn't get `cursor_expired` either, since it couldn't resync; what is gone is gone. Every other request signed with it, `Subscribe` included, is refused after the grace period. These reads have an allowance of their own (section 5.9). The server keeps at most the newest 100 old keys of a queue.
+- **Catching up.** A device that was off while someone was removed reads with the key it has up to the commit that removed them, takes the next key from it, and goes on with that one, until it reaches the current key. A client registers each rotation before it processes the next item, so a key nobody registered isn't skipped over. The removed member reads nothing published after their key was replaced.
 - **The weakness.** The server can't tell whether a rotation matches a valid commit, so a malicious member can rotate to a key only they know and lock the others out. The lockout is visible to everyone. Recovery is in 04, section 4.7 **[open]**.
 
 ## 5.7 Mailboxes
@@ -239,6 +241,7 @@ struct {
   | bytes stored at once (64 MiB) | a mailbox | `quota_exceeded` |
   | `Knock` per day (24) | a queue | none: dropped, answers `ok` |
   | `Fetch` and `Subscribe` per minute, all readers together (1200) | a queue | `rate_limited` |
+  | `Fetch` with an old key, as many again and counted apart (section 5.6) | a queue | `rate_limited` |
   | `FetchMailbox` per minute (600) | a mailbox | `rate_limited` |
   | `GetAttachment` per minute (600) | an attachment | `rate_limited` |
   | subscribers at once (2000) | a queue | `quota_exceeded` |
@@ -263,5 +266,5 @@ These are tested (architecture, section 19):
 2. `received_at` rounded to the minute: useful for clients to show "sent at", but it's more timing information in the database. Clients could use the sender's timestamp inside MLS instead.
 3. Whether `PostWelcome` should cost a token to stop mailbox flooding.
 4. Push for mobile devices without leaking queue IDs to the push provider (later, with the bindings).
-5. The grace period of a rotated key (section 5.6) is 10 minutes, and the server keeps one previous key. A device that is off for longer than that while someone is removed from a group can't sign requests to its queue any more: it can't read the commit that would tell it the new key, so it has to be added again by another device of its user, which it asks through the self group (04, section 4.6). The same happens to a device that falls behind two rotations. A longer grace, up to the queue's retention, would avoid it, at the price of letting a removed member publish junk to the queue for that long. The self group makes the short grace workable for users with more than one device; a user with a single device, or whose other devices are all off too, has only the join request (04, section 4.8). Which one is worse is a decision to make before this is deployed.
+5. A subscription made before a rotation goes on being pushed to until the connection closes, so a removed member who keeps one open still sees envelopes arrive, though none opens for them. Ending it takes members subscribing again with the new key.
 

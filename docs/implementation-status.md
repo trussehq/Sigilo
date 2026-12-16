@@ -28,6 +28,7 @@ What the code does today against the specification, and what it leaves for later
 **Not started**
 - Calls (08): no invitation, room name or media keys. The SDK doesn't expose the MLS exporter.
 - Disappearing messages: the policy has the field and nothing reads it.
+- Message content: the MIMI format (architecture §17) isn't implemented. The SDK sends and receives bytes, and replies, edits and attachment references are the app's.
 - Attachment content: the SDK gets the URLs; the app encrypts, uploads and downloads the file.
 - A way into an app: the Tauri plugin, and the Kotlin and Swift bindings (architecture §24).
 - Running it in production: published images, more than one node, monitoring. The example in `deploy/` is one machine.
@@ -48,6 +49,7 @@ What the code does today against the specification, and what it leaves for later
 
 **Delivery service**
 - Read and subscription limits are per instance, so they grow with the number of instances.
+- A subscription made before a rotation goes on being pushed to until the connection closes (05 §5.11).
 - An upload that is still running two days after its attachment or entry was deleted stays in the storage (05 §5.8); a lifecycle rule covers attachments, nothing covers backup entries.
 
 **Tokens (07)**
@@ -57,7 +59,7 @@ What the code does today against the specification, and what it leaves for later
 - A device that sent an external commit doesn't check that it won (04 §4.10, item 6). *shortcut*
 - Of a group's policy, the SDK changes `admins`, `add_members`, `remove_members` and `change_settings`; not `max_leaves` or `disappearing_seconds`, and it doesn't move a group to a new queue or change a profile (04 §4.5, §4.7).
 - A leave that no member reads within the queue's retention stays as a leaf until someone removes it, and nothing removes unused devices yet (04 §4.9, §4.5).
-- Two rotations before anyone registers the first lose the middle secret. *shortcut*
+- A queue keeps at most its 100 newest old keys (05 §5.6). *shortcut*
 - A revoked device keeps receiving until a member runs `remove_revoked_devices`. *shortcut*
 
 **Dependencies**

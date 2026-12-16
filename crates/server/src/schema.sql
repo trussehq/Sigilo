@@ -5,6 +5,15 @@ CREATE TABLE IF NOT EXISTS queues (
     auth_key bytea NOT NULL,
     last_seq bigint NOT NULL DEFAULT 0
 );
+-- The keys a queue had before (spec/05 §5.6): for the queue's retention each one still reads what was published
+-- before it was replaced, up to `upto_seq`, and does nothing else.
+CREATE TABLE IF NOT EXISTS old_queue_keys (
+    queue_id bytea NOT NULL REFERENCES queues ON DELETE CASCADE,
+    auth_key bytea NOT NULL,
+    upto_seq bigint NOT NULL,
+    valid_until bigint NOT NULL,
+    PRIMARY KEY (queue_id, auth_key)
+);
 CREATE TABLE IF NOT EXISTS group_infos (
     queue_id bytea PRIMARY KEY REFERENCES queues ON DELETE CASCADE,
     envelope bytea NOT NULL

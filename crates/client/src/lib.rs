@@ -94,8 +94,9 @@ pub enum Error {
     /// The delivery service wants an anonymous token and this device has none it may spend yet: fetch some with
     /// [`Device::fetch_tokens`] and wait until they're old enough (spec/07 §7.5).
     NoToken,
-    /// The queue's key changed while this device was away and it can't read the group any more:
-    /// [`Device::ask_to_be_added_again`] asks the user's other devices to put it back (spec/04 §4.6).
+    /// The queue's key changed and this device can't get to the new one, for instance after being away longer
+    /// than the delivery service keeps old keys: [`Device::ask_to_be_added_again`] asks the user's other devices to
+    /// put it back (spec/04 §4.6).
     KeyOutdated,
     /// This client won't do it: the reason.
     Refused(&'static str),
@@ -931,8 +932,19 @@ impl Device {
                     self.resync(connection, group).await?;
                     continue;
                 }
-                // The server only knows keys this device doesn't have: the queue's key changed while it was away.
-                Err(Error::Server(Status::BadSignature)) => return Err(Error::KeyOutdated),
+                // This key has nothing more to give (spec/05 §5.6). The next one, if a commit read with it brought
+                // one, does; otherwise the server only knows keys this device doesn't have.
+                Err(Error::Server(Status::BadSignature)) => {
+                    let next = self.db.execute(
+                        "UPDATE groups SET rotation_secret = next_rotation_secret, next_rotation_secret = NULL \
+                         WHERE group_id = ? AND next_rotation_secret IS NOT NULL",
+                        [group],
+                    )?;
+                    if next == 0 {
+                        return Err(Error::KeyOutdated);
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             let items = frames::Items::tls_deserialize_exact(body).map_err(Error::transport)?.items;
@@ -950,19 +962,22 @@ impl Device {
             for item in items {
                 match self.apply(group, &item)? {
                     Applied::Message(message) => received.push(message),
-                    Applied::OwnCommit => won = true,
+                    // Each rotation is registered before the next item, so that no key in between is lost.
+                    Applied::OwnCommit => {
+                        won = true;
+                        self.register_rotation(connection, group).await?;
+                    }
+                    Applied::Commit => self.register_rotation(connection, group).await?,
                     Applied::Removed => return Err(Error::Removed),
-                    Applied::Commit | Applied::Skipped => {}
+                    Applied::Skipped => {}
                 }
             }
         }
     }
 
     /// Tells the delivery service the queue's new authorization key, if the last commit changed it
-    /// (spec/05 §5.6). Every member can do it, whoever committed.
-    ///
-    /// shortcut: two rotations before anyone registers the first one lose the middle secret, and
-    /// with it the key the server may hold. Keep a list of candidates when removals get frequent.
+    /// (spec/05 §5.6). Every member can do it, whoever committed. A device that is behind, with later rotations
+    /// still to read, leaves it pending: its current key goes on reading up to there.
     async fn register_rotation(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
         let row = self.group_row(group)?;
         let Some(next) = &row.next_rotation_secret else { return Ok(()) };
@@ -975,10 +990,11 @@ impl Device {
         let content = tbs.tls_serialize_detached().map_err(Error::transport)?;
         match rotate_key(connection, &tbs, &content, &self.auth(&row)).await {
             Ok(_) => {}
-            // Another member got there first: the server already has the new key.
-            Err(Error::Server(Status::BadSignature)) => {
-                rotate_key(connection, &tbs, &content, &new_key).await?;
-            }
+            // Another member got there first, if the server takes the new key. If it takes neither, it has moved on.
+            Err(Error::Server(Status::BadSignature)) => match rotate_key(connection, &tbs, &content, &new_key).await {
+                Err(Error::Server(Status::BadSignature)) => return Ok(()),
+                other => drop(other?),
+            },
             Err(e) => return Err(e),
         }
         self.db.execute(
@@ -1032,6 +1048,8 @@ impl Device {
             Err(Error::Server(Status::NotFound)) => {
                 return Err(Error::Refused("the group has no GroupInfo to rejoin from"))
             }
+            // Only the current key reads the slot.
+            Err(Error::Server(Status::BadSignature)) => return Err(Error::KeyOutdated),
             Err(e) => return Err(e),
         };
         // If nothing opens it, someone was removed while this device was away: its secrets are old.

@@ -255,7 +255,7 @@ async fn a_removed_member_is_out_and_the_queue_key_changes() {
     assert!(matches!(carol.send(&mut cc, &carols, b"sigo aca").await, Err(Error::Removed)));
     assert_eq!(carol.history(&carols).unwrap(), [sent(pc.user_id, b"hola, soy carol")]);
 
-    // The old key stops working when the grace period ends, and the group goes on with the new one.
+    // The old key stops passing requests when the grace period ends, and the group goes on with the new one.
     sqlx::query("UPDATE queues SET prev_valid_until = 0 WHERE queue_id = $1")
         .bind(&queue)
         .execute(&pool)
@@ -265,6 +265,85 @@ async fn a_removed_member_is_out_and_the_queue_key_changes() {
     assert_eq!(bob.receive(&mut bc, &bobs).await.unwrap(), [from(pa.user_id, b"ya no esta carol")]);
     bob.send(&mut bc, &bobs, b"cierto").await.unwrap();
     assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from(pb.user_id, b"cierto")]);
+}
+
+/// Alice takes Carol out and then Dave, saying something after each, while Bob is off. Returns the queue's key
+/// before, between and after the two removals.
+async fn two_leave_while_bob_is_off(
+    url: &str,
+    pool: &PgPool,
+) -> ((Phone, Connection, Device, Vec<u8>), (Phone, Connection, Device, Vec<u8>), Vec<u8>, [Vec<u8>; 3]) {
+    let (mut ac, mut bc, mut cc, mut dc) = (
+        Connection::connect(url).await.unwrap(),
+        Connection::connect(url).await.unwrap(),
+        Connection::connect(url).await.unwrap(),
+        Connection::connect(url).await.unwrap(),
+    );
+    let ((pa, mut alice), (pb, mut bob)) = (Phone::new(1), Phone::new(2));
+    let ((pc, mut carol), (pd, mut dave)) = (Phone::new(3), Phone::new(4));
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    join((&mut alice, &mut ac), &group, (&mut carol, &mut cc)).await;
+    join((&mut alice, &mut ac), &group, (&mut dave, &mut dc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+
+    let queue = alice.queue_id(&group).unwrap().to_vec();
+    let key = || sqlx::query_scalar::<_, Vec<u8>>("SELECT auth_key FROM queues WHERE queue_id = $1").bind(&queue);
+    let first = key().fetch_one(pool).await.unwrap();
+    alice.remove(&mut ac, &group, pc.user_id, None).await.unwrap();
+    let second = key().fetch_one(pool).await.unwrap();
+    alice.send(&mut ac, &group, b"sin carol").await.unwrap();
+    alice.remove(&mut ac, &group, pd.user_id, None).await.unwrap();
+    let third = key().fetch_one(pool).await.unwrap();
+    alice.send(&mut ac, &group, b"sin dave").await.unwrap();
+    assert!(first != second && second != third);
+    ((pa, ac, alice, group), (pb, bc, bob, bobs), queue, [first, second, third])
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_that_was_off_catches_up_through_the_keys_it_missed() {
+    let (url, pool) = server().await;
+    let ((_pa, mut ac, mut alice, group), (_pb, mut bc, mut bob, bobs), queue, _) =
+        two_leave_while_bob_is_off(&url, &pool).await;
+    sqlx::query("UPDATE queues SET prev_valid_until = 0 WHERE queue_id = $1")
+        .bind(&queue)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let read = bob.receive(&mut bc, &bobs).await.unwrap();
+    assert_eq!(read, [from([1; 16], b"sin carol"), from([1; 16], b"sin dave")]);
+    bob.send(&mut bc, &bobs, b"volvi").await.unwrap();
+    assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from([2; 16], b"volvi")]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_rotation_nobody_registered_is_registered_by_whoever_reads_it_behind() {
+    let (url, pool) = server().await;
+    let ((_pa, mut ac, mut alice, group), (_pb, mut bc, mut bob, bobs), queue, [first, second, third]) =
+        two_leave_while_bob_is_off(&url, &pool).await;
+    // As if the second rotation had never reached the server, with the first one still in its grace period.
+    sqlx::query(
+        "UPDATE queues SET auth_key = $2, prev_auth_key = $3, prev_valid_until = 9000000000 WHERE queue_id = $1",
+    )
+    .bind(&queue)
+    .bind(&second)
+    .bind(&first)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    let registered: Vec<u8> = sqlx::query_scalar("SELECT auth_key FROM queues WHERE queue_id = $1")
+        .bind(&queue)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(registered, third);
+    bob.send(&mut bc, &bobs, b"volvi").await.unwrap();
+    assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from([2; 16], b"volvi")]);
 }
 
 #[tokio::test]

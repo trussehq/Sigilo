@@ -111,12 +111,21 @@ async fn a_device_that_lost_a_group_while_it_was_off_is_put_back_by_another_devi
     tablet.receive(&tablet_group).await.unwrap();
     dora.receive(&dora_group).await.unwrap();
 
-    // The tablet is off. Two people leave in a row: the delivery service only keeps one key before the
-    // newest, so the tablet's key is now one it doesn't know.
+    // The tablet is off. Two people leave in a row.
     for leaver in [bruno.user_id, carla.user_id] {
         ana.device.remove(&mut ana.connection, &group, leaver, None).await.unwrap();
         // Dora is online and keeps up.
         dora.receive(&dora_group).await.unwrap();
+    }
+    // It was off for longer than the delivery service keeps the keys that were replaced.
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&database).await.unwrap();
+    let queue = ana.device.queue_id(&group).unwrap().to_vec();
+    for expire in [
+        "UPDATE queues SET prev_valid_until = 0 WHERE queue_id = $1",
+        "UPDATE old_queue_keys SET valid_until = 0 WHERE queue_id = $1",
+    ] {
+        sqlx::query(expire).bind(&queue).execute(&pool).await.unwrap();
     }
     assert!(matches!(tablet.receive(&tablet_group).await, Err(Error::KeyOutdated)));
 

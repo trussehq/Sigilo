@@ -38,6 +38,9 @@ use tls_codec::{Deserialize, Serialize, VLBytes};
 const QUEUE_RETENTION: u64 = 30 * 86_400;
 const MAILBOX_RETENTION: u64 = 180 * 86_400;
 const ROTATION_GRACE: u64 = 600;
+/// shortcut: a queue rotated more often than this in its retention forgets the oldest keys, so whoever holds one
+/// has to be added again. Raise it for groups that remove people that often.
+const OLD_KEYS: i64 = 100;
 const MAX_ITEMS: u16 = 100;
 /// Attachments are padded to a power of two (spec/05 §5.8): from 1 KiB to 1 GiB, which is also the most a
 /// user keeps in total.
@@ -442,7 +445,12 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
                     eprintln!("retention sweep failed");
                 }
             }
+            let old = sqlx::query("DELETE FROM old_queue_keys WHERE valid_until <= $1").bind(now() as i64);
+            if old.execute(&sweeper).await.is_err() {
+                eprintln!("retention sweep failed");
+            }
             forgetting.queues.forget_idle(now(), 60);
+            forgetting.old_keys.forget_idle(now(), 60);
             forgetting.mailboxes.forget_idle(now(), 60);
             forgetting.boxes.forget_idle(now(), 60);
             forgetting.attachments.forget_idle(now(), 60);
@@ -511,6 +519,7 @@ struct Shared {
 #[derive(Default)]
 struct Reads {
     queues: Windows,
+    old_keys: Windows,
     mailboxes: Windows,
     boxes: Windows,
     attachments: Windows,
@@ -694,14 +703,7 @@ async fn authorize(
     }
     .map_err(database)?;
     let (current, previous) = keys.ok_or(Status::BadSignature)?;
-    let tbs = SignedRequestTbs {
-        nonce: *nonce,
-        request_id: frame.request_id,
-        request_type: frame.request_type,
-        body: frame.body.clone(),
-    }
-    .tls_serialize_detached()
-    .map_err(|_| Status::Malformed)?;
+    let tbs = signed_bytes(nonce, frame)?;
     [Some(current), previous]
         .into_iter()
         .flatten()
@@ -709,7 +711,36 @@ async fn authorize(
         .ok_or(Status::BadSignature)
 }
 
-/// spec/05 §5.6. A rotation to the key already registered changes nothing.
+fn signed_bytes(nonce: &[u8; 32], frame: &ClientFrame) -> Result<Vec<u8>, Status> {
+    SignedRequestTbs {
+        nonce: *nonce,
+        request_id: frame.request_id,
+        request_type: frame.request_type,
+        body: frame.body.clone(),
+    }
+    .tls_serialize_detached()
+    .map_err(|_| Status::Malformed)
+}
+
+/// A `Fetch` signed with a key the queue had before (spec/05 §5.6). Returns the last sequence number that key
+/// reads.
+async fn authorize_old_key(pool: &PgPool, id: &[u8], nonce: &[u8; 32], frame: &ClientFrame) -> Result<u64, Status> {
+    let keys: Vec<(Vec<u8>, i64)> =
+        sqlx::query_as("SELECT auth_key, upto_seq FROM old_queue_keys WHERE queue_id = $1 AND valid_until > $2")
+            .bind(id)
+            .bind(now() as i64)
+            .fetch_all(pool)
+            .await
+            .map_err(database)?;
+    let tbs = signed_bytes(nonce, frame)?;
+    keys.into_iter()
+        .find(|(key, _)| verify_with_label(key, "request", &tbs, frame.signature.as_slice()))
+        .map(|(_, upto)| upto as u64)
+        .ok_or(Status::BadSignature)
+}
+
+/// spec/05 §5.6. Only the current key changes it: the previous one, still in its grace period, is for requests in
+/// flight, and it may be a removed member's. A rotation to the key already registered changes nothing.
 async fn rotate(pool: &PgPool, signer: &[u8], request: &RotateQueueKey) -> Result<Vec<u8>, Status> {
     let new_key = request.tbs.new_auth_public_key.as_slice();
     if !<[u8; 32]>::try_from(new_key).is_ok_and(|k| VerifyingKey::from_bytes(&k).is_ok()) {
@@ -719,13 +750,37 @@ async fn rotate(pool: &PgPool, signer: &[u8], request: &RotateQueueKey) -> Resul
     if !verify_with_label(signer, "queue key rotation", &content, request.rotation_signature.as_slice()) {
         return Err(Status::BadSignature);
     }
-    sqlx::query(
-        "UPDATE queues SET prev_auth_key = auth_key, prev_valid_until = $3, auth_key = $2 \
-         WHERE queue_id = $1 AND auth_key <> $2",
+    let queue_id = &request.tbs.queue_id[..];
+    // What the replaced key still reads ends at the last thing published so far: the commit that made the new
+    // key is in there, and nothing that came after it.
+    let done: Option<bool> = sqlx::query_scalar(
+        "WITH changed AS ( \
+             UPDATE queues SET prev_auth_key = auth_key, prev_valid_until = $3, auth_key = $2 \
+             WHERE queue_id = $1 AND auth_key = $4 AND auth_key <> $2 \
+             RETURNING queue_id, prev_auth_key, last_seq), \
+         kept AS ( \
+             INSERT INTO old_queue_keys SELECT queue_id, prev_auth_key, last_seq, $5 FROM changed \
+             ON CONFLICT (queue_id, auth_key) DO UPDATE SET upto_seq = EXCLUDED.upto_seq, \
+                 valid_until = EXCLUDED.valid_until) \
+         SELECT auth_key = $2 OR EXISTS (SELECT 1 FROM changed) FROM queues WHERE queue_id = $1",
     )
-    .bind(&request.tbs.queue_id[..])
+    .bind(queue_id)
     .bind(new_key)
     .bind((now() + ROTATION_GRACE) as i64)
+    .bind(signer)
+    .bind((now() + QUEUE_RETENTION) as i64)
+    .fetch_optional(pool)
+    .await
+    .map_err(database)?;
+    if done != Some(true) {
+        return Err(Status::BadSignature);
+    }
+    sqlx::query(
+        "DELETE FROM old_queue_keys WHERE queue_id = $1 AND auth_key IN \
+         (SELECT auth_key FROM old_queue_keys WHERE queue_id = $1 ORDER BY upto_seq DESC, valid_until DESC OFFSET $2)",
+    )
+    .bind(queue_id)
+    .bind(OLD_KEYS)
     .execute(pool)
     .await
     .map_err(database)?;
@@ -887,26 +942,35 @@ async fn check_cursor(pool: &PgPool, owner: Owner, id: &[u8], after_seq: u64) ->
     Ok(())
 }
 
-async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch) -> Result<Vec<u8>, Status> {
+/// The items after `fetch.after_seq`. An old key reads none after `upto`, and when nothing is left for it the answer
+/// is the one for a wrong signature: its reader can't take that for the end of the queue.
+async fn read(pool: &PgPool, owner: Owner, fetch: &Fetch, upto: Option<u64>) -> Result<Vec<u8>, Status> {
     let sql = match owner {
         Owner::Queue => {
             "SELECT seq, received_at, envelope FROM queue_items \
-             WHERE queue_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4"
+             WHERE queue_id = $1 AND seq > $2 AND expires_at > $3 AND seq <= $5 ORDER BY seq LIMIT $4"
         }
         Owner::Mailbox => {
             "SELECT seq, received_at, envelope FROM mailbox_items \
-             WHERE mailbox_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4"
+             WHERE mailbox_id = $1 AND seq > $2 AND expires_at > $3 AND seq <= $5 ORDER BY seq LIMIT $4"
         }
     };
-    check_cursor(pool, owner, &fetch.id, fetch.after_seq).await?;
+    // An old key can't resync, so it gets what is left: what expired after its time isn't something it lost.
+    if upto.is_none() {
+        check_cursor(pool, owner, &fetch.id, fetch.after_seq).await?;
+    }
     let rows: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(sql)
         .bind(&fetch.id[..])
         .bind(i64::try_from(fetch.after_seq).map_err(|_| Status::Malformed)?)
         .bind(now() as i64)
         .bind(i64::from(fetch.max.min(MAX_ITEMS)))
+        .bind(upto.map_or(i64::MAX, |seq| seq as i64))
         .fetch_all(pool)
         .await
         .map_err(database)?;
+    if upto.is_some() && rows.is_empty() {
+        return Err(Status::BadSignature);
+    }
     let items = rows
         .into_iter()
         .map(|(seq, received_at, envelope)| Item {
@@ -992,11 +1056,18 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
         }
         RequestType::Fetch => {
             let r: Fetch = parse(frame)?;
-            authorize(pool, Owner::Queue, &r.id, nonce, frame).await?;
-            if !shared.reads.queues.take(&r.id, now(), 60, shared.limits.queue_reads_per_minute) {
+            // An old key has an allowance of its own: a removed member can't use up the members' reads.
+            let (reads, upto) = match authorize(pool, Owner::Queue, &r.id, nonce, frame).await {
+                Ok(_) => (&shared.reads.queues, None),
+                Err(Status::BadSignature) => {
+                    (&shared.reads.old_keys, Some(authorize_old_key(pool, &r.id, nonce, frame).await?))
+                }
+                Err(status) => return Err(status),
+            };
+            if !reads.take(&r.id, now(), 60, shared.limits.queue_reads_per_minute) {
                 return Err(Status::RateLimited);
             }
-            read(pool, Owner::Queue, &r).await
+            read(pool, Owner::Queue, &r, upto).await
         }
         RequestType::CreateMailbox => {
             let r: CreateMailbox = parse(frame)?;
@@ -1111,7 +1182,7 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             if !shared.reads.mailboxes.take(&r.id, now(), 60, shared.limits.mailbox_reads_per_minute) {
                 return Err(Status::RateLimited);
             }
-            read(pool, Owner::Mailbox, &r).await
+            read(pool, Owner::Mailbox, &r, None).await
         }
         RequestType::CreateBox => boxes::create(shared, frame).await,
         RequestType::AddBoxWriter => boxes::writer(shared, nonce, frame, true).await,
