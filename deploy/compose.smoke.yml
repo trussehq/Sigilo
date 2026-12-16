@@ -1,0 +1,12 @@
+# What smoke.sh adds to compose.yml: a made-up app login that only serves its public key, and the two names the
+# proxy answers to inside the network.
+services:
+  login:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    command: caddy file-server --root /srv --listen :80
+    volumes:
+      - ${LOGIN_DIR:?}:/srv:ro,z
+  proxy:
+    networks:
+      default:
+        aliases: [sigilo.test, files.test]

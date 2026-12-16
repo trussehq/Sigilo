@@ -16,6 +16,7 @@ What the code does today against the specification, and what it leaves for later
 | Policy webhook | 06, 07 | HMAC-signed |
 | Attachments: pre-signed URLs, asking for a new one, expiry | 05 §5.8 | The content format is outside v0 |
 | S3-compatible object storage | 05 §5.8 | Path-style buckets; tested against Garage |
+| Image of the three programs and an example deployment | | `deploy/`: Docker Compose with TLS in front; built and tried by hand, not in CI |
 | Backup box: server, entries, restore, revocation of writers | 09 | |
 | Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
 | Leaving a group: the user's other devices out, a signed notice that stays good across epochs, the next member who speaks or adds commits it | 04 §4.9 | The app is told with a `Left` event and doesn't have to do anything |
@@ -29,7 +30,7 @@ What the code does today against the specification, and what it leaves for later
 - Disappearing messages: the policy has the field and nothing reads it.
 - Attachment content: the SDK gets the URLs; the app encrypts, uploads and downloads the file.
 - A way into an app: the Tauri plugin, and the Kotlin and Swift bindings (architecture §24).
-- Running it in production: there is no image of the programs and no example deployment.
+- Running it in production: published images, more than one node, monitoring. The example in `deploy/` is one machine.
 - Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).
 
 **Backup (09)**

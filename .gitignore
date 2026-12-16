@@ -1,2 +1,5 @@
 /target
 /.cargo-home
+# A deployment's secrets (deploy/init.sh).
+/deploy/.env
+/deploy/host.env

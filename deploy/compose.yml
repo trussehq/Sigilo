@@ -1,0 +1,138 @@
+# An example deployment of Sigilo on one machine: see README.md next to this file.
+name: sigilo
+
+x-program: &program
+  image: sigilo:local
+  restart: unless-stopped
+  init: true
+
+x-postgres: &postgres
+  image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+  restart: unless-stopped
+  # An error message would otherwise carry the statement and the values that broke a constraint: IDs in a log.
+  command: postgres -c log_error_verbosity=terse -c log_min_error_statement=panic
+
+services:
+  delivery:
+    <<: *program
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command: sigilo-server
+    environment:
+      SIGILO_DATABASE_URL: postgres://sigilo:${DELIVERY_DB_PASSWORD:?run init.sh first}@db-delivery/delivery
+      SIGILO_LISTEN: 0.0.0.0:8080
+      SIGILO_TOKEN_KEYS_URL: http://issuer:8081/v0/token-keys
+      SIGILO_ISSUER_NAME: ${SIGILO_ISSUER_NAME:?}
+      SIGILO_ORIGIN_NAME: ${SIGILO_ORIGIN_NAME:?}
+      SIGILO_S3_ENDPOINT: ${FILES_ADDRESS:?}
+      SIGILO_S3_INTERNAL_ENDPOINT: http://garage:3900
+      SIGILO_S3_REGION: garage
+      SIGILO_S3_BUCKET: sigilo
+      SIGILO_S3_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+      SIGILO_S3_SECRET_KEY: ${S3_SECRET_KEY:?}
+    depends_on:
+      db-delivery:
+        condition: service_healthy
+      issuer:
+        condition: service_started
+      garage:
+        condition: service_started
+
+  # The directory and the issuer know who the user is, so they share nothing with the delivery service: not the
+  # database server, not a password (spec/05 §5.10).
+  directory:
+    <<: *program
+    pull_policy: never
+    command: sigilo-directory
+    env_file: ${HOST_ENV:-host.env}
+    environment:
+      SIGILO_DATABASE_URL: postgres://sigilo:${DIRECTORY_DB_PASSWORD:?}@db-directory/directory
+      SIGILO_LISTEN: 0.0.0.0:8082
+      SIGILO_HOST_REMOVAL_KEY_FILE: /data/removal.key
+      SIGILO_TOKEN_ISSUER_URL: http://issuer:8081
+    volumes:
+      - directory-data:/data
+    depends_on:
+      db-directory:
+        condition: service_healthy
+
+  issuer:
+    <<: *program
+    pull_policy: never
+    command: sigilo-issuer
+    env_file: ${HOST_ENV:-host.env}
+    environment:
+      SIGILO_DATABASE_URL: postgres://sigilo:${DIRECTORY_DB_PASSWORD:?}@db-directory/issuer
+      SIGILO_LISTEN: 0.0.0.0:8081
+      SIGILO_ISSUER_KEYS: /data/issuer.keys
+    volumes:
+      - issuer-data:/data
+    depends_on:
+      db-directory:
+        condition: service_healthy
+
+  db-delivery:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: sigilo
+      POSTGRES_PASSWORD: ${DELIVERY_DB_PASSWORD:?}
+      POSTGRES_DB: delivery
+    volumes:
+      - db-delivery:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, sigilo, -d, delivery]
+      interval: 2s
+      retries: 30
+
+  db-directory:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: sigilo
+      POSTGRES_PASSWORD: ${DIRECTORY_DB_PASSWORD:?}
+      POSTGRES_DB: directory
+    volumes:
+      - db-directory:/var/lib/postgresql/data
+      - ./issuer-db.sql:/docker-entrypoint-initdb.d/issuer-db.sql:ro,z
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, sigilo, -d, directory]
+      interval: 2s
+      retries: 30
+
+  garage:
+    image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+    restart: unless-stopped
+    command: /garage server --single-node --default-bucket
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?}
+      GARAGE_DEFAULT_ACCESS_KEY: ${S3_ACCESS_KEY:?}
+      GARAGE_DEFAULT_SECRET_KEY: ${S3_SECRET_KEY:?}
+      GARAGE_DEFAULT_BUCKET: sigilo
+      # At its default level it logs every request, with the address it came from and the object's name.
+      RUST_LOG: garage=warn
+    volumes:
+      - ../scripts/garage.toml:/etc/garage.toml:ro,z
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+
+  proxy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    ports:
+      - ${HTTP_PORT:-80}:80
+      - ${HTTPS_PORT:-443}:443
+    environment:
+      SIGILO_ADDRESS: ${SIGILO_ADDRESS:?}
+      FILES_ADDRESS: ${FILES_ADDRESS:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - caddy-data:/data
+
+volumes:
+  db-delivery:
+  db-directory:
+  directory-data:
+  issuer-data:
+  garage-meta:
+  garage-data:
+  caddy-data:

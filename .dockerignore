@@ -1,0 +1,6 @@
+# What the image build doesn't need, and what must never end up in it.
+.git
+target
+.cargo-home
+deploy/.env
+deploy/host.env

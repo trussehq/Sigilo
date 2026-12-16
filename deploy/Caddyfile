@@ -1,0 +1,29 @@
+# TLS in front of the programs and the storage (spec/05 §5.2). No access log, and no request in an error
+# log: an address next to what it asked for is what this system is built not to keep (spec/05 §5.10).
+{
+	admin off
+	log default {
+		format filter {
+			wrap console
+			fields {
+				request delete
+			}
+		}
+	}
+}
+
+{$SIGILO_ADDRESS} {
+	handle /v0/ws {
+		reverse_proxy delivery:8080
+	}
+	handle_path /directory/* {
+		reverse_proxy directory:8082
+	}
+	handle_path /issuer/* {
+		reverse_proxy issuer:8081
+	}
+}
+
+{$FILES_ADDRESS} {
+	reverse_proxy garage:3900
+}
