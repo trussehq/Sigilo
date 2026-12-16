@@ -23,6 +23,14 @@ What the code does today against the specification, and what it leaves for later
 
 ## Not done yet
 
+**Not started**
+- Calls (08): no invitation, room name or media keys. The SDK doesn't expose the MLS exporter.
+- Disappearing messages: the policy has the field and nothing reads it.
+- Attachment content: the SDK gets the upload and download URLs, and the app encrypts the file.
+- A way into an app: the Tauri plugin, and the Kotlin and Swift bindings (architecture §24).
+- Running it in production: there is no image of the programs and no example deployment.
+- Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).
+
 **Backup (09)**
 - The recovery key as words, and reading it back: the SDK hands over 32 bytes and the app shows them (09 §9.1).
 - Changing the recovery key (09 §9.6).

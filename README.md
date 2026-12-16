@@ -46,7 +46,7 @@ All three server roles can run as one binary in one container. The directory and
 | Removals | Who leaves: your system asks the directory to remove a user or a device, and every client takes them out of its groups |
 | Key storage on the device | How the SDK's local database key is protected, for example with a PIN plus a secret your server holds |
 | Storage | Postgres (two databases: directory and delivery), any S3-compatible store for attachments and backups |
-| Calls | The SDK exposes the MLS exporter, so you can derive media keys for your own SFU (for example LiveKit) |
+| Calls | Your own SFU (for example LiveKit) carries the media; the room name and the media keys come from the group ([spec/08](spec/08-calls.md), not implemented yet) |
 
 The full design is in [docs/architecture.md](docs/architecture.md).
 
