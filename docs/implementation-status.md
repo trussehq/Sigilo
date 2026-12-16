@@ -14,7 +14,8 @@ What the code does today against the specification, and what it leaves for later
 | Own devices: approval, self group, identity key transfer, re-adding | 01 | |
 | Anonymous tokens, issuer, wallet | 07 | Privacy Pass type 0x0002 |
 | Policy webhook | 06, 07 | HMAC-signed |
-| Attachments: pre-signed URLs, asking for a new one, expiry | 05 §5.8 | The content format is outside v0 |
+| Attachments: pre-signed URLs, asking for a new one, expiry | 05 §5.8 | |
+| Message content: MIMI format, message IDs, sending and reading | 10 | Draft -10; its examples are tests |
 | S3-compatible object storage | 05 §5.8 | Path-style buckets; tested against Garage |
 | Image of the three programs and an example deployment | | `deploy/`: Docker Compose with TLS in front; built and tried by hand, not in CI |
 | Backup box: server, entries, restore, revocation of writers | 09 | |
@@ -28,8 +29,8 @@ What the code does today against the specification, and what it leaves for later
 **Not started**
 - Calls (08): no invitation, room name or media keys. The SDK doesn't expose the MLS exporter.
 - Disappearing messages: the policy has the field and nothing reads it.
-- Message content: the MIMI format (architecture §17) isn't implemented. The SDK sends and receives bytes, and replies, edits and attachment references are the app's.
-- Attachment content: the SDK gets the URLs; the app encrypts, uploads and downloads the file.
+- Attachment content: the SDK gets the URLs and writes the part that describes the file; the app encrypts, uploads and downloads it.
+- What one message says about another (10 §10.4): applying edits, deletions and reactions is the app's.
 - A way into an app: the Tauri plugin, and the Kotlin and Swift bindings (architecture §24).
 - Running it in production: published images, more than one node, monitoring. The example in `deploy/` is one machine.
 - Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).

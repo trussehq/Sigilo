@@ -6,6 +6,7 @@
 
 mod backup;
 mod connection;
+pub mod content;
 mod directory;
 mod issuer;
 mod join;
@@ -782,6 +783,20 @@ impl Device {
         let request = frames::Publish { queue_id: row.queue.queue_id, envelope: VLBytes::new(envelope), expires_in: 0 };
         let seq = connection.request(RequestType::Publish, &request, Some(&self.auth(row))).await?;
         Ok(u64::from_be_bytes(array(seq)?))
+    }
+
+    /// Sends a MIMI content message (spec/10) and returns its ID, by which a reply or an edit names it, with what
+    /// [`Device::send`] returns. [`content::read`] reads it on the other side.
+    pub async fn send_content(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        content: &content::Content,
+    ) -> Result<(content::MessageId, Vec<Received>), Error> {
+        let bytes = content.encode()?;
+        let (sender, room) = (content::user_uri(self.user_id), content::room_uri(group));
+        let id = content::message_id(&sender, &room, &bytes, &content.salt);
+        Ok((id, self.send(connection, group, &bytes).await?))
     }
 
     /// Sends a message. If someone left the group and is still there, it takes them out first (spec/04 §4.9) and

@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
-use sigilo_client::{Connection, Device, Error, Received, Stored};
+use sigilo_client::{
+    content::{self, Content, Part},
+    Connection, Device, Error, Received, Stored,
+};
 use sigilo_proto::frames::{ClientFrame, Fetch, Hello, Items, RequestType, Response, Status};
 use sigilo_proto::mls::Revocation;
 use sqlx::PgPool;
@@ -420,4 +423,33 @@ async fn a_device_away_for_longer_than_the_queue_keeps_comes_back_with_an_extern
     let mut bob = pb.reopen();
     bob.send(&mut bc, &bobs, b"sigo aca").await.unwrap();
     assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from(pb.user_id, b"sigo aca")]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_reply_names_the_message_by_the_id_both_sides_compute() {
+    let (url, _pool) = server().await;
+    let (mut ac, mut bc) = (Connection::connect(&url).await.unwrap(), Connection::connect(&url).await.unwrap());
+    let ((pa, mut alice), (pb, mut bob)) = (Phone::new(1), Phone::new(2));
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+
+    let hello = Content::new(Part::text("hola"));
+    let (sent, _) = alice.send_content(&mut ac, &group, &hello).await.unwrap();
+    let received = bob.receive(&mut bc, &bobs).await.unwrap();
+    let (id, read) = content::read(&received[0].content, received[0].sender, &bobs).unwrap();
+    assert_eq!((id, &read), (sent, &hello));
+
+    let mut reply = Content::new(Part::text("buenas"));
+    reply.in_reply_to = Some(id);
+    let (answered, _) = bob.send_content(&mut bc, &bobs, &reply).await.unwrap();
+    let received = alice.receive(&mut ac, &group).await.unwrap();
+    let (id, read) = content::read(&received[0].content, received[0].sender, &group).unwrap();
+    assert_eq!((id, read.in_reply_to), (answered, Some(sent)));
+    assert_eq!(received[0].sender, pb.user_id);
+
+    // The history has what it takes to name an old message again.
+    let history = alice.history(&group).unwrap();
+    assert_eq!(history[0].sender, pa.user_id);
+    assert_eq!(content::read(&history[0].content, history[0].sender, &group).unwrap().0, sent);
 }

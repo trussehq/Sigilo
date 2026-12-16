@@ -21,8 +21,9 @@ Everything in this folder is licensed under [CC BY 4.0](LICENSE), not under the 
 | 7 | [Anonymous tokens](07-anonymous-tokens.md) | Issuing and redeeming Privacy Pass tokens |
 | 8 | [Calls](08-calls.md) | Call invitations, room names and media keys |
 | 9 | [Backup](09-backup.md) | The box: keys from the recovery key, entries, quota and its API |
+| 10 | [Message content](10-content.md) | What an application message says: MIMI content, its IDs and URIs |
 
-Not in v0: history transfer between devices, attachments' content encryption, ephemeral signals' content, key transparency. They come with the deliveries that use them.
+Not in v0: history transfer between devices, attachments' content encryption by the SDK, ephemeral signals' content, key transparency. They come with the deliveries that use them.
 
 ## Conventions
 

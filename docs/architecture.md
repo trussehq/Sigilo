@@ -143,7 +143,7 @@ The SDK derives the media key from the MLS exporter, and the host's SFU (for exa
 | Choice | Decision | Why |
 | --- | --- | --- |
 | MLS ciphersuite | A hybrid post-quantum ciphersuite: X-Wing (ML-KEM-768 + X25519) with Ed25519 signatures, from `draft-ietf-mls-pq-ciphersuites` (supported by OpenMLS behind a feature flag) | Messages recorded today can't be decrypted by a future quantum computer. The ciphersuite is hard to change once groups exist. Signatures stay classical: they can't be broken retroactively, and ML-DSA keys are large. **[open]** The draft's code points may still change |
-| Message content | The MIMI content format (`draft-ietf-mimi-content`) | A standard body format costs nothing now and keeps interoperability possible later **[open]** stability of the draft |
+| Message content | The MIMI content format (`draft-ietf-mimi-content`, [spec/10](../spec/10-content.md)) | A standard body format costs nothing now and keeps interoperability possible later **[open]** stability of the draft |
 | Key transparency | Follow the IETF KEYTRANS protocol (`draft-ietf-keytrans-protocol`). If it isn't stable in time, use AKD | A standard over one company's format |
 | Hashes and AEADs | Those of the ciphersuite, through `openmls_libcrux_crypto` (libcrux, with formally verified primitives) | One crypto stack |
 
