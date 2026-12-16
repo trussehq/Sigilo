@@ -3,10 +3,13 @@
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use sigilo_client::{Connection, Device, Error, Received};
-use sigilo_proto::frames::{CreateQueue, Publish, RequestType, Status, Subscribe};
+use sigilo_client::{Connection, Device, Error, Pushed, Received};
+use sigilo_proto::{
+    crypto::sign_with_label,
+    frames::{CreateQueue, Publish, Push, RequestType, RotateQueueKey, RotateQueueKeyTbs, Status, Subscribe},
+};
 use sqlx::PgPool;
-use tls_codec::VLBytes;
+use tls_codec::{Serialize, VLBytes};
 
 /// The tests share one database, and the server creates its tables when it starts.
 static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -36,6 +39,17 @@ fn from(sender: [u8; 16], content: &[u8]) -> Received {
 
 async fn next(device: &mut Device, connection: &mut Connection) -> Result<(Vec<u8>, Vec<Received>), Error> {
     tokio::time::timeout(Duration::from_secs(10), device.next_event(connection)).await.expect("a push in time")
+}
+
+async fn pushed(connection: &mut Connection) -> Pushed {
+    tokio::time::timeout(Duration::from_secs(10), connection.next_push()).await.expect("a push in time").unwrap()
+}
+
+async fn item(connection: &mut Connection) -> Push {
+    match pushed(connection).await {
+        Pushed::Item(push) => push,
+        ended => panic!("{ended:?}"),
+    }
 }
 
 #[tokio::test]
@@ -119,7 +133,7 @@ async fn a_subscription_first_gets_what_is_stored_after_its_cursor_and_then_what
     // From seq 1: items 2 and 3 are stored, and come right after the answer.
     reader.request(RequestType::Subscribe, &Subscribe { queue_id, after_seq: 1 }, Some(&key)).await.unwrap();
     for (seq, n) in [(2, 2), (3, 3)] {
-        let push = tokio::time::timeout(Duration::from_secs(10), reader.next_push()).await.unwrap().unwrap();
+        let push = item(&mut reader).await;
         assert_eq!((push.queue_id, push.item.seq, push.item.envelope.as_slice()), (queue_id, seq, &envelope(n)[..]));
     }
     // Then what is stored later, in order and once.
@@ -128,7 +142,90 @@ async fn a_subscription_first_gets_what_is_stored_after_its_cursor_and_then_what
         writer.request(RequestType::Publish, &publish, Some(&key)).await.unwrap();
     }
     for seq in [4, 5] {
-        let push = tokio::time::timeout(Duration::from_secs(10), reader.next_push()).await.unwrap().unwrap();
-        assert_eq!(push.item.seq, seq);
+        assert_eq!(item(&mut reader).await.item.seq, seq);
     }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_removal_ends_the_removed_members_subscription_and_the_rest_subscribe_again() {
+    let (first, second) = (server().await, server().await);
+    let ((_a, mut alice), (_b, mut bob), (_c, mut carol)) = (device(1), device(2), device(3));
+    let (mut ac, mut bc, mut cc) = (
+        Connection::connect(&second).await.unwrap(),
+        Connection::connect(&first).await.unwrap(),
+        Connection::connect(&first).await.unwrap(),
+    );
+    let (a, c) = ([1; 16], [3; 16]);
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let mailbox = bob.create_mailbox(&mut bc).await.unwrap();
+    alice.add(&mut ac, &group, &bob.key_package(mailbox).unwrap()).await.unwrap();
+    let bobs = bob.join(&mut bc, mailbox).await.unwrap().pop().unwrap();
+    let mailbox = carol.create_mailbox(&mut cc).await.unwrap();
+    alice.add(&mut ac, &group, &carol.key_package(mailbox).unwrap()).await.unwrap();
+    let carols = carol.join(&mut cc, mailbox).await.unwrap().pop().unwrap();
+    bob.subscribe(&mut bc, &bobs).await.unwrap();
+    carol.subscribe(&mut cc, &carols).await.unwrap();
+
+    alice.remove(&mut ac, &group, c, None).await.unwrap();
+    alice.send(&mut ac, &group, b"sin carol").await.unwrap();
+
+    // Bob gets the commit, and reading it brings what came after. Then his subscription is the new key's: what
+    // is sent later is still pushed to him.
+    assert_eq!(next(&mut bob, &mut bc).await.unwrap(), (bobs.clone(), vec![from(a, b"sin carol")]));
+    for later in [&b"y otra"[..], b"y una mas"] {
+        alice.send(&mut ac, &group, later).await.unwrap();
+        assert_eq!(next(&mut bob, &mut bc).await.unwrap(), (bobs.clone(), vec![from(a, later)]));
+    }
+
+    // Carol's connection stays open: she learns she is out, and not one envelope more arrives.
+    assert!(matches!(next(&mut carol, &mut cc).await, Err(Error::Removed)));
+    loop {
+        match tokio::time::timeout(Duration::from_millis(800), cc.next_push()).await {
+            Err(_) => break,
+            Ok(Ok(Pushed::Ended(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The key the queue had still passes requests for a while: not so a subscription, which ends with what that key
+/// reads.
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_replaced_key_gets_what_it_reads_and_then_the_subscription_ends() {
+    let url = server().await;
+    let (mut writer, mut reader) = (Connection::connect(&url).await.unwrap(), Connection::connect(&url).await.unwrap());
+    let (old, new) = (SigningKey::from_bytes(&rand::random()), SigningKey::from_bytes(&rand::random()));
+    let public = |key: &SigningKey| VLBytes::new(key.verifying_key().to_bytes().to_vec());
+    let queue_id: [u8; 16] = rand::random();
+    let create = CreateQueue { token: VLBytes::new(Vec::new()), queue_id, auth_public_key: public(&old) };
+    writer.request(RequestType::CreateQueue, &create, None).await.unwrap();
+    let publish = Publish {
+        queue_id,
+        envelope: VLBytes::new([&[0u8, 1][..], &(0..254).map(|i: u8| i.wrapping_mul(13)).collect::<Vec<_>>()].concat()),
+        expires_in: 0,
+    };
+    writer.request(RequestType::Publish, &publish, Some(&old)).await.unwrap();
+    let tbs = RotateQueueKeyTbs { queue_id, new_auth_public_key: public(&new) };
+    let signature = sign_with_label(&old, "queue key rotation", &tbs.tls_serialize_detached().unwrap());
+    let rotate = RotateQueueKey { tbs, rotation_signature: VLBytes::new(signature) };
+    writer.request(RequestType::RotateQueueKey, &rotate, Some(&old)).await.unwrap();
+    writer.request(RequestType::Publish, &publish, Some(&new)).await.unwrap();
+
+    // In its grace period: the subscription is taken, and gets only what came before.
+    reader.request(RequestType::Subscribe, &Subscribe { queue_id, after_seq: 0 }, Some(&old)).await.unwrap();
+    assert_eq!(item(&mut reader).await.item.seq, 1);
+    assert!(matches!(pushed(&mut reader).await, Pushed::Ended(id) if id == queue_id));
+    writer.request(RequestType::Publish, &publish, Some(&new)).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(800), reader.next_push()).await.is_err());
+
+    // A rotation ends a subscription right away, without anything new being stored.
+    reader.request(RequestType::Subscribe, &Subscribe { queue_id, after_seq: 3 }, Some(&new)).await.unwrap();
+    let third = SigningKey::from_bytes(&rand::random());
+    let tbs = RotateQueueKeyTbs { queue_id, new_auth_public_key: public(&third) };
+    let signature = sign_with_label(&new, "queue key rotation", &tbs.tls_serialize_detached().unwrap());
+    let rotate = RotateQueueKey { tbs, rotation_signature: VLBytes::new(signature) };
+    writer.request(RequestType::RotateQueueKey, &rotate, Some(&new)).await.unwrap();
+    assert!(matches!(pushed(&mut reader).await, Pushed::Ended(id) if id == queue_id));
 }

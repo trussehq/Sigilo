@@ -15,8 +15,8 @@ pub struct Connection {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     nonce: [u8; 32],
     last_request_id: u64,
-    /// Items the server pushed while this side was waiting for the answer to something else.
-    pushed: VecDeque<Push>,
+    /// What the server pushed while this side was waiting for the answer to something else.
+    pushed: VecDeque<Pushed>,
 }
 
 impl Connection {
@@ -70,10 +70,14 @@ impl Connection {
             status => Err(Error::Server(status)),
         }
     }
-    /// The next item the server pushes for a queue this connection subscribed to (spec/05 §5.4): one that
+    pub(crate) fn forget_ended(&mut self, queue_id: [u8; 16]) {
+        self.pushed.retain(|pushed| !matches!(pushed, Pushed::Ended(id) if *id == queue_id));
+    }
+
+    /// The next thing the server pushes for a queue this connection subscribed to (spec/05 §5.4): one that
     /// came earlier while waiting for an answer, or the next one to arrive. It's the only thing to read
     /// while idle, so it works in a `select!` with whatever else the application waits for.
-    pub async fn next_push(&mut self) -> Result<Push, Error> {
+    pub async fn next_push(&mut self) -> Result<Pushed, Error> {
         if let Some(push) = self.pushed.pop_front() {
             return Ok(push);
         }
@@ -85,8 +89,22 @@ impl Connection {
     }
 }
 
-fn push_of(response: &Response) -> Result<Push, Error> {
-    Push::tls_deserialize_exact(response.body.as_slice()).map_err(Error::transport)
+/// What the server sends on its own.
+#[derive(Debug)]
+pub enum Pushed {
+    Item(Push),
+    /// The key this connection subscribed to the queue with was replaced: nothing more comes until it subscribes
+    /// with the new one.
+    Ended([u8; 16]),
+}
+
+fn push_of(response: &Response) -> Result<Pushed, Error> {
+    let body = response.body.as_slice();
+    match response.status {
+        Status::Ok => Push::tls_deserialize_exact(body).map(Pushed::Item).map_err(Error::transport),
+        Status::BadSignature => body.try_into().map(Pushed::Ended).map_err(Error::transport),
+        status => Err(Error::Server(status)),
+    }
 }
 
 async fn receive(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Result<Vec<u8>, Error> {

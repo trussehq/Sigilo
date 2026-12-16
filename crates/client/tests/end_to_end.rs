@@ -324,16 +324,21 @@ async fn a_rotation_nobody_registered_is_registered_by_whoever_reads_it_behind()
     let (url, pool) = server().await;
     let ((_pa, mut ac, mut alice, group), (_pb, mut bc, mut bob, bobs), queue, [first, second, third]) =
         two_leave_while_bob_is_off(&url, &pool).await;
-    // As if the second rotation had never reached the server, with the first one still in its grace period.
-    sqlx::query(
-        "UPDATE queues SET auth_key = $2, prev_auth_key = $3, prev_valid_until = 9000000000 WHERE queue_id = $1",
-    )
-    .bind(&queue)
-    .bind(&second)
-    .bind(&first)
-    .execute(&pool)
-    .await
-    .unwrap();
+    // As if the second rotation had never reached the server, and the first one only after both removals: the
+    // first key reads past both commits in one go.
+    sqlx::query("UPDATE queues SET auth_key = $2, prev_auth_key = $3 WHERE queue_id = $1")
+        .bind(&queue)
+        .bind(&second)
+        .bind(&first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE old_queue_keys SET upto_seq = 1000 WHERE queue_id = $1 AND auth_key = $2")
+        .bind(&queue)
+        .bind(&first)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     bob.receive(&mut bc, &bobs).await.unwrap();
     let registered: Vec<u8> = sqlx::query_scalar("SELECT auth_key FROM queues WHERE queue_id = $1")

@@ -68,7 +68,7 @@ const EPHEMERAL: u8 = 2;
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn an_ephemeral_envelope_goes_in_a_few_seconds_and_nobody_is_told_their_cursor_expired() {
-    let s = services_with(limits(1), Some(Duration::from_millis(200))).await;
+    let s = services_with(limits(2), Some(Duration::from_millis(200))).await;
     let mut c = Connection::connect(&s.delivery).await.unwrap();
     let q = queue(&mut c).await;
     publish(&mut c, &q, EPHEMERAL, 1, 0).await.unwrap();

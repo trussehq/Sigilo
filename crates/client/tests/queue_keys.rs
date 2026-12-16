@@ -83,6 +83,9 @@ async fn a_replaced_key_reads_what_came_before_it_and_does_nothing_else() {
     // change the key, which would take the queue from the members.
     refused(rotate(&mut c, id, &first, &third).await);
     rotate(&mut c, id, &first, &second).await.unwrap();
+    // It reads nothing that came after it was replaced, not even in those minutes.
+    assert_eq!(fetch(&mut c, id, &first, 0).await.unwrap(), [1]);
+    refused(fetch(&mut c, id, &first, 1).await);
     end_grace(&pool, id).await;
 
     assert_eq!(fetch(&mut c, id, &first, 0).await.unwrap(), [1]);

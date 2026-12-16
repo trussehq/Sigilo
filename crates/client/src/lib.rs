@@ -21,7 +21,7 @@ pub use backup::{
     add_box_writer, delete_box, delete_box_entries_of, new_recovery_key, read_box, recovery_access, remove_box_writer,
     BoxItem, BoxRestored, SkippedGroup,
 };
-pub use connection::Connection;
+pub use connection::{Connection, Pushed};
 pub use directory::{Contact, Directory, HostRemoval, Listed};
 use ed25519_dalek::SigningKey;
 pub use issuer::{Issuer, IssuerKeyInfo};
@@ -868,24 +868,37 @@ impl Device {
         let row = self.group_row(group)?;
         let request = frames::Subscribe { queue_id: row.queue.queue_id, after_seq: row.cursor };
         connection.request(RequestType::Unsubscribe, &request, Some(&self.auth(&row))).await?;
+        // A notice that the subscription ended, still unread, must not bring it back.
+        connection.forget_ended(row.queue.queue_id);
         Ok(())
     }
 
     /// Waits for the next item the delivery service pushes and applies it, as [`Device::receive`] would:
     /// returns the group it belongs to and the messages it brought (a commit brings none). Where a push
-    /// doesn't follow the last one this device has, it reads the queue instead. Nothing else can use the
-    /// connection while this waits, so an application that also sends puts it in a `select!`.
+    /// doesn't follow the last one this device has, it reads the queue instead. When the queue's key changes,
+    /// it subscribes again with the new one. Nothing else can use the connection while this waits, so an
+    /// application that also sends puts it in a `select!`.
     pub async fn next_event(&mut self, connection: &mut Connection) -> Result<(GroupId, Vec<Received>), Error> {
         loop {
-            let push = connection.next_push().await?;
+            let pushed = connection.next_push().await?;
+            let queue_id = match &pushed {
+                Pushed::Item(push) => push.queue_id,
+                Pushed::Ended(queue_id) => *queue_id,
+            };
             // A push for a queue this device doesn't have, or has left: nothing to do.
             let group: Option<Vec<u8>> = self
                 .db
-                .query_row("SELECT group_id FROM groups WHERE queue_id = ? AND active", [&push.queue_id[..]], |r| {
-                    r.get(0)
-                })
+                .query_row("SELECT group_id FROM groups WHERE queue_id = ? AND active", [&queue_id[..]], |r| r.get(0))
                 .optional()?;
             let Some(group) = group else { continue };
+            let Pushed::Item(push) = pushed else {
+                // Reads up to the new key and subscribes with it; a removed device finds that out here.
+                let received = self.subscribe(connection, &group).await?;
+                if received.is_empty() {
+                    continue;
+                }
+                return Ok((group, received));
+            };
             let row = self.group_row(&group)?;
             let item = &push.item;
             let received = if item.seq <= row.cursor {

@@ -49,7 +49,6 @@ What the code does today against the specification, and what it leaves for later
 
 **Delivery service**
 - Read and subscription limits are per instance, so they grow with the number of instances.
-- A subscription made before a rotation goes on being pushed to until the connection closes (05 §5.11).
 - An upload that is still running two days after its attachment or entry was deleted stays in the storage (05 §5.8); a lifecycle rule covers attachments, nothing covers backup entries.
 
 **Tokens (07)**

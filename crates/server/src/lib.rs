@@ -286,14 +286,15 @@ impl Subscribers {
     }
 }
 
-/// A connection's subscriptions, and the last sequence number it was sent from each. When it goes, so do they.
+/// A connection's subscriptions: the last sequence number it was sent from each, and the key it subscribed with.
+/// When it goes, so do they.
 struct Held {
-    last: HashMap<[u8; 16], u64>,
+    last: HashMap<[u8; 16], (u64, Vec<u8>)>,
     counts: Arc<Subscribers>,
 }
 
 impl std::ops::Deref for Held {
-    type Target = HashMap<[u8; 16], u64>;
+    type Target = HashMap<[u8; 16], (u64, Vec<u8>)>;
     fn deref(&self) -> &Self::Target {
         &self.last
     }
@@ -600,7 +601,7 @@ async fn subscription(
 ) -> Result<Option<[u8; 16]>, Status> {
     let pool = &shared.pool;
     let request: Subscribe = parse(frame)?;
-    authorize(pool, Owner::Queue, &request.queue_id, nonce, frame).await?;
+    let key = authorize(pool, Owner::Queue, &request.queue_id, nonce, frame).await?;
     if frame.request_type == RequestType::Unsubscribe {
         if subscriptions.last.remove(&request.queue_id).is_some() {
             subscriptions.counts.remove(&request.queue_id);
@@ -618,23 +619,29 @@ async fn subscription(
     {
         return Err(Status::QuotaExceeded);
     }
-    subscriptions.last.insert(request.queue_id, request.after_seq);
+    subscriptions.last.insert(request.queue_id, (request.after_seq, key));
     Ok(Some(request.queue_id))
 }
 
-/// Sends a subscriber what was stored in `queue` since the last thing it was sent, as pushes. A read that
-/// fails sends nothing: the next wake-up reads again from the same place.
+/// Sends a subscriber what was stored in `queue` since the last thing it was sent, as pushes. Once the key it
+/// subscribed with has been replaced, it gets what that key still reads and the subscription ends (spec/05 §5.4).
+/// A read that fails sends nothing: the next wake-up reads again from the same place.
 async fn push_new(socket: &mut WebSocket, pool: &PgPool, subscriptions: &mut Held, queue: [u8; 16]) -> Result<(), ()> {
     loop {
-        let Some(&last) = subscriptions.get(&queue) else { return Ok(()) };
+        let Some((last, key)) = subscriptions.get(&queue).cloned() else { return Ok(()) };
+        // One statement: nothing stored after a rotation is read for the key it replaced.
         let rows: Vec<(i64, i64, Vec<u8>)> = match sqlx::query_as(
             "SELECT seq, received_at, envelope FROM queue_items \
-             WHERE queue_id = $1 AND seq > $2 AND expires_at > $3 ORDER BY seq LIMIT $4",
+             WHERE queue_id = $1 AND seq > $2 AND expires_at > $3 \
+               AND (EXISTS (SELECT 1 FROM queues WHERE queue_id = $1 AND auth_key = $5) \
+                    OR seq <= (SELECT upto_seq FROM old_queue_keys WHERE queue_id = $1 AND auth_key = $5)) \
+             ORDER BY seq LIMIT $4",
         )
         .bind(&queue[..])
         .bind(last as i64)
         .bind(now() as i64)
         .bind(i64::from(MAX_ITEMS))
+        .bind(&key)
         .fetch_all(pool)
         .await
         {
@@ -645,16 +652,45 @@ async fn push_new(socket: &mut WebSocket, pool: &PgPool, subscriptions: &mut Hel
             }
         };
         if rows.is_empty() {
-            return Ok(());
+            return match read_limit(pool, &queue, &key).await {
+                Ok(Some(_)) => end_subscription(socket, subscriptions, queue).await,
+                _ => Ok(()),
+            };
         }
         for (seq, received_at, envelope) in rows {
             let item = Item { seq: seq as u64, received_at: received_at as u64, envelope: VLBytes::new(envelope) };
             let body = Push { queue_id: queue, item }.tls_serialize_detached().map_err(drop)?;
             // request_id 0 marks what the server sends on its own.
             send(socket, &Response { request_id: 0, status: Status::Ok, body: VLBytes::new(body) }).await?;
-            subscriptions.insert(queue, seq as u64);
+            subscriptions.insert(queue, (seq as u64, key.clone()));
         }
     }
+}
+
+/// Tells the subscriber that there will be no more pushes for `queue`: it has to subscribe with the new key.
+async fn end_subscription(socket: &mut WebSocket, held: &mut Held, queue: [u8; 16]) -> Result<(), ()> {
+    if held.last.remove(&queue).is_some() {
+        held.counts.remove(&queue);
+    }
+    // request_id 0 marks what the server sends on its own; a status other than ok, that it isn't an item.
+    let ended = Response { request_id: 0, status: Status::BadSignature, body: VLBytes::new(queue.to_vec()) };
+    send(socket, &ended).await
+}
+
+/// What `key` reads of a queue: all of it if it's the current one, and if not up to where it was replaced.
+async fn read_limit(pool: &PgPool, queue_id: &[u8], key: &[u8]) -> Result<Option<u64>, Status> {
+    let upto: Option<i64> = sqlx::query_scalar(
+        "SELECT CASE WHEN q.auth_key <> $2 THEN COALESCE(o.upto_seq, 0) END FROM queues q \
+         LEFT JOIN old_queue_keys o ON o.queue_id = q.queue_id AND o.auth_key = $2 AND o.valid_until > $3 \
+         WHERE q.queue_id = $1",
+    )
+    .bind(queue_id)
+    .bind(key)
+    .bind(now() as i64)
+    .fetch_one(pool)
+    .await
+    .map_err(database)?;
+    Ok(upto.map(|seq| seq as u64))
 }
 
 async fn send(socket: &mut WebSocket, value: &impl Serialize) -> Result<(), ()> {
@@ -722,11 +758,10 @@ fn signed_bytes(nonce: &[u8; 32], frame: &ClientFrame) -> Result<Vec<u8>, Status
     .map_err(|_| Status::Malformed)
 }
 
-/// A `Fetch` signed with a key the queue had before (spec/05 §5.6). Returns the last sequence number that key
-/// reads.
-async fn authorize_old_key(pool: &PgPool, id: &[u8], nonce: &[u8; 32], frame: &ClientFrame) -> Result<u64, Status> {
-    let keys: Vec<(Vec<u8>, i64)> =
-        sqlx::query_as("SELECT auth_key, upto_seq FROM old_queue_keys WHERE queue_id = $1 AND valid_until > $2")
+/// A `Fetch` signed with a key the queue had before (spec/05 §5.6). Returns that key.
+async fn authorize_old_key(pool: &PgPool, id: &[u8], nonce: &[u8; 32], frame: &ClientFrame) -> Result<Vec<u8>, Status> {
+    let keys: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT auth_key FROM old_queue_keys WHERE queue_id = $1 AND valid_until > $2")
             .bind(id)
             .bind(now() as i64)
             .fetch_all(pool)
@@ -734,8 +769,7 @@ async fn authorize_old_key(pool: &PgPool, id: &[u8], nonce: &[u8; 32], frame: &C
             .map_err(database)?;
     let tbs = signed_bytes(nonce, frame)?;
     keys.into_iter()
-        .find(|(key, _)| verify_with_label(key, "request", &tbs, frame.signature.as_slice()))
-        .map(|(_, upto)| upto as u64)
+        .find(|key| verify_with_label(key, "request", &tbs, frame.signature.as_slice()))
         .ok_or(Status::BadSignature)
 }
 
@@ -775,6 +809,12 @@ async fn rotate(pool: &PgPool, signer: &[u8], request: &RotateQueueKey) -> Resul
     if done != Some(true) {
         return Err(Status::BadSignature);
     }
+    // Subscriptions made with the replaced key end now, on every instance.
+    sqlx::query("SELECT pg_notify('sigilo_queue', encode($1, 'hex'))")
+        .bind(queue_id)
+        .execute(pool)
+        .await
+        .map_err(database)?;
     sqlx::query(
         "DELETE FROM old_queue_keys WHERE queue_id = $1 AND auth_key IN \
          (SELECT auth_key FROM old_queue_keys WHERE queue_id = $1 ORDER BY upto_seq DESC, valid_until DESC OFFSET $2)",
@@ -1056,14 +1096,14 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
         }
         RequestType::Fetch => {
             let r: Fetch = parse(frame)?;
-            // An old key has an allowance of its own: a removed member can't use up the members' reads.
-            let (reads, upto) = match authorize(pool, Owner::Queue, &r.id, nonce, frame).await {
-                Ok(_) => (&shared.reads.queues, None),
-                Err(Status::BadSignature) => {
-                    (&shared.reads.old_keys, Some(authorize_old_key(pool, &r.id, nonce, frame).await?))
-                }
-                Err(status) => return Err(status),
+            let signer = match authorize(pool, Owner::Queue, &r.id, nonce, frame).await {
+                Err(Status::BadSignature) => authorize_old_key(pool, &r.id, nonce, frame).await?,
+                other => other?,
             };
+            // A replaced key, in its grace period or not, reads nothing that came after it, and has an allowance
+            // of its own: a removed member can't use up the members' reads.
+            let upto = read_limit(pool, &r.id, &signer).await?;
+            let reads = if upto.is_some() { &shared.reads.old_keys } else { &shared.reads.queues };
             if !reads.take(&r.id, now(), 60, shared.limits.queue_reads_per_minute) {
                 return Err(Status::RateLimited);
             }
