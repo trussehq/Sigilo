@@ -37,6 +37,7 @@ enum {
   create_attachment(13), knock(14),
   create_box(15), add_box_writer(16), remove_box_writer(17), put_box_entry(18),
   delete_box_entry(19), list_box(20), get_box_entry(21), delete_box(22),
+  get_attachment(23),
   (255)
 } RequestType;
 
@@ -194,11 +195,20 @@ struct {
   uint32 expires_in;
 } CreateAttachment;
 // response: opaque upload_url<V>; opaque download_url<V>;   both pre-signed for the object storage
+
+struct {
+  opaque attachment_id[16];
+} GetAttachment;                            // not signed, no token
+// response: opaque download_url<V>;
 ```
 
 `size` is a power of two from 2^10 to 2^30 (`malformed` otherwise). `expires_in` is capped at 30 days and 0 means 30 days. The delivery service records the ID and when it expires, and hands out the two URLs; it never sees the content. The token is spent in the same transaction that records the ID, and a taken ID is `id_taken`. The object storage is the operator's: a service started without one answers `not_found`. Backup boxes (09, section 9.5) keep their entries in the same storage. The delivery service makes up the name of every object (`attachments/` and the attachment ID, or `boxes/` and a hash of the box ID and the entry ID), so that the storage's own logs don't carry either ID.
 
+The upload URL takes exactly `size` bytes: the length is part of what is signed, so no one stores more than was declared and counted. URLs stop working after a while (an hour in the reference server, never past the attachment's expiry), so the message carries the `attachment_id`, not a URL, and a reader asks for one with `GetAttachment`. Knowing the ID is what gives the right to read: the request takes no signature and no token. It answers `not_found` for an attachment that doesn't exist or has expired, and is limited per attachment (section 5.9). The delivery service learns that the connection asking knows the ID, so a client SHOULD ask on a connection that isn't subscribed to queues.
+
 The content is encrypted by the client with a fresh key sent inside the group's message, and padded to a power of two. The format of that encryption is outside v0.
+
+**Deleting.** When an attachment expires, and when a backup entry or box is deleted, the delivery service deletes the object, and deletes it again two days later: an upload URL handed out before can still write it in between, and a deletion can fail. Until that last deletion the object's name stays on a list, with that day and nothing else, and the ID can't be used again (`id_taken`). An upload that takes longer than that to finish would stay; the operator SHOULD also have the storage expire what is under `attachments/` after more than 30 days.
 
 ## 5.9 Errors and limits
 
@@ -230,6 +240,7 @@ struct {
   | `Knock` per day (24) | a queue | none: dropped, answers `ok` |
   | `Fetch` and `Subscribe` per minute, all readers together (1200) | a queue | `rate_limited` |
   | `FetchMailbox` per minute (600) | a mailbox | `rate_limited` |
+  | `GetAttachment` per minute (600) | an attachment | `rate_limited` |
   | subscribers at once (2000) | a queue | `quota_exceeded` |
   | padded bytes stored (1 GiB) and an entry's size (32 MiB) | a box | `quota_exceeded`, `malformed` |
   | writer keys at once (64) | a box | `quota_exceeded` |

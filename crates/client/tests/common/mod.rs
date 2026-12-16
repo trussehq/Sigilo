@@ -94,13 +94,22 @@ pub async fn services() -> Services {
 
 /// The services, with the delivery service's limits and the time between its retention sweeps set.
 pub async fn services_with(limits: sigilo_server::Limits, sweep_every: Option<std::time::Duration>) -> Services {
+    services_on(None, limits, sweep_every).await
+}
+
+/// The services, with the delivery service on `objects` instead of the storage in memory, if given.
+pub async fn services_on(
+    objects: Option<std::sync::Arc<dyn sigilo_server::ObjectStore>>,
+    limits: sigilo_server::Limits,
+    sweep_every: Option<std::time::Duration>,
+) -> Services {
     let _starting = STARTING.lock().await;
     let database = std::env::var("SIGILO_TEST_DATABASE_URL").expect("SIGILO_TEST_DATABASE_URL");
     let pool = PgPool::connect(&database).await.unwrap();
     let host = Host::new();
     let store = FakeStore::start().await;
     let options = sigilo_server::Options {
-        objects: Some(std::sync::Arc::new(store.clone())),
+        objects: Some(objects.unwrap_or_else(|| std::sync::Arc::new(store.clone()))),
         limits,
         sweep_every,
         ..Default::default()
@@ -305,6 +314,8 @@ pub async fn start_mirror(issuer_url: &str) -> String {
 pub struct FakeStore {
     base: String,
     pub objects: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    /// Set it and deleting fails, as when the storage is down.
+    pub failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeStore {
@@ -335,7 +346,7 @@ impl FakeStore {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/o/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Self { base, objects }
+        Self { base, objects, failing: Default::default() }
     }
 
     pub fn count(&self, prefix: &str) -> usize {
@@ -359,6 +370,9 @@ impl sigilo_server::ObjectStore for FakeStore {
         object: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), sigilo_server::StoreError>> + Send + 'a>> {
         Box::pin(async move {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(sigilo_server::StoreError);
+            }
             self.objects.lock().unwrap().remove(object);
             Ok(())
         })

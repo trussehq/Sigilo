@@ -8,7 +8,7 @@
 //!   `SIGILO_LIMIT_QUEUE_BYTES` (256 MiB), `SIGILO_LIMIT_KNOCKS_PER_DAY` (24),
 //!   `SIGILO_LIMIT_WELCOMES_PER_HOUR` (120), `SIGILO_LIMIT_MAILBOX_BYTES` (64 MiB),
 //!   `SIGILO_LIMIT_QUEUE_READS_PER_MINUTE` (1200), `SIGILO_LIMIT_MAILBOX_READS_PER_MINUTE` (600),
-//!   `SIGILO_LIMIT_QUEUE_SUBSCRIBERS` (2000);
+//!   `SIGILO_LIMIT_ATTACHMENT_READS_PER_MINUTE` (600), `SIGILO_LIMIT_QUEUE_SUBSCRIBERS` (2000);
 //! - the backup boxes (spec/09): `SIGILO_LIMIT_BOX_BYTES` (1 GiB), `SIGILO_LIMIT_BOX_ENTRY_BYTES` (32 MiB),
 //!   `SIGILO_LIMIT_BOX_WRITERS` (64), `SIGILO_LIMIT_BOX_REQUESTS_PER_MINUTE` (600),
 //!   `SIGILO_BOX_IDLE_EXPIRY_DAYS` (365);
@@ -16,11 +16,16 @@
 //!   `SIGILO_EPHEMERAL_TTL_SECONDS` (60);
 //! - `SIGILO_DEV_NO_TOKENS=1` instead of the three above: nothing costs a token. For development only.
 //!
-//! `CreateAttachment` and the backup box answer `not_found` until an object storage is plugged in (`app_with`).
+//! Attachments and the backup box need an S3-compatible object storage; without one they answer `not_found`.
+//! - `SIGILO_S3_ENDPOINT`: the address clients reach it at; with it, `SIGILO_S3_BUCKET`, `SIGILO_S3_ACCESS_KEY`
+//!   and `SIGILO_S3_SECRET_KEY`, and optionally `SIGILO_S3_REGION` (`us-east-1`);
+//! - `SIGILO_S3_INTERNAL_ENDPOINT`: the address this program reaches it at, if that is another one.
 
 use std::{sync::Arc, time::Duration};
 
-use sigilo_server::{app_with, fetch_token_keys, keep_token_keys_fresh, Options, TokenPolicy};
+use sigilo_server::{
+    app_with, fetch_token_keys, keep_token_keys_fresh, ObjectStore, Options, S3Config, S3Store, TokenPolicy,
+};
 use sqlx::postgres::PgPoolOptions;
 
 type Failure = Box<dyn std::error::Error>;
@@ -31,6 +36,23 @@ fn env(name: &str) -> Result<String, Failure> {
 
 fn number(name: &str, default: u64) -> Result<u64, Failure> {
     std::env::var(name).map_or(Ok(default), |v| v.parse().map_err(|_| format!("{name} isn't a number").into()))
+}
+
+/// A setting that may be left out, or set to nothing.
+fn optional(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn object_store() -> Result<Option<Arc<dyn ObjectStore>>, Failure> {
+    let Some(endpoint) = optional("SIGILO_S3_ENDPOINT") else { return Ok(None) };
+    Ok(Some(Arc::new(S3Store::new(S3Config {
+        endpoint,
+        internal_endpoint: optional("SIGILO_S3_INTERNAL_ENDPOINT"),
+        bucket: env("SIGILO_S3_BUCKET")?,
+        region: optional("SIGILO_S3_REGION").unwrap_or_else(|| "us-east-1".into()),
+        access_key: env("SIGILO_S3_ACCESS_KEY")?,
+        secret_key: env("SIGILO_S3_SECRET_KEY")?,
+    })?)))
 }
 
 #[tokio::main]
@@ -58,6 +80,7 @@ async fn main() -> Result<(), Failure> {
         mailbox_bytes: number("SIGILO_LIMIT_MAILBOX_BYTES", 64 << 20)?,
         queue_reads_per_minute: number("SIGILO_LIMIT_QUEUE_READS_PER_MINUTE", 1200)?.try_into()?,
         mailbox_reads_per_minute: number("SIGILO_LIMIT_MAILBOX_READS_PER_MINUTE", 600)?.try_into()?,
+        attachment_reads_per_minute: number("SIGILO_LIMIT_ATTACHMENT_READS_PER_MINUTE", 600)?.try_into()?,
         queue_subscribers: number("SIGILO_LIMIT_QUEUE_SUBSCRIBERS", 2000)?.try_into()?,
         box_bytes: number("SIGILO_LIMIT_BOX_BYTES", 1 << 30)?,
         box_entry_max: number("SIGILO_LIMIT_BOX_ENTRY_BYTES", 32 << 20)?,
@@ -67,7 +90,8 @@ async fn main() -> Result<(), Failure> {
         queue_ephemeral_per_minute: number("SIGILO_LIMIT_QUEUE_EPHEMERAL_PER_MINUTE", 120)?.try_into()?,
         ephemeral_ttl: number("SIGILO_EPHEMERAL_TTL_SECONDS", 60)?,
     };
-    let router = app_with(pool, Options { tokens: policy, limits, ..Options::default() }).await?;
+    let options = Options { tokens: policy, objects: object_store()?, limits, ..Options::default() };
+    let router = app_with(pool, options).await?;
     let listen = std::env::var("SIGILO_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     // Plain WebSocket: TLS 1.3 is terminated in front of it (spec/05 §5.2).
     axum::serve(tokio::net::TcpListener::bind(&listen).await?, router).await?;

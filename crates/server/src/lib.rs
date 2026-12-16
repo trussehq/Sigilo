@@ -4,6 +4,9 @@
 //! every output (spec/05 §5.10).
 
 mod boxes;
+mod s3;
+
+pub use s3::{S3Config, S3Store};
 
 use std::{
     collections::HashMap,
@@ -137,11 +140,10 @@ pub fn keep_token_keys_fresh(policy: Arc<TokenPolicy>, pool: PgPool, url: String
 /// Where attachments and backup entries live (spec/05 §5.8, spec/09 §9.5): the object storage the operator
 /// runs. The delivery service only hands out pre-signed URLs and deletes objects, and never sees a content.
 /// An `object` is a name the delivery service makes up; it says nothing about whose it is.
-///
-/// shortcut: there is no implementation for a real S3-compatible store yet, only what the tests use.
 pub trait ObjectStore: Send + Sync {
-    /// The upload and the download URL of an object of `size` bytes that is kept for `lifetime` seconds (0:
-    /// until it is deleted). The URLs are short-lived: the storage's own choice.
+    /// The upload and the download URL of an object of `size` bytes that is kept for `lifetime` seconds more (0:
+    /// until it is deleted). The URLs are short-lived, never outlive the object, and the upload takes exactly
+    /// `size` bytes.
     fn urls(&self, object: &str, size: u64, lifetime: u32) -> Result<Links, StoreError>;
 
     /// Deletes an object. One that isn't there is not an error.
@@ -180,6 +182,8 @@ pub struct Limits {
     pub queue_reads_per_minute: u32,
     /// The same for a mailbox, which one device reads.
     pub mailbox_reads_per_minute: u32,
+    /// `GetAttachment` per minute for one attachment, counted by each instance.
+    pub attachment_reads_per_minute: u32,
     /// Connections subscribed to one queue at once, on each instance.
     pub queue_subscribers: u32,
     /// Bytes stored in one backup box (spec/09 §9.4), padded.
@@ -208,6 +212,7 @@ impl Default for Limits {
             mailbox_bytes: 64 << 20,
             queue_reads_per_minute: 1200,
             mailbox_reads_per_minute: 600,
+            attachment_reads_per_minute: 600,
             queue_subscribers: 2000,
             box_bytes: 1 << 30,
             box_entry_max: 32 << 20,
@@ -308,6 +313,74 @@ impl Drop for Held {
 /// How long a knock waits in a queue. Short, so that knocks can't pile up (spec/05 §5.4).
 const KNOCK_RETENTION: u64 = 7 * 86_400;
 
+fn attachment_object(id: &[u8; 16]) -> String {
+    format!("attachments/{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// When to delete a dead object for the last time: two days from today. By then no upload URL works, so nothing
+/// can write it again. A day, not a moment, so the list says little about when something was deleted.
+fn last_deletion_day() -> i64 {
+    (now() - now() % 86_400 + 2 * 86_400) as i64
+}
+
+/// Whether the object of something deleted is still waiting for its last deletion. Its name can't be used again
+/// until then, or that deletion would take the new content with it.
+async fn is_dead(connection: &mut sqlx::PgConnection, object: &str) -> Result<bool, Status> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM dead_objects WHERE object = $1)")
+        .bind(object)
+        .fetch_one(connection)
+        .await
+        .map_err(database)
+}
+
+/// Deletes objects that are already listed as dead, so their content doesn't wait for the sweep.
+async fn delete_now(store: &dyn ObjectStore, objects: &[String]) {
+    for object in objects {
+        if store.delete(object).await.is_err() {
+            // The sweep deletes it again anyway.
+            eprintln!("an object couldn't be deleted");
+            return;
+        }
+    }
+}
+
+/// The last deletion of every dead object whose day has come. One that fails stays listed and is tried again.
+async fn delete_dead(pool: &PgPool, store: &dyn ObjectStore) {
+    let due: Vec<String> = sqlx::query_scalar("SELECT object FROM dead_objects WHERE delete_after <= $1 LIMIT 10000")
+        .bind(now() as i64)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+    for object in due {
+        if store.delete(&object).await.is_err() {
+            eprintln!("an object couldn't be deleted");
+            return;
+        }
+        let forget = sqlx::query("DELETE FROM dead_objects WHERE object = $1").bind(&object);
+        if forget.execute(pool).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Forgets the attachments whose time is over and deletes their objects.
+async fn expire_attachments(pool: &PgPool, store: Option<&dyn ObjectStore>) {
+    let gone: Result<Vec<String>, _> = sqlx::query_scalar(
+        "WITH gone AS (DELETE FROM attachments WHERE expires_at <= $1 RETURNING attachment_id) \
+         INSERT INTO dead_objects SELECT 'attachments/' || encode(attachment_id, 'hex'), $2 FROM gone \
+         ON CONFLICT (object) DO UPDATE SET delete_after = EXCLUDED.delete_after RETURNING object",
+    )
+    .bind(now() as i64)
+    .bind(last_deletion_day())
+    .fetch_all(pool)
+    .await;
+    match (gone, store) {
+        (Ok(objects), Some(store)) => delete_now(store, &objects).await,
+        (Ok(_), None) => {}
+        (Err(_), _) => eprintln!("retention sweep failed"),
+    }
+}
+
 /// What a delivery service is started with.
 #[derive(Default)]
 pub struct Options {
@@ -372,14 +445,11 @@ pub async fn app_with(pool: PgPool, options: Options) -> Result<Router, sqlx::Er
             forgetting.queues.forget_idle(now(), 60);
             forgetting.mailboxes.forget_idle(now(), 60);
             forgetting.boxes.forget_idle(now(), 60);
+            forgetting.attachments.forget_idle(now(), 60);
             boxes::expire(&sweeper, sweeping_store.as_deref(), box_idle_expiry).await;
-            if sqlx::query("DELETE FROM attachments WHERE expires_at <= $1")
-                .bind(now() as i64)
-                .execute(&sweeper)
-                .await
-                .is_err()
-            {
-                eprintln!("retention sweep failed");
+            expire_attachments(&sweeper, sweeping_store.as_deref()).await;
+            if let Some(store) = &sweeping_store {
+                delete_dead(&sweeper, store.as_ref()).await;
             }
         }
     });
@@ -443,6 +513,7 @@ struct Reads {
     queues: Windows,
     mailboxes: Windows,
     boxes: Windows,
+    attachments: Windows,
 }
 
 async fn upgrade(ws: WebSocketUpgrade, State(shared): State<Shared>) -> HttpResponse {
@@ -988,8 +1059,7 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
                 t => t.min(ATTACHMENT_RETENTION),
             };
             let price = price(tokens, r.token.as_slice())?;
-            let object =
-                format!("attachments/{}", r.attachment_id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let object = attachment_object(&r.attachment_id);
             let links = store.urls(&object, r.size, ttl as u32).map_err(|StoreError| Status::Internal)?;
             let mut tx = pool.begin().await.map_err(database)?;
             spend(&mut tx, price).await?;
@@ -1000,7 +1070,7 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
                 .execute(&mut *tx)
                 .await
                 .map_err(database)?;
-            if made.rows_affected() != 1 {
+            if made.rows_affected() != 1 || is_dead(&mut tx, &object).await? {
                 return Err(Status::IdTaken);
             }
             tx.commit().await.map_err(database)?;
@@ -1010,6 +1080,30 @@ async fn handle(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) -> Resul
             }
             .tls_serialize_detached()
             .map_err(|_| Status::Internal)
+        }
+        // Not signed and free: knowing the ID is what gives the right to read (spec/05 §5.8).
+        RequestType::GetAttachment => {
+            let r: GetAttachment = parse(frame)?;
+            let store = shared.objects.as_deref().ok_or(Status::NotFound)?;
+            let at = now();
+            let found: Option<(i64, i64)> =
+                sqlx::query_as("SELECT size, expires_at FROM attachments WHERE attachment_id = $1 AND expires_at > $2")
+                    .bind(&r.attachment_id[..])
+                    .bind(at as i64)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(database)?;
+            let (size, expires_at) = found.ok_or(Status::NotFound)?;
+            if !shared.reads.attachments.take(&r.attachment_id, at, 60, shared.limits.attachment_reads_per_minute) {
+                return Err(Status::RateLimited);
+            }
+            let left = (expires_at as u64 - at) as u32;
+            let links = store
+                .urls(&attachment_object(&r.attachment_id), size as u64, left)
+                .map_err(|StoreError| Status::Internal)?;
+            AttachmentUrl { download_url: VLBytes::new(links.download.into_bytes()) }
+                .tls_serialize_detached()
+                .map_err(|_| Status::Internal)
         }
         RequestType::FetchMailbox => {
             let r: Fetch = parse(frame)?;

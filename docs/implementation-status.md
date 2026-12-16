@@ -14,7 +14,8 @@ What the code does today against the specification, and what it leaves for later
 | Own devices: approval, self group, identity key transfer, re-adding | 01 | |
 | Anonymous tokens, issuer, wallet | 07 | Privacy Pass type 0x0002 |
 | Policy webhook | 06, 07 | HMAC-signed |
-| Attachments (the pre-signed URLs) | 05 §5.8 | The content format is outside v0 |
+| Attachments: pre-signed URLs, asking for a new one, expiry | 05 §5.8 | The content format is outside v0 |
+| S3-compatible object storage | 05 §5.8 | Path-style buckets; tested against Garage |
 | Backup box: server, entries, restore, revocation of writers | 09 | |
 | Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
 | Leaving a group: the user's other devices out, a signed notice that stays good across epochs, the next member who speaks or adds commits it | 04 §4.9 | The app is told with a `Left` event and doesn't have to do anything |
@@ -26,7 +27,7 @@ What the code does today against the specification, and what it leaves for later
 **Not started**
 - Calls (08): no invitation, room name or media keys. The SDK doesn't expose the MLS exporter.
 - Disappearing messages: the policy has the field and nothing reads it.
-- Attachment content: the SDK gets the upload and download URLs, and the app encrypts the file.
+- Attachment content: the SDK gets the URLs; the app encrypts, uploads and downloads the file.
 - A way into an app: the Tauri plugin, and the Kotlin and Swift bindings (architecture §24).
 - Running it in production: there is no image of the programs and no example deployment.
 - Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).
@@ -45,9 +46,8 @@ What the code does today against the specification, and what it leaves for later
 - Check 3 ("never in the group") is as far as this client knows: the devices it has seen as leaves, and the revocations it has verified.
 
 **Delivery service**
-- A real S3-compatible `ObjectStore` with pre-signed URLs. Only the interface and the tests' store exist; the programs start without one, so attachments and boxes answer `not_found`. *shortcut*
 - Read and subscription limits are per instance, so they grow with the number of instances.
-- An object whose deletion fails stays in the storage until the operator's lifecycle rule removes it. *shortcut*
+- An upload that is still running two days after its attachment or entry was deleted stays in the storage (05 §5.8); a lifecycle rule covers attachments, nothing covers backup entries.
 
 **Tokens (07)**
 - Nothing proves the issuer gives everyone the same key if the issuer and the directory both lie. It needs a party neither controls, such as a transparency log (07 §7.4).

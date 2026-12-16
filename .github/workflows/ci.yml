@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Object storage for the tests
+        run: scripts/test-store.sh >> "$GITHUB_ENV"
       - run: cargo test --locked -- --include-ignored
 
   deny:

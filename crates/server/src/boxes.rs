@@ -174,7 +174,11 @@ pub(super) async fn put(shared: &Shared, nonce: &[u8; 32], frame: &ClientFrame) 
         _ => database(e),
     })?;
     seq.ok_or(Status::QuotaExceeded)?;
-    let links = store.urls(&object(&r.box_id, &r.entry_id), r.size, 0).map_err(|StoreError| Status::Internal)?;
+    let name = object(&r.box_id, &r.entry_id);
+    if is_dead(&mut tx, &name).await? {
+        return Err(Status::IdTaken);
+    }
+    let links = store.urls(&name, r.size, 0).map_err(|StoreError| Status::Internal)?;
     tx.commit().await.map_err(database)?;
     BoxUrl { url: VLBytes::new(links.upload.into_bytes()) }.tls_serialize_detached().map_err(|_| Status::Internal)
 }
@@ -186,26 +190,28 @@ pub(super) async fn delete_entry(shared: &Shared, nonce: &[u8; 32], frame: &Clie
         Signer::Read => None,
         Signer::Writer(key) => Some(key),
     };
+    let name = object(&r.box_id, &r.entry_id);
     let gone = sqlx::query(
         "WITH gone AS (DELETE FROM box_entries WHERE box_id = $1 AND entry_id = $2 \
-                       AND ($3::bytea IS NULL OR writer_key = $3) RETURNING size) \
+                       AND ($3::bytea IS NULL OR writer_key = $3) RETURNING size), \
+              dead AS (INSERT INTO dead_objects SELECT $4, $5 FROM gone \
+                       ON CONFLICT (object) DO UPDATE SET delete_after = EXCLUDED.delete_after) \
          UPDATE boxes SET stored_bytes = GREATEST(stored_bytes - (SELECT size FROM gone), 0) \
          WHERE box_id = $1 AND EXISTS (SELECT 1 FROM gone)",
     )
     .bind(&r.box_id[..])
     .bind(&r.entry_id[..])
     .bind(only_writer)
+    .bind(&name)
+    .bind(last_deletion_day())
     .execute(&shared.pool)
     .await
     .map_err(database)?;
     if gone.rows_affected() == 0 {
         return Err(Status::NotFound);
     }
-    // shortcut: an object whose deletion fails stays in the storage until its lifecycle rule takes it.
     if let Some(store) = &shared.objects {
-        if store.delete(&object(&r.box_id, &r.entry_id)).await.is_err() {
-            eprintln!("an object couldn't be deleted");
-        }
+        delete_now(store.as_ref(), &[name]).await;
     }
     Ok(Vec::new())
 }
@@ -257,20 +263,39 @@ pub(super) async fn delete(shared: &Shared, nonce: &[u8; 32], frame: &ClientFram
     Ok(Vec::new())
 }
 
-/// Deletes a box and what it holds: the objects first, so that a failure leaves the box to try again.
+/// Deletes a box and what it holds. Its objects are listed as dead in the same transaction, so that one the
+/// storage fails to delete now is deleted later.
 pub(super) async fn remove(pool: &PgPool, store: Option<&dyn ObjectStore>, box_id: &[u8; 16]) -> Result<(), Status> {
+    let mut tx = pool.begin().await.map_err(database)?;
+    // Locked first, so that no entry can be added between listing them and deleting the box.
+    sqlx::query("SELECT 1 FROM boxes WHERE box_id = $1 FOR UPDATE")
+        .bind(&box_id[..])
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+    let entries: Vec<Vec<u8>> = sqlx::query_scalar("SELECT entry_id FROM box_entries WHERE box_id = $1")
+        .bind(&box_id[..])
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database)?;
+    let objects = entries
+        .into_iter()
+        .map(|id| <[u8; 16]>::try_from(id).map(|id| object(box_id, &id)).map_err(|_| Status::Internal))
+        .collect::<Result<Vec<_>, _>>()?;
+    sqlx::query(
+        "INSERT INTO dead_objects SELECT unnest($1::text[]), $2 \
+         ON CONFLICT (object) DO UPDATE SET delete_after = EXCLUDED.delete_after",
+    )
+    .bind(&objects)
+    .bind(last_deletion_day())
+    .execute(&mut *tx)
+    .await
+    .map_err(database)?;
+    sqlx::query("DELETE FROM boxes WHERE box_id = $1").bind(&box_id[..]).execute(&mut *tx).await.map_err(database)?;
+    tx.commit().await.map_err(database)?;
     if let Some(store) = store {
-        let entries: Vec<Vec<u8>> = sqlx::query_scalar("SELECT entry_id FROM box_entries WHERE box_id = $1")
-            .bind(&box_id[..])
-            .fetch_all(pool)
-            .await
-            .map_err(database)?;
-        for entry_id in entries {
-            let entry_id: [u8; 16] = entry_id.try_into().map_err(|_| Status::Internal)?;
-            store.delete(&object(box_id, &entry_id)).await.map_err(|StoreError| Status::Internal)?;
-        }
+        delete_now(store, &objects).await;
     }
-    sqlx::query("DELETE FROM boxes WHERE box_id = $1").bind(&box_id[..]).execute(pool).await.map_err(database)?;
     Ok(())
 }
 

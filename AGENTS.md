@@ -17,7 +17,8 @@
 ```
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked -- --include-ignored    # needs SIGILO_TEST_DATABASE_URL, an empty Postgres database
+cargo test --locked -- --include-ignored    # needs SIGILO_TEST_DATABASE_URL, an empty Postgres database,
+                                            # and the SIGILO_TEST_S3_* that scripts/test-store.sh prints
 ```
 
 Without a Rust toolchain, `scripts/cargo.sh <args>` runs the same in Docker.

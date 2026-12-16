@@ -36,6 +36,7 @@ sqlx = { version = "0.8", default-features = false, features = ["postgres", "run
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
 base64 = "0.22"
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 hmac = "0.12"
 sha2 = "0.10"

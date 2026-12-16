@@ -34,6 +34,16 @@ pub struct Attachment {
     pub upload_url: String,
     pub download_url: String,
 }
+
+/// A new URL to download an attachment with, while it lasts (spec/05 §5.8): each one stops working after a
+/// while. It takes no token and no signature, knowing the ID is enough. The delivery service learns that this
+/// connection knows the ID, so pass one that isn't subscribed to queues.
+pub async fn attachment_url(connection: &mut Connection, id: [u8; 16]) -> Result<String, Error> {
+    let request = frames::GetAttachment { attachment_id: id };
+    let body = connection.request(RequestType::GetAttachment, &request, None).await?;
+    let answer = frames::AttachmentUrl::tls_deserialize_exact(body).map_err(Error::transport)?;
+    String::from_utf8(answer.download_url.as_slice().to_vec()).map_err(Error::transport)
+}
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -601,7 +611,8 @@ impl Device {
     }
 
     /// Asks for room in the object storage for an attachment of `size` bytes, padded to a power of two
-    /// (spec/05 §5.8). It costs a token. The caller uploads the encrypted content to `upload_url`.
+    /// (spec/05 §5.8). It costs a token. The caller uploads the encrypted content, exactly `size` bytes, to
+    /// `upload_url`, and tells the group the `id`: readers ask for their URL with [`attachment_url`].
     pub async fn create_attachment(
         &mut self,
         connection: &mut Connection,

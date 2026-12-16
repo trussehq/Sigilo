@@ -9,7 +9,7 @@ Sigilo is a delivery service plus a client SDK for group messaging over [MLS (RF
 ## Trying it
 
 ```
-cargo test -- --include-ignored   # SIGILO_TEST_DATABASE_URL: an empty Postgres database
+cargo test -- --include-ignored   # SIGILO_TEST_DATABASE_URL: an empty Postgres database; SIGILO_TEST_S3_*: scripts/test-store.sh
 ```
 
 The end-to-end test is in [crates/client/tests](crates/client/tests/end_to_end.rs). The server has no anonymous tokens yet, so it only starts with `SIGILO_DEV_NO_TOKENS=1`.

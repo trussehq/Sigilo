@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS box_entries (
     PRIMARY KEY (box_id, seq),
     UNIQUE (box_id, entry_id)
 );
+-- Objects whose attachment or entry is gone, until their last deletion (spec/05 §5.8): the name the service made up
+-- and the day from which to delete it. Nothing else.
+CREATE TABLE IF NOT EXISTS dead_objects (
+    object text PRIMARY KEY,
+    delete_after bigint NOT NULL
+);
 -- The columns added after a table was first made, each only when it is missing. `ADD COLUMN IF NOT EXISTS` takes
 -- the table's heaviest lock even when there is nothing to add, and a server starting up that way can deadlock with
 -- one that is already serving.

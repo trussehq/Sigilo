@@ -35,6 +35,7 @@ pub enum RequestType {
     ListBox = 20,
     GetBoxEntry = 21,
     DeleteBox = 22,
+    GetAttachment = 23,
 }
 
 #[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
@@ -172,6 +173,18 @@ pub struct CreateAttachment {
 #[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
 pub struct AttachmentUrls {
     pub upload_url: VLBytes,
+    pub download_url: VLBytes,
+}
+
+/// Not signed and free: knowing the ID gives the right to read (spec/05 §5.8).
+#[derive(TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct GetAttachment {
+    pub attachment_id: [u8; 16],
+}
+
+/// The answer to `GetAttachment`.
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct AttachmentUrl {
     pub download_url: VLBytes,
 }
 
