@@ -37,11 +37,11 @@ pub struct Attachment {
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
-use openmls_traits::{crypto::OpenMlsCrypto, types::HpkeCiphertext};
+use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer as _, types::HpkeCiphertext};
 use rusqlite::{params, OptionalExtension};
 pub use sigilo_proto::{
     backup::{BoxEntryType, BoxReadAccess, BoxWriteAccess},
-    mls::{DeviceApprovalRequest, IdentityRequest, Revocation},
+    mls::{DeviceApprovalRequest, IdentityRequest, PolicyActor, Revocation},
 };
 use sigilo_proto::{
     crypto::queue_auth_key,
@@ -111,9 +111,29 @@ impl From<rusqlite::Error> for Error {
 pub struct Received {
     pub sender: [u8; 16],
     pub content: Vec<u8>,
+    pub event: Event,
+}
+
+/// What a [`Received`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Message,
     /// A signal that was sent to be forgotten (typing, a read receipt): it isn't kept in the history, and a device
     /// that wasn't listening in the next minute never sees it (spec/03 §3.1).
-    pub ephemeral: bool,
+    Ephemeral,
+    /// The sender asked to leave the group (spec/04 §4.9). There is no content. Their device is taken out by the
+    /// next member who sends a message or adds someone; the app doesn't have to do anything.
+    Left,
+}
+
+/// What a group lets its members do (spec/04 §4.3). [`Device::rules`] reads it and [`Device::set_rules`] changes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rules {
+    /// User IDs.
+    pub admins: Vec<[u8; 16]>,
+    pub add_members: PolicyActor,
+    pub remove_members: PolicyActor,
+    pub change_settings: PolicyActor,
 }
 
 /// A device in a group: a leaf.
@@ -247,25 +267,52 @@ fn rotates(group: &MlsGroup, staged: &StagedCommit) -> bool {
     })
 }
 
-/// The leaf a proposal asks to take out, if the proposal comes from that same leaf: a member leaving (spec/04 §4.9).
-fn leaving_leaf(proposal: &QueuedProposal) -> Option<LeafNodeIndex> {
-    match (proposal.proposal(), proposal.sender()) {
-        (Proposal::Remove(r), Sender::Member(sender)) if r.removed() == *sender => Some(*sender),
-        _ => None,
-    }
+fn policy_of(extensions: &Extensions<GroupContext>) -> Option<mls::Policy> {
+    extensions.unknown(mls::EXT_POLICY).and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
+}
+
+fn user_ids(ids: &VLBytes) -> &[[u8; 16]] {
+    ids.as_slice().as_chunks::<16>().0
+}
+
+/// spec/04 §4.5, rule 3, for a commit that changes the group's extensions: only the policy, and only the parts that
+/// can change. `members` are the users with a leaf before the commit.
+fn may_change_policy(
+    old: &Extensions<GroupContext>,
+    new: &Extensions<GroupContext>,
+    committer: [u8; 16],
+    members: &[[u8; 16]],
+) -> bool {
+    let rest = |all: &Extensions<GroupContext>| {
+        all.iter().filter(|e| !matches!(e, Extension::Unknown(mls::EXT_POLICY, _))).cloned().collect::<Vec<_>>()
+    };
+    let (Some(before), Some(after)) = (policy_of(old), policy_of(new)) else { return false };
+    let admins = user_ids(&before.admins);
+    let new_admins = user_ids(&after.admins);
+    // Only an admin changes the admins, and one of them has to be somebody who is in the group.
+    let admins_ok = before.admins == after.admins
+        || (admins.contains(&committer)
+            && after.admins.as_slice().len() % 16 == 0
+            && new_admins.is_sorted_by(|a, b| a < b)
+            && new_admins.iter().any(|a| members.contains(a)));
+    rest(old) == rest(new)
+        && (before.change_settings == mls::PolicyActor::Everyone || admins.contains(&committer))
+        && before.self_group == 0
+        && after.self_group == 0
+        && after.only_users == before.only_users
+        && after.host_removal_key == before.host_removal_key
+        && after.policy_version == before.policy_version
+        && admins_ok
 }
 
 /// spec/04 §4.5, rules 2 to 4, for the commits that add and remove leaves. Anything else is
 /// rejected until its rules are implemented. `aad` is the commit's authenticated data.
 fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aad: &[u8], external: bool) -> bool {
-    let Some(policy) =
-        group.extensions().unknown(mls::EXT_POLICY).and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
-    else {
-        return false;
-    };
+    let Some(policy) = policy_of(group.extensions()) else { return false };
     let proofs = if aad.is_empty() { Some(CommitData::default()) } else { CommitData::tls_deserialize_exact(aad).ok() };
     let known = |p: &QueuedProposal| match p.proposal() {
         Proposal::Add(_) | Proposal::Remove(_) => true,
+        Proposal::GroupContextExtensions(_) => !external,
         Proposal::ExternalInit(_) => external,
         _ => false,
     };
@@ -307,17 +354,18 @@ fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aa
         })
         .collect();
     let Some(removed) = removed else { return false };
-    // A leaf that asked to go, in a proposal of its own that the commit carries by reference.
-    let asked_to_go: Vec<u32> = staged
-        .remove_proposals()
-        .filter(|r| matches!(r.sender(), Sender::Member(s) if *s == r.remove_proposal().removed()))
-        .map(|r| r.remove_proposal().removed().u32())
-        .collect();
+    let group_id = group.group_id().as_slice();
+    let leaves: Vec<_> = group.members().collect();
     let may_remove = |(index, c): &(u32, &mls::DeviceCredential)| {
         c.user_id == committer
-            || asked_to_go.contains(index)
             || may(policy.remove_members)
-            || proofs.proofs.iter().any(|p| p.leaf_index == *index && p.verify(c, policy.host_removal_key.as_slice()))
+            || proofs.proofs.iter().filter(|p| p.leaf_index == *index).any(|p| {
+                p.verify(c, policy.host_removal_key.as_slice())
+                    || leaves
+                        .iter()
+                        .find(|m| m.index.u32() == *index)
+                        .is_some_and(|m| p.verify_leave(group_id, &m.signature_key, &m.encryption_key))
+            })
     };
     let size = (devices.len() + added.len() + usize::from(external)).saturating_sub(removed.len());
     // Removing someone else's leaf goes in a commit of its own, without any Add (rule 4).
@@ -331,7 +379,16 @@ fn valid_commit(group: &MlsGroup, committer: [u8; 16], staged: &StagedCommit, aa
                 removed.len() <= 1
                     && removed.iter().all(|(_, c)| (c.user_id, c.device_id) == (new.user_id, new.device_id))
             }));
+    // A change of the group's rules goes in a commit of its own.
+    let new_extensions = staged.queued_proposals().find_map(|p| match p.proposal() {
+        Proposal::GroupContextExtensions(g) => Some(g.extensions()),
+        _ => None,
+    });
+    let rules_ok = new_extensions.is_none_or(|new| {
+        staged.queued_proposals().count() == 1 && may_change_policy(group.extensions(), new, committer, &users)
+    });
     external_ok
+        && rules_ok
         && !rotation_with_add
         && (policy.max_leaves == 0 || size <= usize::from(policy.max_leaves))
         && added.iter().all(|leaf| leaf_is_valid(leaf) && may_add(leaf))
@@ -715,11 +772,18 @@ impl Device {
         Ok(u64::from_be_bytes(array(seq)?))
     }
 
-    pub async fn send(&mut self, connection: &mut Connection, group: &[u8], content: &[u8]) -> Result<(), Error> {
+    /// Sends a message. If someone left the group and is still there, it takes them out first (spec/04 §4.9) and
+    /// returns what it read while doing that; otherwise it returns nothing.
+    pub async fn send(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        content: &[u8],
+    ) -> Result<Vec<Received>, Error> {
         if !self.group_row(group)?.active {
             return Err(Error::Removed);
         }
-        self.staying(group)?;
+        let received = self.flush_leaves(connection, group).await?;
         // The message is stored before it's sent: if sending fails, history says so.
         let (message, id) = self.atomically(|provider| {
             let mut mls = self.load(provider, group)?;
@@ -736,7 +800,7 @@ impl Device {
         })?;
         let seq = self.publish(connection, group, &message).await?;
         self.db.execute("UPDATE messages SET seq = ? WHERE id = ?", params![seq as i64, id])?;
-        Ok(())
+        Ok(received)
     }
 
     /// Sends a signal that is meant to be forgotten at once: typing, a read receipt (spec/03 §3.1). It goes in an
@@ -747,12 +811,12 @@ impl Device {
         connection: &mut Connection,
         group: &[u8],
         content: &[u8],
-    ) -> Result<(), Error> {
-        let row = self.group_row(group)?;
-        if !row.active {
+    ) -> Result<Vec<Received>, Error> {
+        if !self.group_row(group)?.active {
             return Err(Error::Removed);
         }
-        self.staying(group)?;
+        let received = self.flush_leaves(connection, group).await?;
+        let row = self.group_row(group)?;
         let message = self.atomically(|provider| {
             self.load(provider, group)?
                 .create_message(provider, &self.signer, content)
@@ -760,7 +824,8 @@ impl Device {
                 .tls_serialize_detached()
                 .map_err(Error::mls)
         })?;
-        self.publish_kind(connection, group, &row, Kind::Ephemeral, &message).await.map(drop)
+        self.publish_kind(connection, group, &row, Kind::Ephemeral, &message).await?;
+        Ok(received)
     }
 
     /// Reads the queue to its end, applying the valid commits on the way. It also
@@ -867,7 +932,6 @@ impl Device {
                     published = true;
                     continue;
                 }
-                self.renew_leave(connection, group).await?;
                 self.upload_group_info(connection, group).await?;
                 self.deliver_welcome(connection, group).await?;
                 return Ok((received, won));
@@ -1087,7 +1151,7 @@ impl Device {
         let id = mls.group_id().as_slice().to_vec();
         mls.delete(provider.storage()).map_err(Error::mls)?;
         self.db.execute("DELETE FROM outer_secrets WHERE group_id = ?", [&id])?;
-        self.db.execute("DELETE FROM leaving WHERE group_id = ?", [&id])?;
+        self.db.execute("DELETE FROM leave_notices WHERE group_id = ?", [&id])?;
         self.db.execute(
             "UPDATE groups SET active = 0, next_rotation_secret = NULL, pending_commit = NULL, \
              pending_welcome = NULL, pending_mailbox = NULL WHERE group_id = ?",
@@ -1119,6 +1183,10 @@ impl Device {
             }
         };
         let mut mls = self.load(provider, group)?;
+        // Not an MLS message but a device saying it leaves: it starts with MLS's reserved version (spec/03 §3.1).
+        if !ephemeral && message.starts_with(&[0, 0]) {
+            return self.note_leave(group, &mls, &message);
+        }
         // Our own commit is recognized by its bytes, never by what MLS says (spec/04 §4.5).
         if row.pending_commit.as_deref() == Some(message.as_slice()) {
             let rotation = mls.pending_commit().is_some_and(|staged| rotates(&mls, staged));
@@ -1147,7 +1215,8 @@ impl Device {
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(content) if ephemeral => {
                 // Nothing is kept: a device that didn't hear it never will.
-                Ok(Applied::Message(Received { sender: sender.user_id, content: content.into_bytes(), ephemeral }))
+                let content = content.into_bytes();
+                Ok(Applied::Message(Received { sender: sender.user_id, content, event: Event::Ephemeral }))
             }
             ProcessedMessageContent::ApplicationMessage(content) => {
                 let content = content.into_bytes();
@@ -1155,16 +1224,10 @@ impl Device {
                     "INSERT INTO messages (group_id, seq, sender, content) VALUES (?, ?, ?, ?)",
                     params![group, item.seq as i64, sender.user_id, content],
                 )?;
-                Ok(Applied::Message(Received { sender: sender.user_id, content, ephemeral }))
+                Ok(Applied::Message(Received { sender: sender.user_id, content, event: Event::Message }))
             }
             // A commit that expires would reach some members and not others: it only goes in lasting envelopes.
             ProcessedMessageContent::StagedCommitMessage(_) if ephemeral => Err(Failure::Skip),
-            // A member asks to leave (spec/04 §4.9). It is kept for a member to commit, and nothing else is: the
-            // commits that don't leave must not carry it along.
-            ProcessedMessageContent::ProposalMessage(proposal) if !ephemeral && leaving_leaf(&proposal).is_some() => {
-                mls.store_pending_proposal(provider.storage(), *proposal).map_err(Error::mls)?;
-                Ok(Applied::Skipped)
-            }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 if !valid_commit(&mls, sender.user_id, &staged, &aad, external) {
                     return Err(Failure::Skip);
@@ -1223,7 +1286,6 @@ impl Device {
         group: &[u8],
         stage: impl FnOnce(&Self, &Provider<'_>, &mut MlsGroup, &GroupRow) -> Result<Staged, Error>,
     ) -> Result<Vec<Received>, Error> {
-        self.staying(group)?;
         // First settle whatever an earlier run left pending.
         let mut received = self.sync(connection, group).await?.0;
         self.atomically(|provider| {
@@ -1300,7 +1362,8 @@ impl Device {
             mailboxes.extend(mailbox);
             packages.push(key_package);
         }
-        self.change(connection, group, |this, provider, mls, row| {
+        let mut received = self.flush_leaves(connection, group).await?;
+        let added = self.change(connection, group, |this, provider, mls, row| {
             // Adding doesn't rotate, so the secret the new members need already exists (spec/04 §4.5).
             let rotation =
                 mls::Rotation { rotation_epoch: 0, rotation_secret: VLBytes::new(row.rotation_secret.clone()) };
@@ -1312,7 +1375,7 @@ impl Device {
                 .filter(|(_, c)| wanted.iter().any(|w| (w.user_id, w.device_id) == (c.user_id, c.device_id)))
                 .map(|(i, _)| i)
                 .collect();
-            let builder = mls.commit_builder().consume_proposal_store(false);
+            let builder = mls.commit_builder();
             let builder = if replaced.is_empty() { builder } else { builder.propose_removals(replaced) };
             let bundle = builder
                 .propose_adds(packages)
@@ -1325,8 +1388,9 @@ impl Device {
                 .stage_commit(provider)
                 .map_err(Error::mls)?;
             Self::staged(&bundle, Vec::new(), mailboxes)
-        })
-        .await
+        });
+        received.extend(added.await?);
+        Ok(received)
     }
 
     /// Removes the devices of `user_id` (only `device_id`, if given) from the group, as the policy
@@ -1386,7 +1450,6 @@ impl Device {
         mls.set_aad(aad.clone());
         let bundle = mls
             .commit_builder()
-            .consume_proposal_store(false)
             .propose_removals(leaves)
             .load_psks(provider.storage())
             .map_err(Error::mls)?
@@ -1463,16 +1526,20 @@ impl Device {
             .and_then(|e| mls::Policy::tls_deserialize_exact(&e).ok())
             .ok_or(Error::Refused("the group has no policy"))?;
         // A group this device is in already is only taken over by a Welcome from the same user's other
-        // devices, and it's the same queue (spec/04 §4.6).
-        let known: Option<Vec<u8>> =
-            self.db.query_row("SELECT queue_id FROM groups WHERE group_id = ?", [&id], |r| r.get(0)).optional()?;
-        if let Some(known) = &known {
-            let from_user = staged
-                .welcome_sender()
-                .ok()
-                .and_then(|leaf| valid_leaf(leaf.credential(), leaf.signature_key().as_slice()))
-                .is_some_and(|sender| sender.user_id == self.user_id);
-            if !from_user || known.as_slice() != queue.queue_id {
+        // devices, and it's the same queue (spec/04 §4.6). One it is out of, anyone who may add it brings it back to.
+        let known: Option<(Vec<u8>, bool)> = self
+            .db
+            .query_row("SELECT queue_id, active FROM groups WHERE group_id = ?", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((known_queue, active)) = &known {
+            let from_user = || {
+                staged
+                    .welcome_sender()
+                    .ok()
+                    .and_then(|leaf| valid_leaf(leaf.credential(), leaf.signature_key().as_slice()))
+                    .is_some_and(|sender| sender.user_id == self.user_id)
+            };
+            if known_queue.as_slice() != queue.queue_id || (*active && !from_user()) {
                 return Err(Error::Refused("a Welcome for a group this device is in, not from its user"));
             }
         }
@@ -1506,8 +1573,11 @@ impl Device {
             // add this one again when it has joined (spec/01 §1.7).
             return Err(Error::Refused("this device hasn't joined its user's self group yet"));
         }
-        if known.is_some() {
-            self.load(provider, &id)?.delete(provider.storage()).map_err(Error::mls)?;
+        if let Some((_, active)) = known {
+            // A group this device is out of has no state left to delete.
+            if active {
+                self.load(provider, &id)?.delete(provider.storage()).map_err(Error::mls)?;
+            }
             self.db.execute("DELETE FROM outer_secrets WHERE group_id = ?", [&id])?;
             self.db.execute("DELETE FROM groups WHERE group_id = ?", [&id])?;
         }
@@ -1665,12 +1735,8 @@ impl Device {
     fn view(&self, group: &[u8]) -> Result<View, Error> {
         let provider = self.provider();
         let mls = self.load(&provider, group)?;
-        let host_removal_key = mls
-            .extensions()
-            .unknown(mls::EXT_POLICY)
-            .and_then(|e| mls::Policy::tls_deserialize_exact(&e.0).ok())
-            .map(|p| p.host_removal_key.as_slice().to_vec())
-            .unwrap_or_default();
+        let host_removal_key =
+            policy_of(mls.extensions()).map(|p| p.host_removal_key.as_slice().to_vec()).unwrap_or_default();
         Ok(View { members: devices(&mls), own: mls.own_leaf_index(), host_removal_key })
     }
 
@@ -1706,6 +1772,8 @@ impl Device {
         only: Option<&[[u8; 16]]>,
     ) -> Result<Vec<Received>, Error> {
         self.sync(connection, group).await?;
+        // Someone who left and is still there would look like they need nothing.
+        self.flush_leaves(connection, group).await?;
         let (listed, _) = self.verified_contact(directory, user_id).await?;
         let view = self.view(group)?;
         let missing: Vec<[u8; 16]> = listed
@@ -1838,7 +1906,7 @@ impl Device {
     }
 }
 
-/// Leaving a group (spec/04 §4.9).
+/// The group's members and rules.
 impl Device {
     /// The devices in the group.
     pub fn members(&self, group: &[u8]) -> Result<Vec<Member>, Error> {
@@ -1850,110 +1918,194 @@ impl Device {
             .collect())
     }
 
-    /// Whether this device asked to leave the group and is waiting for a member to commit it. Until then it is
-    /// still in the group and still reads it, but it sends nothing.
-    pub fn leaving(&self, group: &[u8]) -> Result<bool, Error> {
-        let asked = self.db.query_row("SELECT 1 FROM leaving WHERE group_id = ?", [group], |_| Ok(())).optional()?;
-        Ok(asked.is_some())
-    }
-
-    fn staying(&self, group: &[u8]) -> Result<(), Error> {
-        match self.leaving(group)? {
-            true => Err(Error::Refused("this device is leaving the group")),
-            false => Ok(()),
-        }
-    }
-
-    /// Asks to leave the group. A device can't commit its own removal (RFC 9420, section 12.4), so this takes
-    /// the user's other devices out of the group in a commit of its own and then sends a `Remove` proposal for
-    /// this one, which any other member commits with [`Device::commit_leaves`]. The device is out when that
-    /// commit reaches it: [`Device::receive`] then returns [`Error::Removed`]. If nobody else is in the group,
-    /// the device just forgets it.
-    pub async fn leave_group(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
-        if self.self_group()?.is_some_and(|own| own == group) {
-            return Err(Error::Refused("a device can't leave its self group"));
-        }
-        self.sync(connection, group).await?;
-        if self.leaving(group)? {
-            return Ok(());
-        }
-        let view = self.view(group)?;
-        if view.members.iter().any(|(i, c)| *i != view.own && c.user_id == self.user_id) {
-            self.remove(connection, group, self.user_id, None).await?;
-        }
-        if self.view(group)?.members.len() == 1 {
-            return self.atomically(|provider| {
-                let mut mls = self.load(provider, group)?;
-                self.leave(provider, &mut mls)
-            });
-        }
-        self.db.execute("INSERT OR REPLACE INTO leaving VALUES (?, -1)", [group])?;
-        self.propose_leave(connection, group).await
-    }
-
-    /// Sends this device's `Remove` proposal for the epoch the group is in.
-    async fn propose_leave(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
-        let (message, epoch) = self.atomically(|provider| {
-            let mut mls = self.load(provider, group)?;
-            let message = mls
-                .leave_group(provider, &self.signer)
-                .map_err(Error::mls)?
-                .tls_serialize_detached()
-                .map_err(Error::mls)?;
-            Ok((message, mls.epoch().as_u64()))
-        })?;
-        self.publish(connection, group, &message).await?;
-        self.db.execute("INSERT OR REPLACE INTO leaving VALUES (?, ?)", params![group, epoch as i64])?;
-        Ok(())
-    }
-
-    /// A proposal only counts in the epoch it was made in: if a commit moved the group on without it, the device
-    /// that is leaving asks again. That is why it keeps reading the group until it is out.
-    async fn renew_leave(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
-        let asked: Option<i64> =
-            self.db.query_row("SELECT epoch FROM leaving WHERE group_id = ?", [group], |r| r.get(0)).optional()?;
-        let Some(asked) = asked else { return Ok(()) };
-        let epoch = self.load(&self.provider(), group)?.epoch().as_u64() as i64;
-        if asked == epoch || self.group_row(group)?.pending_commit.is_some() {
-            return Ok(());
-        }
-        self.propose_leave(connection, group).await
-    }
-
-    /// The devices that asked to leave and that no commit has taken out yet.
-    pub fn pending_leaves(&self, group: &[u8]) -> Result<Vec<Member>, Error> {
+    pub fn rules(&self, group: &[u8]) -> Result<Rules, Error> {
         let mls = self.load(&self.provider(), group)?;
-        let members = devices(&mls);
-        Ok(mls
-            .pending_proposals()
-            .filter_map(leaving_leaf)
-            .filter_map(|leaf| members.iter().find(|(i, _)| *i == leaf))
-            .map(|(_, c)| Member { user_id: c.user_id, device_id: c.device_id })
-            .collect())
+        let policy = policy_of(mls.extensions()).ok_or(Error::Refused("the group has no policy"))?;
+        Ok(Rules {
+            admins: user_ids(&policy.admins).to_vec(),
+            add_members: policy.add_members,
+            remove_members: policy.remove_members,
+            change_settings: policy.change_settings,
+        })
     }
 
-    /// Commits the leaves nobody has committed yet, in one commit, whatever the group's policy says: whoever
-    /// leaves, leaves. It does nothing if there are none. Every member that reads the proposal can do this, and
-    /// only the first commit counts, so an app SHOULD wait a random time (up to a minute) after seeing one, and
-    /// read the queue again, before it calls this (spec/04 §4.9).
-    pub async fn commit_leaves(&mut self, connection: &mut Connection, group: &[u8]) -> Result<Vec<Received>, Error> {
-        self.sync(connection, group).await?;
-        if self.pending_leaves(group)?.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// Changes the group's rules, in a commit of its own, if this device's user may (spec/04 §4.3 and §4.5): the
+    /// `change_settings` actor, and an admin to change `admins`, one of whom has to be in the group. A self group's
+    /// rules never change. Read them with [`Device::rules`], change what you need and send all of it back.
+    pub async fn set_rules(
+        &mut self,
+        connection: &mut Connection,
+        group: &[u8],
+        rules: &Rules,
+    ) -> Result<Vec<Received>, Error> {
+        let mut admins = rules.admins.clone();
+        admins.sort_unstable();
+        admins.dedup();
         self.change(connection, group, |this, provider, mls, _| {
-            // The proposals in the store are the leaves; nothing else is ever kept there.
+            let mut policy = policy_of(mls.extensions()).ok_or(Error::Refused("the group has no policy"))?;
+            policy.admins = VLBytes::new(admins.concat());
+            policy.add_members = rules.add_members;
+            policy.remove_members = rules.remove_members;
+            policy.change_settings = rules.change_settings;
+            let extensions = mls
+                .extensions()
+                .iter()
+                .map(|e| match e {
+                    Extension::Unknown(mls::EXT_POLICY, _) => extension(mls::EXT_POLICY, &policy),
+                    other => other.clone(),
+                })
+                .collect();
             let bundle = mls
                 .commit_builder()
+                .propose_group_context_extensions(Extensions::from_vec(extensions).map_err(Error::mls)?)
+                .map_err(Error::mls)?
                 .load_psks(provider.storage())
                 .map_err(Error::mls)?
-                .build(provider.rand(), provider.crypto(), &this.signer, |p| leaving_leaf(p).is_some())
+                .build(provider.rand(), provider.crypto(), &this.signer, |_| true)
                 .map_err(Error::mls)?
                 .stage_commit(provider)
                 .map_err(Error::mls)?;
             Self::staged(&bundle, Vec::new(), Vec::new())
         })
         .await
+    }
+}
+
+/// Leaving a group (spec/04 §4.9).
+impl Device {
+    /// Leaves the group. A device can't commit its own removal (RFC 9420, section 12.4), so this takes the user's
+    /// other devices out in a commit of their own, sends the group a signed notice that this one is leaving, and
+    /// forgets the group at once. The next member who sends a message or adds someone takes the leaf out first.
+    ///
+    /// If nobody else is in the group, the device just forgets it. It refuses if the user is the only admin among
+    /// the members and the rules leave something to admins: make someone else an admin first ([`Device::set_rules`]).
+    pub async fn leave_group(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
+        if self.self_group()?.is_some_and(|own| own == group) {
+            return Err(Error::Refused("a device can't leave its self group"));
+        }
+        self.sync(connection, group).await?;
+        let departing: Vec<Member> = self.pending_leaves(group)?;
+        let others: Vec<[u8; 16]> = self
+            .members(group)?
+            .into_iter()
+            .filter(|m| m.user_id != self.user_id && !departing.contains(m))
+            .map(|m| m.user_id)
+            .collect();
+        let rules = self.rules(group)?;
+        let admins_matter =
+            [rules.add_members, rules.remove_members, rules.change_settings].contains(&PolicyActor::Admins);
+        if !others.is_empty()
+            && admins_matter
+            && rules.admins.contains(&self.user_id)
+            && !others.iter().any(|u| rules.admins.contains(u))
+        {
+            return Err(Error::Refused("make someone else an admin before leaving"));
+        }
+        let view = self.view(group)?;
+        if view.members.iter().any(|(i, c)| *i != view.own && c.user_id == self.user_id) {
+            self.remove(connection, group, self.user_id, None).await?;
+        }
+        if self.view(group)?.members.len() > 1 {
+            let notice = self.leave_notice(group)?;
+            self.publish(connection, group, &notice).await?;
+        }
+        self.atomically(|provider| {
+            let mut mls = self.load(provider, group)?;
+            self.leave(provider, &mut mls)
+        })
+    }
+
+    /// This device's signed word that it leaves (spec/04 §4.9).
+    fn leave_notice(&self, group: &[u8]) -> Result<Vec<u8>, Error> {
+        let mls = self.load(&self.provider(), group)?;
+        let own = mls.own_leaf_index();
+        let leaf = mls.members().find(|m| m.index == own).ok_or(Error::Refused("this device isn't in the group"))?;
+        let signature = self.signer.sign(&mls::leave_content(group, &leaf.encryption_key)).map_err(Error::mls)?;
+        mls::LeaveNotice { version: 0, leaf_index: own.u32(), signature: VLBytes::new(signature) }
+            .tls_serialize_detached()
+            .map_err(Error::mls)
+    }
+
+    /// Keeps another device's notice, if its signature is that leaf's, so that any member can commit it later.
+    fn note_leave(&self, group: &[u8], mls: &MlsGroup, message: &[u8]) -> Result<Applied, Failure> {
+        let notice = mls::LeaveNotice::tls_deserialize_exact(message).map_err(|_| Failure::Skip)?;
+        let leaf = mls
+            .members()
+            .find(|m| m.index.u32() == notice.leaf_index && m.index != mls.own_leaf_index())
+            .ok_or(Failure::Skip)?;
+        let credential = device_credential(&leaf.credential).ok_or(Failure::Skip)?;
+        let proof = RemovalProof::leave(notice.leaf_index, notice.signature.as_slice().to_vec());
+        if !proof.verify_leave(group, &leaf.signature_key, &leaf.encryption_key) {
+            return Err(Failure::Skip);
+        }
+        let new = self.db.execute(
+            "INSERT OR IGNORE INTO leave_notices VALUES (?, ?, ?)",
+            params![group, leaf.encryption_key, notice.signature.as_slice()],
+        )?;
+        Ok(if new == 0 {
+            Applied::Skipped
+        } else {
+            Applied::Message(Received { sender: credential.user_id, content: Vec::new(), event: Event::Left })
+        })
+    }
+
+    /// The leaves whose devices asked to go, with their signed words. A notice for a leaf that is gone, or that
+    /// came back with new keys, matches none.
+    fn departing(&self, group: &[u8]) -> Result<Vec<(RemovalProof, Member)>, Error> {
+        let mls = self.load(&self.provider(), group)?;
+        let mut departing = Vec::new();
+        for leaf in mls.members() {
+            let signature: Option<Vec<u8>> = self
+                .db
+                .query_row(
+                    "SELECT signature FROM leave_notices WHERE group_id = ? AND encryption_key = ?",
+                    params![group, leaf.encryption_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let (Some(signature), Some(c)) = (signature, device_credential(&leaf.credential)) else { continue };
+            departing.push((
+                RemovalProof::leave(leaf.index.u32(), signature),
+                Member { user_id: c.user_id, device_id: c.device_id },
+            ));
+        }
+        Ok(departing)
+    }
+
+    /// The devices that asked to leave and that no commit has taken out yet.
+    pub fn pending_leaves(&self, group: &[u8]) -> Result<Vec<Member>, Error> {
+        Ok(self.departing(group)?.into_iter().map(|(_, member)| member).collect())
+    }
+
+    /// Takes out the devices that asked to leave, whatever the group's rules say: whoever leaves, leaves. It does
+    /// nothing if there are none. An app doesn't have to call it: [`Device::send`], [`Device::send_ephemeral`] and
+    /// adding members do it first.
+    pub async fn commit_leaves(&mut self, connection: &mut Connection, group: &[u8]) -> Result<Vec<Received>, Error> {
+        let mut received = self.sync(connection, group).await?.0;
+        let departing = self.departing(group)?;
+        let proofs = departing.into_iter().map(|(proof, _)| (LeafNodeIndex::new(proof.leaf_index), proof)).collect();
+        received.extend(self.remove_with_proofs(connection, group, proofs).await?);
+        Ok(received)
+    }
+
+    /// Nothing is said to, and nobody is added to, a group that still holds someone who left (spec/04 §4.9).
+    async fn flush_leaves(&mut self, connection: &mut Connection, group: &[u8]) -> Result<Vec<Received>, Error> {
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            if self.departing(group)?.is_empty() {
+                break;
+            }
+            match self.commit_leaves(connection, group).await {
+                Ok(more) => received.extend(more),
+                // Another member's commit got there first: the next round reads it and looks again.
+                Err(Error::Refused(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match self.departing(group)?.is_empty() {
+            true => Ok(received),
+            false => Err(Error::Refused("couldn't take out who left the group: try again")),
+        }
     }
 }
 
@@ -2072,7 +2224,7 @@ impl Device {
     pub async fn ask_to_be_added_again(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
         let message = ReAdd { group_id: VLBytes::new(group.to_vec()), device_id: self.device_id() };
-        self.send(connection, &own, &message.message()).await
+        self.send(connection, &own, &message.message()).await.map(drop)
     }
 
     /// Reads the self group and does what the user's other devices ask of this one. Putting a device that
@@ -2134,7 +2286,7 @@ impl Device {
             [],
         )?;
         let request = IdentityRequest { device_id: self.device_id(), public_key: VLBytes::new(pair.public) };
-        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_REQUEST, &request)).await
+        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_REQUEST, &request)).await.map(drop)
     }
 
     /// Gives the identity key to the device that made `request`, sealed to the key in it, so that no other
@@ -2162,7 +2314,7 @@ impl Device {
             kem_output: sealed.kem_output,
             ciphertext: sealed.ciphertext,
         };
-        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_KEY, &body)).await
+        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_KEY, &body)).await.map(drop)
     }
 
     /// Opens an identity key sent to this device. A key that isn't the one pinned for this user is dropped.

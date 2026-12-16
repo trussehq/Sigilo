@@ -94,8 +94,8 @@ A commit is valid if, and only if, all of these hold:
    - **Adding a user who isn't in the group:** allowed to `add_members`. With `admins`, the committer's `user_id` must be in `admins`. With `only_users`, only those users.
    - **Size:** after the commit, the group has at most `max_leaves` leaves, if set.
    - **Adding a device of a user who is already in the group:** allowed if the committer is that same user (own devices add own devices, 01, section 1.7); otherwise as above.
-   - **Removing a leaf:** allowed if the committer has the leaf's `user_id` (removing one's own device), if the leaf asked to go in a `Remove` proposal of its own that the commit carries by reference (leaving, section 4.9), or if the commit carries a proof for that leaf (below); otherwise allowed to `remove_members`.
-   - **Changing `sigilo_policy`, `sigilo_queue` or `sigilo_profile`:** allowed to `change_settings`. Only an admin may change `admins`, and the change can't leave `admins` empty while the group has members. `only_users` can't change.
+   - **Removing a leaf:** allowed if the committer has the leaf's `user_id` (removing one's own device), or if the commit carries a proof for that leaf (below), one of which is the leaf's own word that it leaves (section 4.9); otherwise allowed to `remove_members`.
+   - **Changing `sigilo_policy`, `sigilo_queue` or `sigilo_profile`:** allowed to `change_settings`, in a commit that carries the one `GroupContextExtensions` proposal and nothing else. Only an admin may change `admins`; the new list is sorted, without repeats, and names at least one user who has a leaf before the commit. `only_users`, `self_group`, `host_removal_key` and `policy_version` can't change, and nothing in a self group's policy can. Until queue moves (section 4.7) and profiles are implemented, a commit that changes anything but `sigilo_policy` is invalid.
    - **Self group:** every leaf has the `user_id` of the group's creator.
    - **External commit:** valid only if it adds exactly one leaf, the group already has a leaf of that `user_id` (with the same `identity_key`, rule 2), and it removes either nothing (a user adding a device, section 4.6) or the one leaf with the same `user_id` and `device_id` (a device rejoining, section 4.6). Any other external commit is invalid.
    - **ReInit:** only an admin, and only to change the ciphersuite.
@@ -105,7 +105,7 @@ A commit is valid if, and only if, all of these hold:
 **Removal proofs.** A commit that removes leaves under rule 3 without `remove_members` carries, as its `authenticated_data`:
 
 ```
-enum { reserved(0), revocation(1), host_removal(2), (255) } RemovalProofType;
+enum { reserved(0), revocation(1), host_removal(2), leave(3), (255) } RemovalProofType;
 
 struct {
   uint32           leaf_index;     // in the tree before the commit
@@ -117,7 +117,7 @@ struct {
 struct { RemovalProof proofs<V>; } SigiloCommitData;
 ```
 
-A `revocation` verifies as a `DeviceRevocationTBS` (01, section 1.6) built from the leaf's `user_id` and `device_id` and `at`, under the `identity_key` in the leaf's credential. A `host_removal` verifies as a `HostRemovalTBS` with the leaf's `user_id`, its `device_id` or all zeros, and `at`, under the policy's `host_removal_key`, and the leaf's credential has `issued_at` not after `at`. Both depend only on the commit and the group.
+A `revocation` verifies as a `DeviceRevocationTBS` (01, section 1.6) built from the leaf's `user_id` and `device_id` and `at`, under the `identity_key` in the leaf's credential. A `host_removal` verifies as a `HostRemovalTBS` with the leaf's `user_id`, its `device_id` or all zeros, and `at`, under the policy's `host_removal_key`, and the leaf's credential has `issued_at` not after `at`. A `leave` is the signature of the leaf's `LeaveNotice` (section 4.9), with `at` zero. All three depend only on the commit and the group.
 
 **Unused devices.** Every leaf carries the time its device last updated it:
 
@@ -181,22 +181,35 @@ If they hold, the client shows its user who is asking and which devices the requ
 
 ## 4.9 Leaving a group
 
-A member can't commit its own removal (RFC 9420, section 12.4), so leaving takes two steps: the member asks, and another member commits. The policy has no say in it: whoever wants to leave, leaves.
+A member can't commit its own removal (RFC 9420, section 12.4), so it says it leaves and another member commits. The policy has no say in it: whoever wants to leave, leaves. A `Remove` proposal would be the MLS way to say it, but a proposal is only good for the epoch it was made in, and a device that leaves isn't there to make it again. So the device signs a statement of its own, which stays good while its leaf does:
+
+```
+struct {
+  opaque group_id<V>;
+  opaque encryption_key<V>;          // of the leaf that leaves
+} LeaveTBS;
+
+struct {
+  uint16 version = 0;                // MLS's reserved version: not an MLSMessage (03, section 3.1)
+  uint32 leaf_index;
+  opaque signature<V>;               // SignWithLabel(leaf signature key, "leave", LeaveTBS)
+} LeaveNotice;
+```
+
+The statement names the leaf by its encryption key, so it can't take the same device out again after it comes back with a new leaf.
 
 A device that leaves:
 
-1. Takes the user's other devices out of the group first, in an ordinary commit (section 4.5: the committer has the leaves' `user_id`). A user leaves with all their devices, and each of those devices sees its leaf removed and stops using the group. If the user has no other device in the group, this step is empty.
-2. If it is now the only leaf, it deletes the group's state and is done: there is nobody to commit.
-3. Otherwise it sends a `Remove` proposal for its own leaf, as a PrivateMessage in a `message` envelope, and from then on sends nothing else to the group.
-4. It keeps reading the group until a commit removes it. That commit is a rotation epoch (section 4.4) and the device can't compute its secrets, so it gets nothing after it.
+1. Refuses if its user is the only admin among the members, other users remain and some action is left to admins: someone else has to be made an admin first (section 4.5, rule 3).
+2. Takes the user's other devices out of the group, in an ordinary commit (the committer has the leaves' `user_id`). A user leaves with all their devices, and each of those sees its leaf removed and stops using the group.
+3. If it is now the only leaf, it deletes the group's state and is done: there is nobody to tell.
+4. Otherwise it sends the group a `LeaveNotice` in a `message` envelope, and once the queue has it, deletes the group's state: it sends and reads nothing more. The history is the app's to keep or drop.
 
-A member that reads such a proposal keeps it, and ignores any other proposal: a `Remove` of a leaf whose sender is not that leaf, an `Add`, an `Update`. **Any member MAY commit the pending leaves**, in a commit that carries them by reference and nothing else (rule 3 of section 4.5 lets it, whatever the policy says). A client builds every other commit without the pending proposals: a commit that adds a leaf can't also remove one (rule 4).
+A member that reads a notice checks the signature against the leaf at `leaf_index`, keeps it, and tells the user. It keeps it through later epochs, for as long as a leaf with that encryption key is in the tree. **A member MUST NOT send a message to the group, or add anyone to it, while such a leaf is there: it commits the removal first**, with the notice's signature as the proof (section 4.5). Any member MAY also commit it at any other time. So nothing said after a member has read the notice can be read by the device that left, nobody has to decide who commits, and nobody has to watch for it. Two members who commit at once race like any two commits (section 4.5), and the one that loses reads that there is nothing left to do.
 
-A proposal is only good for the epoch it was made in (RFC 9420, section 12.4): the next commit empties the store, whoever sent it. A device that is leaving sees the epoch change when it reads that commit, and **sends the proposal again** for the new epoch. For this the device has to keep reading the queue; if it doesn't, the leave waits.
+Until some member commits it, the leaf stays in the tree and the queue's key doesn't rotate; the device that left has already deleted its secrets. A notice lives in the queue for its retention (05, section 5.4). If no member reads it in that time, the leaf stays until someone with the right removes it, or as an unused device (section 4.5, "Unused devices").
 
-Nothing says who commits. The first valid commit for the epoch wins and the others are stale (section 4.5), so several members committing the same leave only cost a commit each. A client SHOULD wait a random time of up to a minute after reading the proposal, read the queue again, and commit only if the leaf is still there. A group where no other member is awake keeps the leaving device in it, and still reading, until one of them reads the queue: the queue keeps its items for its retention (05, section 5.4), and a device that comes back after the epoch moved is asked again by the rule above. A device that stops being used at all leaves the group the way any unused device does (section 4.5, "Unused devices").
-
-A device can't leave its self group (01, section 1.5). The user's `user_id` stays in `admins` after the user leaves; in v0 nobody can change `admins`, so a group whose only admin leaves keeps working but nobody can do what the policy reserves for admins. An app that wants to avoid this hands the role over before the admin leaves, once policy changes exist.
+A device can't leave its self group (01, section 1.5). The user's `user_id` stays in `admins` after the user leaves; whoever hands over the role can take it off the list in the same change.
 
 ## 4.10 Open questions
 
@@ -204,6 +217,6 @@ A device can't leave its self group (01, section 1.5). The user's `user_id` stay
 2. Insider lockout and its recovery (section 4.7, and architecture section 8).
 3. Whether a GroupInfo extension inside the Welcome is the right channel for `SigiloRotation`, or an application message after the Welcome. OpenMLS 0.9.2 supports the extension.
 4. Last-writer-wins on the GroupInfo slot: a member that falls behind and uploads anyway leaves a stale GroupInfo until the next commit. Harmless for safety (an external commit against it is stale), but it delays resync.
-5. Who commits a leave (section 4.9). Any member may, with a random wait to keep the duplicates down. In a large group a designated committer (the lowest leaf index among the members that are awake, say) would spend less, but it needs a rule for when that member isn't awake.
+5. A leave that no member reads within the queue's retention leaves a leaf nobody will take out on its own (section 4.9). Keeping the notice somewhere that doesn't expire, such as next to the GroupInfo slot, would close that.
 6. How a device that sent an external commit knows it won. A commit of the previous epoch that came first is under an outer secret the device can't derive, so it can't read the queue up to its own commit as section 4.5 asks. The implementation doesn't check: if it lost, nothing the device reads opens, and the device resyncs again.
 

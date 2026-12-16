@@ -152,8 +152,8 @@ async fn a_signal_reaches_the_group_and_leaves_no_trace_in_the_history() {
     let signal = bruno.receive(&bruno_group).await.unwrap();
     assert_eq!(signal.len(), 1);
     assert_eq!(
-        (signal[0].sender, signal[0].content.as_slice(), signal[0].ephemeral),
-        (ana.user_id, &b"escribiendo"[..], true)
+        (signal[0].sender, signal[0].content.as_slice(), signal[0].event),
+        (ana.user_id, &b"escribiendo"[..], sigilo_client::Event::Ephemeral)
     );
     // Nobody keeps it, the sender included.
     assert!(bruno.device.history(&bruno_group).unwrap().is_empty());
@@ -170,7 +170,7 @@ async fn a_signal_reaches_the_group_and_leaves_no_trace_in_the_history() {
     let (queue, pushed) = bruno.device.next_event(&mut bruno.connection).await.unwrap();
     assert_eq!(queue, bruno_group);
     assert_eq!(pushed.len(), 1);
-    assert!(pushed[0].ephemeral);
+    assert_eq!(pushed[0].event, sigilo_client::Event::Ephemeral);
 
     // It has to fit the smallest buckets.
     let too_big = ana.device.send_ephemeral(&mut ana.connection, &group, &[7; 2000]).await;

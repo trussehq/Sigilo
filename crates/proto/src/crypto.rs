@@ -39,7 +39,9 @@ pub fn expand_with_label(
         .to_vec()
 }
 
-fn sign_content(label: &str, content: &[u8]) -> Vec<u8> {
+/// What `SignWithLabel` signs (spec/02 §2.5), for a key this crate doesn't hold, like a device's MLS signature key.
+#[must_use]
+pub fn sign_content(label: &str, content: &[u8]) -> Vec<u8> {
     SignContent { label: prefixed(label), content: VLBytes::new(content.to_vec()) }
         .tls_serialize_detached()
         .expect("in-memory serialization")

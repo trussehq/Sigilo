@@ -1,9 +1,10 @@
-//! Leaving a group (spec/04 §4.9): a member can't commit its own removal, so it asks, and any other member commits it.
+//! Leaving a group (spec/04 §4.9): a member can't commit its own removal, so it says it leaves, and the next member
+//! who sends a message or adds someone takes it out.
 
 mod common;
 
 use common::*;
-use sigilo_client::{Error, Member};
+use sigilo_client::{Error, Event, Member, Received};
 
 /// Ana (the admin), Bruno and Carla in one group.
 struct Scene {
@@ -43,88 +44,78 @@ fn sorted(mut ids: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
     ids
 }
 
+fn left(user_id: [u8; 16]) -> Received {
+    Received { sender: user_id, content: Vec::new(), event: Event::Left }
+}
+
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
-async fn a_member_leaves_and_any_other_member_commits_it_whatever_the_policy_says() {
+async fn whoever_speaks_next_takes_out_who_left_whatever_the_policy_says() {
     let mut s = scene().await;
-    // Bruno isn't an admin: he can't take Carla out, but she can leave and he can commit it.
+    // Bruno isn't an admin: he can't take Carla out, but she can leave and he commits it.
     let refused = s.bruno.device.remove(&mut s.bruno.connection, &s.bruno_group, s.carla.user_id, None).await;
     assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
 
     s.carla.device.leave_group(&mut s.carla.connection, &s.carla_group).await.unwrap();
-    assert!(s.carla.device.leaving(&s.carla_group).unwrap());
-    // She is still in until a commit says so, and she sends nothing meanwhile.
-    assert_eq!(users(&s.carla, &s.carla_group).len(), 3);
-    let refused = s.carla.device.send(&mut s.carla.connection, &s.carla_group, b"adios").await;
-    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
-    let refused = s.carla.device.send_ephemeral(&mut s.carla.connection, &s.carla_group, b"adios").await;
-    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+    // She forgets the group at once.
+    let sent = s.carla.device.send(&mut s.carla.connection, &s.carla_group, b"adios").await;
+    assert!(matches!(sent, Err(Error::Removed)), "{sent:?}");
 
-    // Bruno reads the proposal and commits it.
-    assert!(s.bruno.receive(&s.bruno_group).await.unwrap().is_empty());
+    // Bruno is told, once.
+    assert_eq!(s.bruno.receive(&s.bruno_group).await.unwrap(), [left(s.carla.user_id)]);
+    assert_eq!(s.bruno.receive(&s.bruno_group).await.unwrap(), []);
     let carla = Member { user_id: s.carla.user_id, device_id: s.carla.device.device_id() };
     assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap(), [carla]);
-    s.bruno.device.commit_leaves(&mut s.bruno.connection, &s.bruno_group).await.unwrap();
-    assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap(), []);
-    assert_eq!(users(&s.bruno, &s.bruno_group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
-    // Nothing left to commit: it does nothing.
-    assert_eq!(s.bruno.device.commit_leaves(&mut s.bruno.connection, &s.bruno_group).await.unwrap(), []);
-
-    // Carla is out when she reads the commit, and what comes next isn't for her.
-    let out = s.carla.receive(&s.carla_group).await;
-    assert!(matches!(out, Err(Error::Removed)), "{out:?}");
-    assert!(!s.carla.device.leaving(&s.carla_group).unwrap());
-    assert!(matches!(s.carla.device.send(&mut s.carla.connection, &s.carla_group, b"x").await, Err(Error::Removed)));
-    s.ana.receive(&s.group).await.unwrap();
-    s.ana.send(&s.group, b"seguimos sin carla").await;
-    assert_eq!(s.bruno.receive(&s.bruno_group).await.unwrap(), [from(s.ana.user_id, b"seguimos sin carla")]);
-    assert_eq!(users(&s.ana, &s.group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
-    s.bruno.send(&s.bruno_group, b"ok").await;
-    assert_eq!(s.ana.receive(&s.group).await.unwrap(), [from(s.bruno.user_id, b"ok")]);
-}
-
-#[tokio::test]
-#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
-async fn a_commit_that_isnt_a_leave_doesnt_carry_the_proposal_and_the_leaver_asks_again_in_the_next_epoch() {
-    let mut s = scene().await;
-    let mut dario = Person::new(&s.services, "dario").await;
-    s.carla.device.leave_group(&mut s.carla.connection, &s.carla_group).await.unwrap();
-
-    // Ana has the proposal, and adds Dario anyway: the commit adds him and takes nobody out (an add and a
-    // removal in one commit would be invalid, spec/04 §4.5, rule 4).
-    s.ana.receive(&s.group).await.unwrap();
-    assert_eq!(s.ana.device.pending_leaves(&s.group).unwrap().len(), 1);
-    s.ana.device.add_user(&s.ana.directory, &mut s.ana.connection, &s.group, dario.user_id).await.unwrap();
-    assert_eq!(users(&s.ana, &s.group).len(), 4);
-    dario.join().await;
-
-    // The epoch moved on, so the proposal is void. Carla notices when she reads, and asks again.
-    s.bruno.receive(&s.bruno_group).await.unwrap();
-    assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap(), []);
-    assert!(s.carla.receive(&s.carla_group).await.unwrap().is_empty());
-    assert!(s.carla.device.leaving(&s.carla_group).unwrap());
-    s.bruno.receive(&s.bruno_group).await.unwrap();
-    assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap().len(), 1);
-
-    s.bruno.device.commit_leaves(&mut s.bruno.connection, &s.bruno_group).await.unwrap();
-    assert!(matches!(s.carla.receive(&s.carla_group).await, Err(Error::Removed)));
     assert_eq!(users(&s.bruno, &s.bruno_group).len(), 3);
+
+    // Before what he says goes out, she is out.
+    s.bruno.send(&s.bruno_group, b"sin carla").await;
+    assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap(), []);
+    assert_eq!(users(&s.bruno, &s.bruno_group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
+    assert_eq!(s.ana.receive(&s.group).await.unwrap(), [left(s.carla.user_id), from(s.bruno.user_id, b"sin carla")]);
+    assert_eq!(users(&s.ana, &s.group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
+    // And what follows works as before.
+    s.ana.send(&s.group, b"ok").await;
+    assert_eq!(s.bruno.receive(&s.bruno_group).await.unwrap(), [from(s.ana.user_id, b"ok")]);
 }
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
-async fn two_members_commit_the_same_leave_and_the_first_one_wins() {
+async fn the_notice_holds_after_other_commits_and_two_members_can_commit_it() {
     let mut s = scene().await;
     s.carla.device.leave_group(&mut s.carla.connection, &s.carla_group).await.unwrap();
     s.ana.receive(&s.group).await.unwrap();
-    s.bruno.receive(&s.bruno_group).await.unwrap();
+    // The group moves on by a commit that doesn't touch Carla, before anyone takes her out.
+    let mut rules = s.ana.device.rules(&s.group).unwrap();
+    rules.add_members = sigilo_client::PolicyActor::Everyone;
+    s.ana.device.set_rules(&mut s.ana.connection, &s.group, &rules).await.unwrap();
 
-    s.ana.device.commit_leaves(&mut s.ana.connection, &s.group).await.unwrap();
-    // Bruno reads Ana's commit before he commits, so there is nothing left for him to do.
-    assert_eq!(s.bruno.device.commit_leaves(&mut s.bruno.connection, &s.bruno_group).await.unwrap(), []);
-    assert_eq!(users(&s.bruno, &s.bruno_group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
-    s.bruno.send(&s.bruno_group, b"hola").await;
-    assert_eq!(s.ana.receive(&s.group).await.unwrap(), [from(s.bruno.user_id, b"hola")]);
+    assert_eq!(s.bruno.receive(&s.bruno_group).await.unwrap(), [left(s.carla.user_id)]);
+    assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap().len(), 1);
+    s.bruno.device.commit_leaves(&mut s.bruno.connection, &s.bruno_group).await.unwrap();
+    // Ana reads Bruno's commit before she would commit, so there is nothing left for her to do.
+    assert_eq!(s.ana.device.commit_leaves(&mut s.ana.connection, &s.group).await.unwrap(), []);
+    assert_eq!(users(&s.ana, &s.group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn an_old_notice_doesnt_take_out_someone_who_came_back() {
+    let mut s = scene().await;
+    s.carla.device.leave_group(&mut s.carla.connection, &s.carla_group).await.unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+
+    // Adding her again takes the old leaf out first.
+    s.ana.device.add_user(&s.ana.directory, &mut s.ana.connection, &s.group, s.carla.user_id).await.unwrap();
+    let back = s.carla.join().await;
+    assert_eq!(back, s.carla_group);
+    assert_eq!(s.ana.device.pending_leaves(&s.group).unwrap(), []);
+
+    s.bruno.receive(&s.bruno_group).await.unwrap();
+    assert_eq!(s.bruno.device.pending_leaves(&s.bruno_group).unwrap(), []);
+    s.bruno.send(&s.bruno_group, b"hola de nuevo").await;
+    assert_eq!(s.carla.receive(&back).await.unwrap(), [from(s.bruno.user_id, b"hola de nuevo")]);
+    assert_eq!(users(&s.bruno, &s.bruno_group).len(), 3);
 }
 
 #[tokio::test]
@@ -137,14 +128,13 @@ async fn leaving_takes_the_users_other_devices_with_it() {
     s.carla.receive(&s.carla_group).await.unwrap();
     assert_eq!(s.ana.device.members(&s.group).unwrap().len(), 4);
 
-    // The phone takes the tablet out, and then asks to go itself.
+    // The phone takes the tablet out, and then says it goes.
     s.carla.device.leave_group(&mut s.carla.connection, &s.carla_group).await.unwrap();
     assert!(matches!(tablet.receive(&tablet_group).await, Err(Error::Removed)));
-    s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.receive(&s.group).await.unwrap(), [left(s.carla.user_id)]);
     assert_eq!(s.ana.device.members(&s.group).unwrap().len(), 3);
 
     s.ana.device.commit_leaves(&mut s.ana.connection, &s.group).await.unwrap();
-    assert!(matches!(s.carla.receive(&s.carla_group).await, Err(Error::Removed)));
     assert_eq!(users(&s.ana, &s.group), sorted(vec![s.ana.user_id, s.bruno.user_id]));
 }
 
@@ -160,7 +150,6 @@ async fn the_last_device_just_forgets_the_group_and_nobody_leaves_a_self_group()
     let alone = ana.device.create_group(&mut ana.connection).await.unwrap();
     ana.send(&alone, b"nota").await;
     ana.device.leave_group(&mut ana.connection, &alone).await.unwrap();
-    assert!(!ana.device.leaving(&alone).unwrap());
     let sent = ana.device.send(&mut ana.connection, &alone, b"mas").await;
     assert!(matches!(sent, Err(Error::Removed)), "{sent:?}");
     // What was said stays in the history; the app decides what to do with it.

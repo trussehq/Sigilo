@@ -1,6 +1,6 @@
 //! spec/01 §1.3 and spec/04: Sigilo's credential and MLS extensions.
 
-use crate::crypto::{sign_with_label, verify_with_label};
+use crate::crypto::{sign_content, sign_with_label, verify_with_label};
 use ed25519_dalek::SigningKey;
 use tls_codec::{Serialize, TlsDeserialize, TlsDeserializeBytes, TlsSerialize, TlsSize, VLBytes};
 
@@ -265,12 +265,42 @@ impl Revocation {
     }
 }
 
+/// spec/04 §4.9: the content a device signs with its leaf's signature key to leave a group. It names the leaf by its
+/// encryption key, so the same words don't take the device out again if it comes back with a new leaf.
+#[must_use]
+pub fn leave_content(group_id: &[u8], encryption_key: &[u8]) -> Vec<u8> {
+    let tbs = tbs(&LeaveTbs {
+        group_id: VLBytes::new(group_id.to_vec()),
+        encryption_key: VLBytes::new(encryption_key.to_vec()),
+    });
+    sign_content("leave", &tbs)
+}
+
+#[derive(TlsSize, TlsSerialize)]
+struct LeaveTbs {
+    group_id: VLBytes,
+    encryption_key: VLBytes,
+}
+
+/// spec/04 §4.9: what a device says to leave a group, in a `message` envelope in the place of an MLS message. It
+/// starts with MLS's reserved protocol version, zero, so it can't be taken for one, and the delivery service can't
+/// tell it from any other message.
+#[derive(Debug, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct LeaveNotice {
+    pub version: u16,
+    pub leaf_index: u32,
+    /// Over [`leave_content`].
+    pub signature: VLBytes,
+}
+
 /// What a removal proof proves (spec/04 §4.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
 #[repr(u8)]
 pub enum RemovalProofType {
     Revocation = 1,
     HostRemoval = 2,
+    /// The leaf itself asked to go (spec/04 §4.9).
+    Leave = 3,
 }
 
 #[derive(Debug, Clone, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
@@ -308,11 +338,33 @@ impl RemovalProof {
         }
     }
 
+    /// The proof that the leaf at `leaf_index` asked to go: the signature of its own [`LeaveNotice`].
+    pub fn leave(leaf_index: u32, signature: Vec<u8>) -> Self {
+        Self { leaf_index, kind: RemovalProofType::Leave, at: 0, signature: VLBytes::new(signature) }
+    }
+
+    /// Whether a [`RemovalProofType::Leave`] holds: it takes the leaf's keys, which [`RemovalProof::verify`] doesn't get.
+    #[must_use]
+    pub fn verify_leave(&self, group_id: &[u8], signature_key: &[u8], encryption_key: &[u8]) -> bool {
+        self.kind == RemovalProofType::Leave
+            && verify_with_label(
+                signature_key,
+                "leave",
+                &tbs(&LeaveTbs {
+                    group_id: VLBytes::new(group_id.to_vec()),
+                    encryption_key: VLBytes::new(encryption_key.to_vec()),
+                }),
+                self.signature.as_slice(),
+            )
+    }
+
     /// Whether this proves that `leaf` may go (spec/04 §4.5): it depends only on the proof and the group.
+    /// A [`RemovalProofType::Leave`] is checked with [`RemovalProof::verify_leave`].
     #[must_use]
     pub fn verify(&self, leaf: &DeviceCredential, host_removal_key: &[u8]) -> bool {
         let (user_id, device_id) = (leaf.user_id, leaf.device_id);
         match self.kind {
+            RemovalProofType::Leave => false,
             RemovalProofType::Revocation => verify_with_label(
                 leaf.identity_key.as_slice(),
                 "device revocation",
@@ -369,6 +421,24 @@ mod tests {
         };
         let bytes = request.tls_serialize_detached().unwrap();
         assert_eq!(DeviceApprovalRequest::tls_deserialize_exact(&bytes).unwrap(), request);
+    }
+
+    #[test]
+    fn a_leave_holds_only_for_its_group_its_leaf_and_the_key_that_signed_it() {
+        use ed25519_dalek::Signer;
+        let device = SigningKey::from_bytes(&[5; 32]);
+        let public = device.verifying_key().to_bytes();
+        let signature = device.sign(&leave_content(b"group", b"leaf key")).to_bytes().to_vec();
+        let proof = RemovalProof::leave(1, signature);
+        assert!(proof.verify_leave(b"group", &public, b"leaf key"));
+        // Another group, the leaf the device has after coming back, and somebody else's key.
+        assert!(!proof.verify_leave(b"other", &public, b"leaf key"));
+        assert!(!proof.verify_leave(b"group", &public, b"new leaf key"));
+        let other = SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes();
+        assert!(!proof.verify_leave(b"group", &other, b"leaf key"));
+        // It isn't a revocation or a host removal.
+        let leaf = DeviceCredential::issue(&device, [7; 16], [8; 16], b"signature key", 100);
+        assert!(!proof.verify(&leaf, &public));
     }
 
     #[test]

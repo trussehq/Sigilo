@@ -17,7 +17,8 @@ What the code does today against the specification, and what it leaves for later
 | Attachments (the pre-signed URLs) | 05 §5.8 | The content format is outside v0 |
 | Backup box: server, entries, restore, revocation of writers | 09 | |
 | Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
-| Leaving a group: the user's other devices out, a `Remove` proposal, any member commits it, asked again when the epoch moves | 04 §4.9 | The app decides when a member commits (`commit_leaves`) |
+| Leaving a group: the user's other devices out, a signed notice that stays good across epochs, the next member who speaks or adds commits it | 04 §4.9 | The app is told with a `Left` event and doesn't have to do anything |
+| Changing a group's rules: admins and who may add, remove and change settings | 04 §4.3, §4.5 | |
 | Ephemeral envelopes: send, receive, short life, an allowance of their own | 03 §3.1, 05 §5.4 | The SDK sends and receives bytes; what a signal says (typing, a read receipt) is the app's |
 
 ## Not done yet
@@ -45,8 +46,8 @@ What the code does today against the specification, and what it leaves for later
 
 **Groups (04)**
 - A device that sent an external commit doesn't check that it won (04 §4.10, item 6). *shortcut*
-- Changing a group's policy: the SDK can't, so `admins` never changes and a group whose only admin leaves has nobody to do what the policy reserves for admins (04 §4.9).
-- Nothing tells the app that a member asked to leave: it asks `pending_leaves()` after receiving, and calls `commit_leaves()` after a random wait (04 §4.9). A device that is leaving only gets out while it keeps reading the group.
+- Of a group's policy, the SDK changes `admins`, `add_members`, `remove_members` and `change_settings`; not `max_leaves` or `disappearing_seconds`, and it doesn't move a group to a new queue or change a profile (04 §4.5, §4.7).
+- A leave that no member reads within the queue's retention stays as a leaf until someone removes it, and nothing removes unused devices yet (04 §4.9, §4.5).
 - Two rotations before anyone registers the first lose the middle secret. *shortcut*
 - A revoked device keeps receiving until a member runs `remove_revoked_devices`. *shortcut*
 
