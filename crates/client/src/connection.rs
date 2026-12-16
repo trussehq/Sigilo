@@ -97,3 +97,16 @@ async fn receive(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
     }
     Err(Error::Refused("connection closed"))
 }
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn a_wss_address_is_spoken_to_over_tls() {
+        // Nothing answers the handshake: what matters is that it's tried, not refused for lack of TLS.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/v0/ws", listener.local_addr().unwrap());
+        tokio::spawn(async move { drop(listener.accept().await) });
+        let error = super::Connection::connect(&url).await.err().expect("nobody is there");
+        assert!(!format!("{error:?}").contains("TLS support"), "{error:?}");
+    }
+}

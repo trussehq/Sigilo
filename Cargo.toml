@@ -32,8 +32,8 @@ tempfile = "3"
 rand = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 axum = { version = "0.8", features = ["ws"] }
-sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio"] }
-tokio-tungstenite = "0.28"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 base64 = "0.22"
 rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
