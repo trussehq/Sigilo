@@ -72,8 +72,14 @@ async fn a_new_device_is_approved_and_ends_up_in_every_group_of_its_user() {
 
     let mut tablet = enroll(&services, &mut ana).await;
 
-    // The phone brings the tablet into the group Bruno is in; Bruno sees an ordinary Add.
+    // The phone brings the tablet into the group Bruno is in; Bruno sees an ordinary Add. Doing it, the phone
+    // reads what was waiting there: the call doesn't return it, and it isn't lost.
+    ana.device.keep_received();
+    bruno.send(&bruno_group, b"antes de la tablet").await;
     assert_eq!(ana.device.add_own_devices(&ana.directory, &mut ana.connection).await.unwrap(), Vec::<Vec<u8>>::new());
+    let read = ana.device.take_received();
+    assert!(read.contains(&(group.clone(), from(bruno.user_id, b"antes de la tablet"))), "{read:?}");
+    assert_eq!(ana.device.take_received(), []);
     let tablet_group = tablet.join().await;
     assert_eq!(tablet_group, group);
     bruno.receive(&bruno_group).await.unwrap();

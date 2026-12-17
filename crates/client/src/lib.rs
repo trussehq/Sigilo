@@ -45,6 +45,8 @@ pub async fn attachment_url(connection: &mut Connection, id: [u8; 16]) -> Result
     let answer = frames::AttachmentUrl::tls_deserialize_exact(body).map_err(Error::transport)?;
     String::from_utf8(answer.download_url.as_slice().to_vec()).map_err(Error::transport)
 }
+use std::cell::RefCell;
+
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_libcrux_crypto::CryptoProvider;
@@ -119,7 +121,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     pub sender: [u8; 16],
     pub content: Vec<u8>,
@@ -172,6 +174,8 @@ pub struct Device {
     credential: CredentialWithKey,
     pub user_id: [u8; 16],
     token_min_age: u64,
+    /// What was read and not taken yet, for an application that asked with [`Device::keep_received`].
+    unread: Option<RefCell<Vec<(GroupId, Received)>>>,
 }
 
 struct GroupRow {
@@ -432,7 +436,7 @@ impl Device {
         tx.execute("INSERT INTO pins VALUES (?, ?)", params![user_id, identity.verifying_key().to_bytes().to_vec()])?;
         tx.commit()?;
         let credential = CredentialWithKey { credential, signature_key: signer.public().into() };
-        Ok(Self { db, crypto, signer, credential, user_id, token_min_age: TOKEN_MIN_AGE })
+        Ok(Self { db, crypto, signer, credential, user_id, token_min_age: TOKEN_MIN_AGE, unread: None })
     }
 
     /// Opens a device made with [`Device::create`]. A wrong key is refused.
@@ -452,7 +456,15 @@ impl Device {
             credential: Credential::new(CredentialType::Other(mls::CREDENTIAL_DEVICE), credential),
             signature_key: public.into(),
         };
-        Ok(Self { db, crypto, signer, credential, user_id: array(user_id)?, token_min_age: TOKEN_MIN_AGE })
+        Ok(Self {
+            db,
+            crypto,
+            signer,
+            credential,
+            user_id: array(user_id)?,
+            token_min_age: TOKEN_MIN_AGE,
+            unread: None,
+        })
     }
 
     /// This device's ID, the one in its credential.
@@ -490,6 +502,18 @@ impl Device {
         let mut statement = self.db.prepare("SELECT group_id FROM groups ORDER BY rowid")?;
         let groups = statement.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         Ok(groups)
+    }
+
+    /// Whether this device is still in the group: false once it was removed or left.
+    pub fn is_active(&self, group: &[u8]) -> Result<bool, Error> {
+        Ok(self.group_row(group)?.active)
+    }
+
+    /// The mailboxes this device made, the oldest first: an application reads each with [`Device::join`].
+    pub fn mailboxes(&self) -> Result<Vec<[u8; 16]>, Error> {
+        let mut statement = self.db.prepare("SELECT mailbox_id FROM mailboxes ORDER BY rowid")?;
+        let ids = statement.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ids)
     }
 
     pub fn history(&self, group: &[u8]) -> Result<Vec<Stored>, Error> {
@@ -892,46 +916,67 @@ impl Device {
     /// returns the group it belongs to and the messages it brought (a commit brings none). Where a push
     /// doesn't follow the last one this device has, it reads the queue instead. When the queue's key changes,
     /// it subscribes again with the new one. Nothing else can use the connection while this waits, so an
-    /// application that also sends puts it in a `select!`.
+    /// application that also sends puts [`Connection::next_push`] in a `select!` and gives what comes to
+    /// [`Device::handle_push`]: dropping this future half way through a push would leave a request unanswered.
     pub async fn next_event(&mut self, connection: &mut Connection) -> Result<(GroupId, Vec<Received>), Error> {
         loop {
             let pushed = connection.next_push().await?;
-            let queue_id = match &pushed {
-                Pushed::Item(push) => push.queue_id,
-                Pushed::Ended(queue_id) => *queue_id,
-            };
-            // A push for a queue this device doesn't have, or has left: nothing to do.
-            let group: Option<Vec<u8>> = self
-                .db
-                .query_row("SELECT group_id FROM groups WHERE queue_id = ? AND active", [&queue_id[..]], |r| r.get(0))
-                .optional()?;
-            let Some(group) = group else { continue };
-            let Pushed::Item(push) = pushed else {
-                // Reads up to the new key and subscribes with it; a removed device finds that out here.
-                let received = self.subscribe(connection, &group).await?;
-                if received.is_empty() {
-                    continue;
-                }
-                return Ok((group, received));
-            };
-            let row = self.group_row(&group)?;
-            let item = &push.item;
-            let received = if item.seq <= row.cursor {
-                continue;
-            } else if item.seq != row.cursor + 1 {
-                // A gap: something earlier didn't come, so read it all.
-                self.receive(connection, &group).await?
-            } else {
-                match self.apply(&group, item)? {
-                    Applied::Message(message) => vec![message],
-                    Applied::Removed => return Err(Error::Removed),
-                    // A commit leaves work: register the rotation, upload the GroupInfo, deliver the Welcomes.
-                    Applied::Commit | Applied::OwnCommit => self.sync(connection, &group).await?.0,
-                    Applied::Skipped => Vec::new(),
-                }
-            };
-            return Ok((group, received));
+            if let Some(event) = self.handle_push(connection, pushed).await? {
+                return Ok(event);
+            }
         }
+    }
+
+    /// From now on, keeps everything this device reads for [`Device::take_received`]. Many operations read a group
+    /// before they act, and not all of them return what they found: an application that shows messages as they
+    /// arrive takes them from there after each operation, and ignores what the operations return.
+    pub fn keep_received(&mut self) {
+        self.unread.get_or_insert_with(Default::default);
+    }
+
+    /// What was read since the last call, in order, each with its group.
+    pub fn take_received(&mut self) -> Vec<(GroupId, Received)> {
+        self.unread.as_mut().map(|unread| std::mem::take(unread.get_mut())).unwrap_or_default()
+    }
+
+    /// Applies one push, as [`Device::next_event`] does. `None` when there is nothing to tell.
+    pub async fn handle_push(
+        &mut self,
+        connection: &mut Connection,
+        pushed: Pushed,
+    ) -> Result<Option<(GroupId, Vec<Received>)>, Error> {
+        let queue_id = match &pushed {
+            Pushed::Item(push) => push.queue_id,
+            Pushed::Ended(queue_id) => *queue_id,
+        };
+        // A push for a queue this device doesn't have, or has left: nothing to do.
+        let group: Option<Vec<u8>> = self
+            .db
+            .query_row("SELECT group_id FROM groups WHERE queue_id = ? AND active", [&queue_id[..]], |r| r.get(0))
+            .optional()?;
+        let Some(group) = group else { return Ok(None) };
+        let Pushed::Item(push) = pushed else {
+            // Reads up to the new key and subscribes with it; a removed device finds that out here.
+            let received = self.subscribe(connection, &group).await?;
+            return Ok((!received.is_empty()).then_some((group, received)));
+        };
+        let row = self.group_row(&group)?;
+        let item = &push.item;
+        let received = if item.seq <= row.cursor {
+            return Ok(None);
+        } else if item.seq != row.cursor + 1 {
+            // A gap: something earlier didn't come, so read it all.
+            self.receive(connection, &group).await?
+        } else {
+            match self.apply(&group, item)? {
+                Applied::Message(message) => vec![message],
+                Applied::Removed => return Err(Error::Removed),
+                // A commit leaves work: register the rotation, upload the GroupInfo, deliver the Welcomes.
+                Applied::Commit | Applied::OwnCommit => self.sync(connection, &group).await?.0,
+                Applied::Skipped => Vec::new(),
+            }
+        };
+        Ok(Some((group, received)))
     }
 
     /// Returns what arrived and whether this device's own pending commit won.
@@ -1187,6 +1232,9 @@ impl Device {
         };
         self.db.execute("UPDATE groups SET cursor = ? WHERE group_id = ?", params![item.seq as i64, group])?;
         tx.commit()?;
+        if let (Some(unread), Applied::Message(message)) = (&self.unread, &applied) {
+            unread.borrow_mut().push((group.to_vec(), message.clone()));
+        }
         Ok(applied)
     }
 

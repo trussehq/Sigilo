@@ -17,6 +17,7 @@ pub struct Connection {
     last_request_id: u64,
     /// What the server pushed while this side was waiting for the answer to something else.
     pushed: VecDeque<Pushed>,
+    closed: bool,
 }
 
 impl Connection {
@@ -26,7 +27,17 @@ impl Connection {
         if hello.version != 0 {
             return Err(Error::Refused("unknown protocol version"));
         }
-        Ok(Self { socket, nonce: hello.nonce, last_request_id: 0, pushed: VecDeque::new() })
+        Ok(Self { socket, nonce: hello.nonce, last_request_id: 0, pushed: VecDeque::new(), closed: false })
+    }
+
+    /// Whether the socket failed or lost its place: nothing more can be done with it, connect again. An error
+    /// the server answered with doesn't close it.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    async fn read(&mut self) -> Result<Vec<u8>, Error> {
+        receive(&mut self.socket).await.inspect_err(|_| self.closed = true)
     }
 
     /// Sends a request, signed with `key` when the operation needs one.
@@ -51,10 +62,10 @@ impl Connection {
         let frame = ClientFrame { request_id, request_type, body, signature: VLBytes::new(signature) }
             .tls_serialize_detached()
             .map_err(Error::transport)?;
-        self.socket.send(Message::Binary(frame.into())).await.map_err(Error::transport)?;
+        let sent = self.socket.send(Message::Binary(frame.into())).await;
+        sent.inspect_err(|_| self.closed = true).map_err(Error::transport)?;
         let response = loop {
-            let response =
-                Response::tls_deserialize_exact(receive(&mut self.socket).await?).map_err(Error::transport)?;
+            let response = Response::tls_deserialize_exact(self.read().await?).map_err(Error::transport)?;
             // What the server pushes can come between a request and its answer: keep it for `next_push`.
             if response.request_id == 0 {
                 self.pushed.push_back(push_of(&response)?);
@@ -63,6 +74,7 @@ impl Connection {
             break response;
         };
         if response.request_id != request_id {
+            self.closed = true;
             return Err(Error::Refused("response to another request"));
         }
         match response.status {
@@ -81,7 +93,7 @@ impl Connection {
         if let Some(push) = self.pushed.pop_front() {
             return Ok(push);
         }
-        let response = Response::tls_deserialize_exact(receive(&mut self.socket).await?).map_err(Error::transport)?;
+        let response = Response::tls_deserialize_exact(self.read().await?).map_err(Error::transport)?;
         if response.request_id != 0 {
             return Err(Error::Refused("an answer nobody asked for"));
         }

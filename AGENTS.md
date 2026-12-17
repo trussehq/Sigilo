@@ -21,7 +21,7 @@ cargo test --locked -- --include-ignored    # needs SIGILO_TEST_DATABASE_URL, an
                                             # and the SIGILO_TEST_S3_* that scripts/test-store.sh prints
 ```
 
-Without a Rust toolchain, `scripts/cargo.sh <args>` runs the same in Docker.
+Without a Rust toolchain, `scripts/cargo.sh <args>` runs the same in Docker. With one on Linux, the Tauri plugin needs `libwebkit2gtk-4.1-dev` (or your distribution's name for it).
 
 ## This repository is public
 

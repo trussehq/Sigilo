@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-trust-new-identity"
+description = "Enables the trust_new_identity command without any pre-configured scope."
+commands.allow = ["trust_new_identity"]
+
+[[permission]]
+identifier = "deny-trust-new-identity"
+description = "Denies the trust_new_identity command without any pre-configured scope."
+commands.deny = ["trust_new_identity"]

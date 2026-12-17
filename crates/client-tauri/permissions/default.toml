@@ -1,0 +1,19 @@
+[default]
+description = """
+Messaging as the signed-in user. Two commands are left out, because each gives away more than a message can:
+`allow-approve-device` lets another device read everything from then on, and `allow-trust-new-identity` accepts
+that a contact is who the directory now says. Grant them only to a screen that asks the user first.
+"""
+permissions = [
+    "allow-connect",
+    "allow-disconnect",
+    "allow-set-token",
+    "allow-lookup",
+    "allow-create-group",
+    "allow-add-user",
+    "allow-remove-user",
+    "allow-leave-group",
+    "allow-groups",
+    "allow-history",
+    "allow-send",
+]

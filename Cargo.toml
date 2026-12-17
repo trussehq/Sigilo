@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/proto", "crates/server", "crates/client", "crates/directory", "crates/hostjwt", "crates/issuer", "crates/webhook"]
+members = ["crates/proto", "crates/server", "crates/client", "crates/client-tauri", "crates/directory", "crates/hostjwt", "crates/issuer", "crates/webhook"]
 resolver = "2"
 
 [workspace.package]

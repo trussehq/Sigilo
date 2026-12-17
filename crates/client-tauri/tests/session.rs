@@ -1,0 +1,270 @@
+//! The plugin's sessions against the real services, without a webview: what the commands ask and what the
+//! channel tells.
+
+#[path = "../../client/tests/common/mod.rs"]
+mod common;
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use common::*;
+use serde_json::{json, Value};
+use tauri_plugin_sigilo::{
+    session::{Request, Session},
+    Config, IssuerConfig, Outgoing,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    task::JoinHandle,
+};
+
+/// One installation of the application: its data folder survives a restart.
+struct App {
+    config: Arc<Config>,
+    dir: tempfile::TempDir,
+    token: String,
+}
+
+struct Running {
+    status: Value,
+    session: Option<Session>,
+    events: mpsc::UnboundedReceiver<Value>,
+}
+
+impl App {
+    fn new(mut config: Config, host: &Host, subject: &str) -> Self {
+        config.poll_every = Duration::from_millis(200);
+        Self { config: Arc::new(config), dir: tempfile::tempdir().unwrap(), token: host.token(subject, false) }
+    }
+
+    async fn start(&self) -> Running {
+        let (sender, events) = mpsc::unbounded_channel();
+        let sink = Box::new(move |event| drop(sender.send(event)));
+        let dir = self.dir.path().to_path_buf();
+        let (status, session) = Session::start(self.config.clone(), dir, self.token.clone(), sink).await.unwrap();
+        Running { status, session, events }
+    }
+}
+
+fn config(delivery: &str, directory: &str) -> Config {
+    Config::new(delivery, directory, |user| Ok([user[0]; 32]))
+}
+
+impl Running {
+    async fn ask(&self, request: Request) -> Value {
+        self.session.as_ref().expect("connected").request(request).await.unwrap()
+    }
+
+    async fn refused(&self, request: Request) -> &'static str {
+        self.session.as_ref().expect("connected").request(request).await.unwrap_err().code
+    }
+
+    /// The next event of this type; the ones before it are passed over.
+    #[track_caller]
+    fn event<'a>(&'a mut self, kind: &'a str) -> impl std::future::Future<Output = Value> + 'a {
+        let caller = std::panic::Location::caller();
+        self.wait_for(kind, caller)
+    }
+
+    async fn wait_for(&mut self, kind: &str, caller: &std::panic::Location<'_>) -> Value {
+        let wait = async {
+            loop {
+                let event = self.events.recv().await.expect("the session is running");
+                assert_ne!(event["type"], "error", "{event}");
+                if event["type"] == kind {
+                    return event;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no {kind} event at {caller}"))
+    }
+
+    fn user_id(&self) -> String {
+        self.status["userId"].as_str().expect("ready").into()
+    }
+}
+
+fn text(text: &str) -> Outgoing {
+    Outgoing { text: Some(text.into()), ..Default::default() }
+}
+
+fn subject(name: &str) -> String {
+    format!("{name}-{:x}", rand::random::<u64>())
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn two_people_talk_through_the_plugin_and_one_is_taken_out() {
+    let services = services().await;
+    let (ana_is, bruno_is) = (subject("ana"), subject("bruno"));
+    let ana_app = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let bruno_app = App::new(config(&services.delivery, &services.directory), &services.host, &bruno_is);
+    let (ana, mut bruno) = (ana_app.start().await, bruno_app.start().await);
+    assert_eq!(ana.status["state"], "ready");
+
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    let bruno_id = ana.ask(Request::Lookup(bruno_is.clone())).await.as_str().unwrap().to_string();
+    assert_eq!(bruno_id, bruno.user_id());
+    ana.ask(Request::AddUser { group: group.clone(), user_id: bruno_id.clone() }).await;
+    assert_eq!(bruno.event("joined").await["group"], *group);
+
+    // What is sent arrives on its own, under the ID the sender got.
+    let id = ana.ask(Request::Send { group: group.clone(), message: text("hola") }).await;
+    let got = bruno.event("messages").await;
+    let message = &got["messages"][0];
+    assert_eq!((&got["group"], &message["text"], &message["id"]), (&json!(group), &json!("hola"), &id));
+    assert_eq!(message["sender"], *ana.user_id());
+
+    // A reply names it, and a delete says nothing.
+    let mut ana = ana;
+    let reply = Outgoing { in_reply_to: id.as_str().map(Into::into), ..text("buenas") };
+    bruno.ask(Request::Send { group: group.clone(), message: reply }).await;
+    assert_eq!(ana.event("messages").await["messages"][0]["inReplyTo"], id);
+    let delete = Outgoing { replaces: id.as_str().map(Into::into), ..Default::default() };
+    ana.ask(Request::Send { group: group.clone(), message: delete }).await;
+    let deletion = bruno.event("messages").await["messages"][0].clone();
+    assert_eq!((&deletion["replaces"], &deletion["text"]), (&id, &Value::Null));
+
+    let bad = Outgoing { in_reply_to: Some("abc".into()), ..text("x") };
+    assert_eq!(ana.refused(Request::Send { group: group.clone(), message: bad }).await, "refused");
+
+    // The groups and what was said are there, and the group of the user's own devices isn't shown.
+    let groups = ana.ask(Request::Groups).await;
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    assert_eq!(groups[0]["members"].as_array().unwrap().len(), 2);
+    let history = ana.ask(Request::History { group: group.clone() }).await;
+    let texts: Vec<_> = history.as_array().unwrap().iter().map(|m| m["text"].clone()).collect();
+    assert_eq!(texts, [json!("hola"), json!("buenas"), Value::Null]);
+
+    ana.ask(Request::RemoveUser { group: group.clone(), user_id: bruno_id }).await;
+    assert_eq!(bruno.event("removed").await["group"], *group);
+    assert_eq!(bruno.refused(Request::Send { group: group.clone(), message: text("?") }).await, "removed");
+    assert_eq!(bruno.ask(Request::Groups).await[0]["active"], false);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_second_computer_waits_to_be_approved_and_then_gets_every_group() {
+    let services = services().await;
+    let ana_is = subject("ana");
+    let office = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let ana = office.start().await;
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+
+    let waiting = home.start().await;
+    assert_eq!((&waiting.status["state"], waiting.session.is_none()), (&json!("needsApproval"), true));
+    let request = waiting.status["request"].as_str().unwrap().to_string();
+    // Asking again, as after closing the application, shows the same.
+    assert_eq!(home.start().await.status["request"], *request);
+    ana.ask(Request::ApproveDevice { request }).await;
+
+    let mut second = home.start().await;
+    assert_eq!(second.status["state"], "ready");
+    assert_eq!(second.event("joined").await["group"], *group);
+    ana.ask(Request::Send { group: group.clone(), message: text("desde la oficina") }).await;
+    assert_eq!(second.event("messages").await["messages"][0]["text"], "desde la oficina");
+
+    // Restarted, it's the same device with its history.
+    let device = second.status["deviceId"].clone();
+    second.session.take().unwrap().stop().await;
+    let again = home.start().await;
+    assert_eq!(again.status["deviceId"], device);
+    let history = again.ask(Request::History { group }).await;
+    assert_eq!(history[0]["text"], "desde la oficina");
+}
+
+/// Forwards to the delivery service until cut.
+struct Cable {
+    url: String,
+    links: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl Cable {
+    async fn to(delivery: &str) -> Self {
+        let server = delivery.trim_start_matches("ws://").trim_end_matches("/v0/ws").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
+        let links: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
+        let open = links.clone();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let server = server.clone();
+                open.lock().unwrap().push(tokio::spawn(async move {
+                    let mut far = TcpStream::connect(server).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                }));
+            }
+        });
+        Self { url, links }
+    }
+
+    fn cut(&self) {
+        self.links.lock().unwrap().drain(..).for_each(|link| link.abort());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_dropped_connection_comes_back_and_nothing_is_lost() {
+    let services = services().await;
+    let cable = Cable::to(&services.delivery).await;
+    let (ana_is, bruno_is) = (subject("ana"), subject("bruno"));
+    let ana_app = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let bruno_app = App::new(config(&cable.url, &services.directory), &services.host, &bruno_is);
+    let (ana, mut bruno) = (ana_app.start().await, bruno_app.start().await);
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    ana.ask(Request::AddUser { group: group.clone(), user_id: bruno.user_id() }).await;
+    bruno.event("joined").await;
+
+    cable.cut();
+    ana.ask(Request::Send { group: group.clone(), message: text("mientras no estabas") }).await;
+    bruno.event("offline").await;
+    bruno.event("online").await;
+    assert_eq!(bruno.event("messages").await["messages"][0]["text"], "mientras no estabas");
+    // And it keeps listening.
+    ana.ask(Request::Send { group, message: text("volviste") }).await;
+    assert_eq!(bruno.event("messages").await["messages"][0]["text"], "volviste");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn where_a_mailbox_and_a_group_cost_a_token_the_session_fetches_them() {
+    let services = token_services(64).await;
+    let directory_url = {
+        let host = &services.host;
+        let config = sigilo_directory::Config::new(
+            "sigilo".into(),
+            host.jwks(),
+            host.hmac_key.clone(),
+            host.removal_key.clone(),
+        );
+        let router = sigilo_directory::app(services.pool.clone(), config).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        url
+    };
+    let app = |min_age_seconds| {
+        let mut config = config(&services.delivery, &directory_url);
+        config.issuer = Some(IssuerConfig {
+            url: services.issuer.clone(),
+            issuer_name: ISSUER_NAME.into(),
+            origin_name: ORIGIN_NAME.into(),
+            min_age_seconds,
+        });
+        App::new(config, &services.host, &subject("ana"))
+    };
+    let ready = app(Some(0));
+    ready.start().await.ask(Request::CreateGroup).await;
+    // With the hour the SDK waits, the session is up and says why it can't yet.
+    let new = app(None);
+    let waiting = new.start().await;
+    assert_eq!(waiting.status["state"], "ready");
+    assert_eq!(waiting.refused(Request::CreateGroup).await, "noToken");
+}

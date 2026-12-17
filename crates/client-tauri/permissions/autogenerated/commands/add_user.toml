@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-add-user"
+description = "Enables the add_user command without any pre-configured scope."
+commands.allow = ["add_user"]
+
+[[permission]]
+identifier = "deny-add-user"
+description = "Denies the add_user command without any pre-configured scope."
+commands.deny = ["add_user"]
