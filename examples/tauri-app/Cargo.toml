@@ -1,0 +1,18 @@
+# Its own workspace (the empty table at the bottom): it has its own lockfile and the workspace CI doesn't build it.
+[package]
+name = "sigilo-example-app"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+tauri = "2"
+tauri-plugin-sigilo = { path = "../../crates/client-tauri" }
+serde_json = "1"
+rand = "0.9"
+
+[build-dependencies]
+tauri-build = "2"
+
+[workspace]

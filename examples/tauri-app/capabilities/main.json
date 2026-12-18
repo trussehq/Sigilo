@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The ordinary window: it can chat but can't approve devices or accept a changed identity.",
+  "windows": ["main"],
+  "permissions": ["sigilo:default"]
+}

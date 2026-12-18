@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sigilo example</title>
+  <style>
+    body { font: 14px sans-serif; margin: 1rem; }
+    #log { border: 1px solid #999; height: 16rem; overflow: auto; padding: .5rem; white-space: pre-wrap; }
+    input { width: 18rem; }
+  </style>
+</head>
+<body>
+  <h3 id="who"></h3>
+  <p id="status">not connected</p>
+  <p>
+    <button id="connect">connect</button>
+    <button id="new-group">new group</button>
+    <input id="subject" placeholder="who to add (a name of the login)">
+    <button id="add">add</button>
+  </p>
+  <p>
+    <select id="group"></select>
+    <input id="text" placeholder="message">
+    <button id="send">send</button>
+  </p>
+  <div id="log"></div>
+  <script src="common.js"></script>
+  <script src="selftest.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

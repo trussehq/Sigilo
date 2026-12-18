@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sigilo example",
+  "version": "0.0.0",
+  "identifier": "invalid.sigilo.example",
+  "build": { "frontendDist": "./ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost http:"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/32x32.png", "icons/icon.ico"] }
+}

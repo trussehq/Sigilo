@@ -3,3 +3,5 @@
 # A deployment's secrets (deploy/init.sh).
 /deploy/.env
 /deploy/host.env
+/examples/tauri-app/target
+/examples/tauri-app/gen

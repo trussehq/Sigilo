@@ -22,7 +22,7 @@ What the code does today against the specification, and what it leaves for later
 | Join requests: knock, check, ask the user, remove and add | 04 §4.8 | |
 | Leaving a group: the user's other devices out, a signed notice that stays good across epochs, the next member who speaks or adds commits it | 04 §4.9 | The app is told with a `Left` event and doesn't have to do anything |
 | Changing a group's rules: admins and who may add, remove and change settings | 04 §4.3, §4.5 | |
-| Tauri 2 plugin: sign in, approve a second computer, groups, text messages, history, reconnection and the upkeep the SDK leaves to the application | | `crates/client-tauri`; its sessions are tested against the services, not inside a running app |
+| Tauri 2 plugin: sign in, approve a second computer, groups, text messages, history, reconnection and the upkeep the SDK leaves to the application | | `crates/client-tauri`; its sessions are tested against the services. `examples/tauri-app` runs it in real windows on Linux (WebKitGTK, under xvfb): permissions, events, restart, window reload, a dropped connection, a second computer. Not yet on Windows (WebView2) |
 | Ephemeral envelopes: send, receive, short life, an allowance of their own | 03 §3.1, 05 §5.4 | The SDK sends and receives bytes; what a signal says (typing, a read receipt) is the app's |
 
 ## Not done yet

@@ -51,6 +51,8 @@ A message received is `{ sender, kind, id, contentType, text, disposition, inRep
 
 **Apply an edit or a delete only if its `sender` is the one of the message it `replaces`.** Any member can send one that names someone else's message.
 
+If the window reloads, the session in Rust keeps going but its channel is gone: call `connect` again with a new channel (the one before is closed for good, and what it would have heard is in `history`).
+
 Events: `messages` (`group`, `messages`), `joined`, `removed`, `outdated` (the user's other devices are asked to put this one back), each with `group`; `online`, `offline`; `error` (`group?`, `error`). Until `online`, there is no connection. The same message can't be counted on to come only once across restarts: key what you show by `id`.
 
 A command that fails gives `{ code, message, userId? }`: `code` is `notConnected`, `offline`, `removed`, `noToken` (wait and try again), `identityChanged` (tell the user; `trust_new_identity` accepts it), `keyOutdated`, `directory`, `server`, `transport`, `issuer`, `refused`, `mls`, `store` or `key`.
