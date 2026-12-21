@@ -29,7 +29,7 @@ $roles = @(
   (Start-Role bruno2 bruno ana main)
 )
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole("Administrator")
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 $cut = $false
 $end = (Get-Date).AddMinutes(15)
 try {
