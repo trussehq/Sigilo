@@ -20,7 +20,7 @@ use std::{
 use ::tls_codec::{Deserialize, Serialize, VLBytes};
 pub use backup::{
     add_box_writer, delete_box, delete_box_entries_of, new_recovery_key, read_box, recovery_access, remove_box_writer,
-    BoxItem, BoxRestored, SkippedGroup,
+    BoxItem, BoxRestored, ChangedKey, SkippedGroup,
 };
 pub use connection::{Connection, Pushed};
 pub use directory::{Contact, Directory, HostRemoval, Listed};

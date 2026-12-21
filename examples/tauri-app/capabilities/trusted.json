@@ -1,13 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "trusted",
-  "description": "A window that asks the user first, so it may approve a device, trust a new identity, make the recovery key or revoke a device.",
+  "description": "A window that asks the user first, so it may approve a device, trust a new identity, make or change the recovery key, use a new one or revoke a device.",
   "windows": ["trusted"],
   "permissions": [
     "sigilo:default",
     "sigilo:allow-approve-device",
     "sigilo:allow-trust-new-identity",
     "sigilo:allow-create-recovery-key",
+    "sigilo:allow-change-recovery-key",
+    "sigilo:allow-use-recovery-key",
     "sigilo:allow-revoke-device"
   ]
 }

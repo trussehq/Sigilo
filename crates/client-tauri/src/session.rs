@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sigilo_client::{
     content::{self, Body, Content, MessageId, Part},
-    new_recovery_key, recovery_access, Connection, Device, DeviceApprovalRequest, Directory, Error, Event, Issuer,
-    Pushed, Received, Settings, Status,
+    new_recovery_key, read_box, recovery_access, Connection, Device, DeviceApprovalRequest, Directory, Error, Event,
+    Issuer, Pushed, Received, Settings, Status,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -180,6 +180,12 @@ pub enum Request {
     CreateRecoveryKey,
     /// The user's devices, as the directory lists them.
     Devices,
+    /// Makes a new recovery key, moves the backup to it and gives the key back, once. The old one stops working.
+    ChangeRecoveryKey,
+    /// The new recovery key, typed on a device that was writing to the backup the old one opened.
+    UseRecoveryKey {
+        key: String,
+    },
     /// Takes one of the user's other devices out of the directory's list and out of every group.
     RevokeDevice {
         device_id: String,
@@ -374,6 +380,7 @@ async fn sign_in(
         told,
         restored,
         dirty: false,
+        backup_closed: false,
     }))
 }
 
@@ -443,6 +450,8 @@ struct Actor {
     restored: Option<Value>,
     /// The groups changed since the backup was written to.
     dirty: bool,
+    /// The backup this device writes to doesn't take it any more, and the application knows.
+    backup_closed: bool,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -675,7 +684,7 @@ impl Actor {
     /// Writes to the user's backup what changed since, if this device has one. Tried again at the next tick when
     /// it couldn't.
     async fn back_up(&mut self) {
-        if !matches!(self.device.box_write_access(), Ok(Some(_))) {
+        if self.backup_closed || !matches!(self.device.box_write_access(), Ok(Some(_))) {
             self.dirty = false;
             return;
         }
@@ -684,6 +693,12 @@ impl Actor {
             Ok(Ok(_)) => self.dirty = false,
             // Waits for a token that is old enough, without a word.
             Ok(Err(Error::NoToken)) => {}
+            // The user changed the recovery key, or took this device out of the backup: once is all it takes to say.
+            Ok(Err(Error::Server(Status::BadSignature))) => {
+                self.backup_closed = true;
+                self.dirty = false;
+                self.emit(json!({ "type": "backupClosed" }));
+            }
             Ok(Err(e)) => self.failed(None, e),
             Err(_) => self.drop_connection(),
         }
@@ -848,6 +863,35 @@ impl Actor {
                 self.device.create_box(connection, &recovery_access(&key)?).await?;
                 self.device.back_up(connection).await?;
                 Ok(hex(&key).into())
+            }
+            Request::ChangeRecoveryKey => {
+                if self.device.box_read_access()?.is_none() || self.device.identity_key()?.is_none() {
+                    return Err(Failure::new(
+                        "refused",
+                        "only a device that holds the identity key and reads the backup can change its key",
+                    ));
+                }
+                let key = new_recovery_key();
+                let changed = self.device.change_recovery_key(connection, &recovery_access(&key)?).await?;
+                self.backup_closed = false;
+                Ok(json!({ "key": hex(&key), "oldBackupDeleted": changed.old_box_deleted }))
+            }
+            Request::UseRecoveryKey { key } => {
+                let bad_key = || Failure::new("recoveryKey", "the recovery key is 64 hexadecimal digits");
+                let key: [u8; 32] = unhex(&key).map_err(|_| bad_key())?.try_into().map_err(|_| bad_key())?;
+                let access = recovery_access(&key)?;
+                // Only the backup that exists answers, and it has to be the user's own.
+                match read_box(connection, &access).await {
+                    Err(Error::Server(Status::BadSignature)) => {
+                        return Err(Failure::new("recoveryKey", "no backup answers to this recovery key"));
+                    }
+                    other => other?,
+                };
+                let personal = self.device.box_read_access()?.is_some();
+                self.device.join_box(connection, &access, personal).await?;
+                self.backup_closed = false;
+                self.dirty = true;
+                Ok(Value::Null)
             }
             Request::SetToken(_)
             | Request::Lookup(_)

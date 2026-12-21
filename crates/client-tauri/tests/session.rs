@@ -420,3 +420,47 @@ async fn where_a_mailbox_and_a_group_cost_a_token_the_session_fetches_them() {
     assert_eq!(waiting.status["state"], "ready");
     assert_eq!(waiting.refused(Request::CreateGroup).await, "noToken");
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_changed_recovery_key_closes_the_old_one_and_the_other_computers_are_told_to_use_the_new() {
+    let services = services().await;
+    let ana_is = subject("ana");
+    let office = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let ana = office.start().await;
+    let old = ana.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+
+    // A second personal computer, brought back with the old key, and a third that was only approved.
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let mut second = home.start_with(old.clone()).await;
+    let terminal = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let waiting = terminal.start().await;
+    ana.ask(Request::ApproveDevice { request: waiting.status["request"].as_str().unwrap().to_string() }).await;
+    let approved = terminal.start().await;
+    // Only a computer that holds the identity key and reads the backup can change its key.
+    assert_eq!(approved.refused(Request::ChangeRecoveryKey).await, "refused");
+    assert_eq!(ana.refused(Request::UseRecoveryKey { key: "zz".into() }).await, "recoveryKey");
+
+    let changed = ana.ask(Request::ChangeRecoveryKey).await;
+    let new = changed["key"].as_str().unwrap().to_string();
+    assert_eq!((new.len(), changed["oldBackupDeleted"].clone()), (64, json!(true)));
+    assert_ne!(new, old);
+
+    // The old key opens nothing now, and the new one brings the user back with the group.
+    let next = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    assert_eq!(next.try_start(Some(old.clone())).await.err().expect("closed").code, "recoveryKey");
+    let again = next.start_with(new.clone()).await;
+    assert_eq!(again.ask(Request::Groups).await[0]["id"], *group);
+
+    // The computer that kept writing to the old backup is told once, and writes to the new one after the key is typed.
+    let lost_group = second.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    second.event("backupClosed").await;
+    assert_eq!(second.refused(Request::UseRecoveryKey { key: old }).await, "recoveryKey");
+    second.ask(Request::UseRecoveryKey { key: new.clone() }).await;
+    let last = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let after = last.start_with(new).await;
+    let ids: Vec<Value> =
+        after.ask(Request::Groups).await.as_array().unwrap().iter().map(|g| g["id"].clone()).collect();
+    assert!(ids.contains(&json!(lost_group)), "{ids:?}");
+}

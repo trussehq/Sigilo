@@ -12,7 +12,7 @@ It is not part of the workspace (it has its own `Cargo.lock`) and CI doesn't bui
 - `src/main.rs`: the plugin's configuration in Rust (where the services are, the key of each database), and a few
   `example_*` commands that only the self-test uses. The webview can't read the key or change the services.
 - `capabilities/`: the `main` window has `sigilo:default`; the `trusted` window also has `approve-device`,
-  `trust-new-identity` and `create-recovery-key`, as an app would give them to a screen that asks the user first.
+  `trust-new-identity`, `create-recovery-key`, `change-recovery-key` and `use-recovery-key`, as an app would give them to a screen that asks the user first.
 - `ui/`: plain JavaScript, no bundler. `app.js` is the screen for using it by hand; `selftest.js` is the script.
 - `../../crates/client-tauri/examples/dev_services.rs`: Postgres-backed delivery service, directory and login.
 
@@ -36,6 +36,7 @@ Each role reports `PASS`/`FAIL` per step; any `FAIL` fails the run.
 | f | a restart of the application keeps the history; a reload of the window needs `connect` again, and a message arrives once |
 | h | the `trusted` window makes the recovery key (once; the `main` window is refused); a new computer comes back with it alone, into the same group, and what it says arrives |
 | i | the `trusted` window lists the user's computers and revokes one (`main` is refused), and the list shrinks |
+| j | the `trusted` window changes the recovery key (`main` is refused): a new key, the old backup gone, the old key opens nothing |
 | g | extra arguments to `connect` can't redirect it, and there is no command that reads the key or the services |
 
 Not covered: the OS key store, a real network cut (the services are removed, not the network), and anything about

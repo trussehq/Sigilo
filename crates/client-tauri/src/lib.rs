@@ -116,6 +116,16 @@ async fn create_recovery_key(plugin: State<'_, Plugin>) -> Result<Value, Failure
 }
 
 #[tauri::command]
+async fn change_recovery_key(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
+    plugin.request(Request::ChangeRecoveryKey).await
+}
+
+#[tauri::command]
+async fn use_recovery_key(plugin: State<'_, Plugin>, key: String) -> Result<Value, Failure> {
+    plugin.request(Request::UseRecoveryKey { key }).await
+}
+
+#[tauri::command]
 async fn devices(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
     plugin.request(Request::Devices).await
 }
@@ -153,6 +163,8 @@ pub fn init<R: Runtime>(config: Config) -> TauriPlugin<R> {
             approve_device,
             trust_new_identity,
             create_recovery_key,
+            change_recovery_key,
+            use_recovery_key,
             devices,
             revoke_device
         ])

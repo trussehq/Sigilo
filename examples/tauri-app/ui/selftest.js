@@ -130,6 +130,10 @@ async function ana(config) {
       refusedByTauri(sigilo("create_recovery_key")));
     await step("c5 revoke_device is refused to the ordinary window", () =>
       refusedByTauri(sigilo("revoke_device", { deviceId: "00".repeat(16) })));
+    await step("c6 change_recovery_key and use_recovery_key are refused to the ordinary window", async () => {
+      await refusedByTauri(sigilo("change_recovery_key"));
+      await refusedByTauri(sigilo("use_recovery_key", { key: "00".repeat(32) }));
+    });
     await step("g2 the webview has no way to read the key or change the services", async () => {
       for (const command of ["get_key", "get_config", "set_config", "set_delivery_url"]) {
         try {
@@ -301,6 +305,13 @@ async function bruno(config) {
     await sigilo("revoke_device", { deviceId: second });
     const after = await sigilo("devices");
     assert(after.length === 2 && !after.some((d) => d.deviceId === second), "the second computer is gone: " + show(after));
+  });
+  await step("h5 change_recovery_key gives a new key, and the old one opens nothing", async () => {
+    const old = await get("recovery-key");
+    const changed = await sigilo("change_recovery_key");
+    assert(/^[0-9a-f]{64}$/.test(changed.key) && changed.key !== old, "a new key: " + show(changed));
+    assert(changed.oldBackupDeleted === true, "the old backup is gone: " + show(changed));
+    assert((await refusedByPlugin(sigilo("use_recovery_key", { key: old }))) === "recoveryKey", "the old key opens nothing");
   });
 }
 

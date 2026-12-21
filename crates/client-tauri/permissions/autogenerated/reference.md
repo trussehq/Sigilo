@@ -1,9 +1,10 @@
 ## Default Permission
 
-Messaging as the signed-in user. Four commands are left out, because each gives away or takes away more than a message can:
+Messaging as the signed-in user. Six commands are left out, because each gives away or takes away more than a message can:
 `allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts
-that a contact is who the directory now says, `allow-create-recovery-key` hands out the key that opens the
-whole backup, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a
+that a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the
+whole backup, `allow-use-recovery-key` sends what the backup holds to whoever
+knows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a
 screen that asks the user first.
 
 #### This default permission set includes the following:
@@ -78,6 +79,32 @@ Enables the approve_device command without any pre-configured scope.
 <td>
 
 Denies the approve_device command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-change-recovery-key`
+
+</td>
+<td>
+
+Enables the change_recovery_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-change-recovery-key`
+
+</td>
+<td>
+
+Denies the change_recovery_key command without any pre-configured scope.
 
 </td>
 </tr>
@@ -442,6 +469,32 @@ Enables the trust_new_identity command without any pre-configured scope.
 <td>
 
 Denies the trust_new_identity command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-use-recovery-key`
+
+</td>
+<td>
+
+Enables the use_recovery_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-use-recovery-key`
+
+</td>
+<td>
+
+Denies the use_recovery_key command without any pre-configured scope.
 
 </td>
 </tr>

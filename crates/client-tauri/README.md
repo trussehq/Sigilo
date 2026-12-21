@@ -16,7 +16,7 @@ tauri::Builder::default().plugin(tauri_plugin_sigilo::init(config));
 
 `Config` also takes the token issuer (`issuer`), the directory's host removal key (`host_removal_key`) and where the databases go (`data_dir`, by default the application's data folder, one file per user).
 
-Grant `sigilo:default` in the window's capability. `sigilo:allow-approve-device`, `sigilo:allow-trust-new-identity`, `sigilo:allow-create-recovery-key` and `sigilo:allow-revoke-device` are apart: give them only to a screen that asks the user first.
+Grant `sigilo:default` in the window's capability. `sigilo:allow-approve-device`, `sigilo:allow-trust-new-identity`, `sigilo:allow-create-recovery-key`, `sigilo:allow-change-recovery-key`, `sigilo:allow-use-recovery-key` and `sigilo:allow-revoke-device` are apart: give them only to a screen that asks the user first.
 
 ## In the webview
 
@@ -44,6 +44,8 @@ const status = await invoke("plugin:sigilo|connect", { token: hostJwt, onEvent: 
 | `history` | `group` | messages, each with `sent` |
 | `send` | `group`, `message` | the message's ID |
 | `create_recovery_key` | | the recovery key, as 64 hexadecimal digits, **once** |
+| `change_recovery_key` | | `{ key, oldBackupDeleted }`: a new recovery key (64 hexadecimal digits, **once**); the old one stops working |
+| `use_recovery_key` | `key` | |
 | `devices` | | `[{ deviceId, issuedAt, current }]`: the user's devices, oldest first; `current` is the one in use |
 | `revoke_device` | `deviceId` | |
 | `approve_device` | `request` | |
@@ -57,7 +59,9 @@ On a new computer, `connect` with the host's token and the key the user types in
 
 The computer that comes back is a **new device**, and a personal one: it can approve other computers and it goes on writing to the same backup. The lost one stays among the user's devices, and in every group, until it is revoked: `devices` lists them (the directory doesn't say which is which: the app keeps its own names for the `deviceId`s, the one `connect` gave and the others it saw, and `current` marks the computer in use) and `revoke_device` takes one out of the list and out of every group. It can only be called on a device that holds the identity key (the first one, or one that came back from the backup), never on the computer in use. The members who are online take the revoked device out as soon as they read it from the directory (the user's own computer at once, the others at their next upkeep, five minutes by default), and it hears `removed` for each group.
 
-Revoking doesn't close the backup: a revoked device that had read access to it (a personal one) still can, and it can still write to it, until the recovery key is changed, which the SDK can't do yet. If the computer was stolen and not only lost, that is the part left open.
+Revoking doesn't close the backup by itself: a revoked device that had read access to it (a personal one) still can, and it can still write to it. `change_recovery_key` closes it: it makes a new key, copies the backup to a new box that only the new key opens, and deletes the old one, with whatever the old key and the lost computer could still do. It is called on a device that holds the identity key and reads the backup (a personal one). If the computer was stolen and not only lost, change the key.
+
+The user's other computers keep writing to the old backup, which is gone. The first time one of them tries, it hears `{ type: "backupClosed" }` (once): the backup doesn't take it any more, either because the key was changed or because it was taken out of the backup. The app asks the user for the new key and calls `use_recovery_key` with it: that puts the computer in the new backup (a personal one reads it too; a shared one only writes). A wrong key is the error `recoveryKey`. The plugin doesn't pass the new key on its own: the spec has it travel through the user's own group of devices, and that message isn't defined yet.
 
 A message to send is `{ text, contentType?, disposition?, inReplyTo?, replaces? }`. A reaction is `{ text: "👍", disposition: 2, inReplyTo }`, an edit `{ text, replaces }`, a delete `{ replaces }`.
 

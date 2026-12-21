@@ -270,3 +270,60 @@ async fn only_the_recovery_key_of_a_box_that_exists_opens_it() {
     let writer = ana.device.box_writer_key().unwrap().unwrap();
     assert!(add_box_writer(&mut ana.connection, &access, &writer).await.is_err());
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn changing_the_recovery_key_moves_the_box_and_shuts_out_the_old_key_and_its_writers() {
+    let services = services().await;
+    let (mut ana, mut bruno) = (Person::new(&services, "ana").await, Person::new(&services, "bruno").await);
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    let group = ana.device.create_group(&mut ana.connection).await.unwrap();
+    ana.device.add_user(&ana.directory, &mut ana.connection, &group, bruno.user_id).await.unwrap();
+    let bruno_group = bruno.join().await;
+    ana.device.keep_identity_key(&ana.identity).unwrap();
+    let old = recovery_access(&new_recovery_key()).unwrap();
+    ana.device.create_box(&mut ana.connection, &old).await.unwrap();
+    ana.device.back_up(&mut ana.connection).await.unwrap();
+
+    // A terminal of the user writes to the box, and is lost.
+    let mut terminal = ana.another_device(&services, "terminal").await;
+    terminal.device.join_box(&mut terminal.connection, &old, false).await.unwrap();
+    assert_eq!(terminal.device.back_up(&mut terminal.connection).await.unwrap(), 1);
+    let key = terminal.device.box_writer_key().unwrap().unwrap();
+    let before = services.store.count("boxes/");
+
+    let new = recovery_access(&new_recovery_key()).unwrap();
+    let changed = ana.device.change_recovery_key(&mut ana.connection, &new).await.unwrap();
+    assert!(changed.old_box_deleted);
+    assert!(changed.copied > 0);
+    // Everything is where it was, once: the old box is gone and its entries too.
+    assert_eq!(services.store.count("boxes/"), before);
+    assert_eq!(ana.device.box_read_access().unwrap(), Some(new.clone()));
+    assert_eq!(ana.device.back_up(&mut ana.connection).await.unwrap(), 0);
+
+    // The old key opens nothing, and the lost terminal can neither write nor add itself again.
+    let gone = read_box(&mut ana.connection, &old).await;
+    assert!(matches!(gone, Err(Error::Server(Status::BadSignature))), "{gone:?}");
+    terminal.device.create_group(&mut terminal.connection).await.unwrap();
+    terminal.device.back_up(&mut terminal.connection).await.unwrap_err();
+    assert!(add_box_writer(&mut ana.connection, &old, &key).await.is_err());
+    // The same key can't be put in place of itself.
+    let same = ana.device.change_recovery_key(&mut ana.connection, &new).await;
+    assert!(matches!(same, Err(Error::Refused("that is the recovery key in use"))));
+
+    // The new key brings the user back, and the user talks as before.
+    let (restored, mut connection, _dir) = restore(&services, &new, None).await;
+    let mut device = restored.device;
+    assert_eq!(restored.identity.to_bytes(), ana.identity.to_bytes());
+    assert_eq!(restored.groups.len(), 2);
+    bruno.receive(&bruno_group).await.unwrap();
+    device.send(&mut connection, &group, b"con la clave nueva").await.unwrap();
+    assert_eq!(bruno.receive(&bruno_group).await.unwrap(), vec![from(ana.user_id, b"con la clave nueva")]);
+
+    // A device that can't read the box can't change its key.
+    let (_dir2, path, key2) = fresh();
+    let mut c = Connection::connect(&services.delivery).await.unwrap();
+    let mut terminal_again = Device::restore(&path, &key2, &mut c, &new, None).await.unwrap().device;
+    let refused = terminal_again.change_recovery_key(&mut c, &recovery_access(&new_recovery_key()).unwrap()).await;
+    assert!(matches!(refused, Err(Error::Refused("this device can't read the box"))));
+}

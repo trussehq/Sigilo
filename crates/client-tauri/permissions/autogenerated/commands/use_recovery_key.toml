@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-use-recovery-key"
+description = "Enables the use_recovery_key command without any pre-configured scope."
+commands.allow = ["use_recovery_key"]
+
+[[permission]]
+identifier = "deny-use-recovery-key"
+description = "Denies the use_recovery_key command without any pre-configured scope."
+commands.deny = ["use_recovery_key"]

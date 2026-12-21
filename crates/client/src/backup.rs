@@ -61,6 +61,8 @@ pub struct BoxItem {
     pub slot: [u8; 16],
     pub counter: u64,
     pub body: Vec<u8>,
+    /// The entry as its writer signed it, for copying it into another box ([`Device::change_recovery_key`]).
+    pub entry: BoxEntry,
 }
 
 /// Every entry of the box that opens and whose signature and credential are right, newest first among those of
@@ -105,6 +107,7 @@ async fn list_items(connection: &mut Connection, access: &BoxReadAccess) -> Resu
                 slot: entry.tbs.slot,
                 counter: entry.tbs.counter,
                 body: entry.tbs.body.as_slice().to_vec(),
+                entry,
             });
         }
     }
@@ -170,6 +173,16 @@ pub async fn delete_box_entries_of(
         }
     }
     Ok(deleted)
+}
+
+/// What [`Device::change_recovery_key`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangedKey {
+    /// How many entries of other devices went into the new box.
+    pub copied: usize,
+    /// Whether the old box is gone. If not, whoever has the old key can still read what it held (not what is written
+    /// from now on); it expires if nobody writes to it (spec/09 §9.5).
+    pub old_box_deleted: bool,
 }
 
 /// A device that came back from a box.
@@ -289,6 +302,12 @@ impl Device {
     /// Makes the box a recovery key stands for, and puts this device in it as a writer and a reader. The key comes
     /// from [`new_recovery_key`]; the app shows it once.
     pub async fn create_box(&mut self, connection: &mut Connection, access: &BoxReadAccess) -> Result<(), Error> {
+        self.make_box(connection, access).await?;
+        self.join_box(connection, access, true).await
+    }
+
+    /// Asks the delivery service for the box a recovery key stands for; it costs a token.
+    async fn make_box(&mut self, connection: &mut Connection, access: &BoxReadAccess) -> Result<(), Error> {
         let token = self.next_token()?;
         let request = CreateBox {
             token: VLBytes::new(token.clone().unwrap_or_default()),
@@ -296,8 +315,57 @@ impl Device {
             read_public_key: VLBytes::new(access.read_key().verifying_key().to_bytes().to_vec()),
         };
         let created = connection.request(RequestType::CreateBox, &request, None).await;
-        self.settle(token, created)?;
-        self.join_box(connection, access, true).await
+        self.settle(token, created).map(|_| ())
+    }
+
+    /// Changes the recovery key (spec/09 §9.6): makes the box `new` stands for, copies into it every entry of the
+    /// box this device reads (as their writers signed them: only the sealing changes), registers this device's
+    /// writer key there, moves to the new box and deletes the old one. Whoever had the old key can no longer read
+    /// anything that is written from now on, nor write.
+    ///
+    /// The user's other devices keep writing to the old box, which is gone, until they are given the new key
+    /// ([`Device::keep_box_read_access`] and [`Device::join_box`]). shortcut: the spec has the new access reach
+    /// them through the self group, and that message isn't defined yet: the app has the user type the key.
+    pub async fn change_recovery_key(
+        &mut self,
+        connection: &mut Connection,
+        new: &BoxReadAccess,
+    ) -> Result<ChangedKey, Error> {
+        let old = self.box_read_access()?.ok_or(Error::Refused("this device can't read the box"))?;
+        if old.box_id == new.box_id {
+            return Err(Error::Refused("that is the recovery key in use"));
+        }
+        let items = read_box(connection, &old).await?;
+        self.make_box(connection, new).await?;
+        // This device's key in the new box. It is kept only once everything is there: until then a failure leaves the
+        // device on the old box, and trying again makes another new box.
+        let writer = SigningKey::from_bytes(&rand::random());
+        add_box_writer(connection, new, &writer.verifying_key().to_bytes()).await?;
+        let write = new.write_access(&self.crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
+        // What this device wrote itself isn't copied: it writes it again below, and nothing is left twice.
+        let mine = self.device_id();
+        let others: Vec<&BoxItem> = items.iter().filter(|i| i.credential.device_id != mine).collect();
+        for item in &others {
+            put_entry(&self.crypto, connection, &write, &writer, &item.entry).await?;
+        }
+        let tx = self.db.unchecked_transaction()?;
+        // The counter goes on from where it was, so that what this device writes next outranks what it copied.
+        tx.execute(
+            "UPDATE box SET box_id = ?, box_public_key = ?, writer_key = ?, hpke_seed = ?, read_seed = ?",
+            params![
+                new.box_id,
+                write.box_public_key.as_slice(),
+                writer.to_bytes().as_slice(),
+                new.hpke_seed.as_slice(),
+                new.read_seed.as_slice(),
+            ],
+        )?;
+        tx.execute("DELETE FROM box_written", [])?;
+        tx.commit()?;
+        // If this fails the box lacks this device's entries until the next `back_up`, which the app does anyway.
+        let _ = self.back_up(connection).await;
+        let old_box_deleted = delete_box(connection, &old).await.is_ok();
+        Ok(ChangedKey { copied: others.len(), old_box_deleted })
     }
 
     /// Puts this device in the box a recovery key stands for, as a writer. A shared terminal does it with
@@ -359,7 +427,7 @@ impl Device {
             changes.push((BoxEntryType::Group, queue_id, body.tls_serialize_detached().map_err(Error::mls)?, said));
         }
 
-        let (client, mut written) = (reqwest::Client::new(), 0);
+        let mut written = 0;
         for (entry_type, slot, body, said) in changes {
             let digest = sha256(&[&[entry_type as u8][..], &slot, &said].concat());
             let old: Option<(Vec<u8>, Vec<u8>)> = self
@@ -383,18 +451,7 @@ impl Device {
                 body: VLBytes::new(body),
             };
             let entry = BoxEntry::sign(tbs, &credential, &device_key).map_err(backup_error)?;
-            let entry_id: [u8; 16] = rand::random();
-            let blob = backup::seal_entry(&self.crypto, CIPHERSUITE.hpke_config(), &access, &entry_id, &entry)
-                .map_err(backup_error)?;
-            let put = PutBoxEntry { box_id: access.box_id, entry_id, size: blob.len() as u64 };
-            let answer = connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await?;
-            let target = url(&answer)?;
-            let uploaded = client.put(target).body(blob).send().await.and_then(|r| r.error_for_status());
-            if let Err(e) = uploaded {
-                // The delivery service has the entry and the storage doesn't: take it back, so it doesn't count.
-                let _ = delete_entry(connection, &access, &writer, entry_id).await;
-                return Err(http(e));
-            }
+            let entry_id = put_entry(&self.crypto, connection, &access, &writer, &entry).await?;
             self.db.execute(
                 "INSERT OR REPLACE INTO box_written VALUES (?, ?, ?, ?)",
                 params![entry_type as u8, slot, entry_id, digest],
@@ -550,6 +607,29 @@ impl Device {
         drop(db);
         Self::open(path, key)
     }
+}
+
+/// Seals an entry to a box and puts it there as the writer. Returns the entry's ID. An upload that fails takes the
+/// entry back, so that it doesn't count.
+async fn put_entry(
+    crypto: &CryptoProvider,
+    connection: &mut Connection,
+    access: &BoxWriteAccess,
+    writer: &SigningKey,
+    entry: &BoxEntry,
+) -> Result<[u8; 16], Error> {
+    let entry_id: [u8; 16] = rand::random();
+    let blob = backup::seal_entry(crypto, CIPHERSUITE.hpke_config(), access, &entry_id, entry).map_err(backup_error)?;
+    let put = PutBoxEntry { box_id: access.box_id, entry_id, size: blob.len() as u64 };
+    let answer = connection.request(RequestType::PutBoxEntry, &put, Some(writer)).await?;
+    let target = url(&answer)?;
+    let uploaded = reqwest::Client::new().put(target).body(blob).send().await.and_then(|r| r.error_for_status());
+    if let Err(e) = uploaded {
+        // The delivery service has the entry and the storage doesn't.
+        let _ = delete_entry(connection, access, writer, entry_id).await;
+        return Err(http(e));
+    }
+    Ok(entry_id)
 }
 
 /// Deletes an entry as the writer that wrote it.
