@@ -38,7 +38,13 @@ try {
       $cut = $true
       if ($admin) { netsh advfirewall firewall add rule name=sigilo-cut dir=out action=block remoteip=$Services | Out-Null }
       else { Write-Host "CUT the network to $Services now (disconnect the VM's network)." }
-      while (-not ((Test-Path "$shared\offline-ana") -and (Test-Path "$shared\offline-bruno"))) { Start-Sleep 1 }
+      $cutEnd = (Get-Date).AddMinutes(5)
+      while (-not ((Test-Path "$shared\offline-ana") -and (Test-Path "$shared\offline-bruno"))) {
+        if ((Get-Date) -gt $cutEnd) { throw "the roles did not notice the cut" }
+        # A role that failed (for example, it never noticed the cut) has exited: don't wait for it.
+        if (Select-String -Path "$shared\*.log" -Pattern "^(FAIL|ERROR)" -Quiet) { break }
+        Start-Sleep 1
+      }
       if ($admin) { netsh advfirewall firewall delete rule name=sigilo-cut | Out-Null }
       else { Write-Host "Both noticed. RESTORE the network now." }
     }
