@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sigilo_client::{
     content::{self, Body, Content, MessageId, Part},
-    Connection, Device, DeviceApprovalRequest, Directory, Error, Event, Issuer, Pushed, Received, Settings,
+    new_recovery_key, recovery_access, Connection, Device, DeviceApprovalRequest, Directory, Error, Event, Issuer,
+    Pushed, Received, Settings, Status,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -175,6 +176,8 @@ pub enum Request {
     TrustNewIdentity {
         user_id: String,
     },
+    /// Makes the user's backup and gives back the key that opens it, once.
+    CreateRecoveryKey,
 }
 
 type Job = (Request, oneshot::Sender<Result<Value, Failure>>);
@@ -191,11 +194,13 @@ pub struct Session {
 impl Session {
     /// Signs in with the host's token of a user: opens that user's device, or makes it. The first answer says
     /// `ready`, or `needsApproval` with what to show another of the user's devices, and then there is no
-    /// session: call again once it has approved.
+    /// session: call again once it has approved. With the user's `recovery_key` (hexadecimal) a computer that has
+    /// no database yet comes back from the backup instead, as a new device, and `ready` says what came back.
     pub async fn start(
         config: std::sync::Arc<Config>,
         data_dir: PathBuf,
         token: String,
+        recovery_key: Option<String>,
         events: Events,
     ) -> Result<(Value, Option<Self>), Failure> {
         let (jobs, receiver) = mpsc::channel(64);
@@ -207,7 +212,7 @@ impl Session {
                     Ok(runtime) => runtime,
                     Err(e) => return drop(ready.send(Err(Failure::new("store", e.to_string())))),
                 };
-                runtime.block_on(run(config, data_dir, token, events, receiver, ready));
+                runtime.block_on(run(config, data_dir, token, recovery_key, events, receiver, ready));
             })
             .map_err(|e| Failure::new("store", e.to_string()))?;
         let status = answer.await.map_err(|_| Failure::new("store", "the session ended while starting"))??;
@@ -233,11 +238,12 @@ async fn run(
     config: std::sync::Arc<Config>,
     data_dir: PathBuf,
     token: String,
+    recovery_key: Option<String>,
     events: Events,
     mut jobs: mpsc::Receiver<Job>,
     ready: oneshot::Sender<Result<Value, Failure>>,
 ) {
-    let mut actor = match tokio::time::timeout(PATIENCE, sign_in(config, data_dir, token, events)).await {
+    let mut actor = match tokio::time::timeout(PATIENCE, sign_in(config, data_dir, token, recovery_key, events)).await {
         Ok(Ok(Ok(actor))) => actor,
         Ok(Ok(Err(status))) => return drop(ready.send(Ok(status))),
         Ok(Err(failure)) => return drop(ready.send(Err(failure))),
@@ -245,11 +251,14 @@ async fn run(
     };
     // Connected and caught up before the application is told it's ready, unless the delivery service is away.
     actor.tick().await;
-    let status = json!({
+    let mut status = json!({
         "state": "ready",
         "userId": hex(&actor.device.user_id),
         "deviceId": hex(&actor.device.device_id()),
     });
+    if let Some(restored) = actor.restored.take() {
+        status["restored"] = restored;
+    }
     if ready.send(Ok(status)).is_err() {
         return;
     }
@@ -282,6 +291,7 @@ async fn sign_in(
     config: std::sync::Arc<Config>,
     data_dir: PathBuf,
     token: String,
+    recovery_key: Option<String>,
     events: Events,
 ) -> Result<Result<Actor, Value>, Failure> {
     let directory = Directory::new(&config.directory_url, &token);
@@ -289,16 +299,24 @@ async fn sign_in(
     std::fs::create_dir_all(&data_dir).map_err(|e| Failure::new("store", e.to_string()))?;
     let path = data_dir.join(format!("{}.db", hex(&user_id)));
     let key = (config.key)(&user_id).map_err(|e| Failure::new("key", e))?;
+    let mut restored = None;
     let mut device = match Device::open(&path, &key) {
         Ok(device) => device,
         // No device in it yet. A wrong key ends up here too and is refused again below.
         Err(Error::Refused(_)) => {
             if directory.contact(user_id).await?.identity_key.is_none() {
+                if recovery_key.is_some() {
+                    return Err(Failure::new("refused", "this user has no device and no backup to come back to"));
+                }
                 // The user's first device anywhere: it makes the identity key and holds it.
                 let identity = SigningKey::from_bytes(&rand::random());
                 let device = Device::create(&path, &key, &identity, user_id)?;
                 // shortcut: a crash between these two lines leaves a database to delete by hand.
                 device.keep_identity_key(&identity)?;
+                device
+            } else if let Some(recovery_key) = recovery_key {
+                let (device, came_back) = restore(&config, &path, &key, user_id, &recovery_key).await?;
+                restored = Some(came_back);
                 device
             } else {
                 let request = Device::request_approval(&path, &key, user_id)?;
@@ -348,7 +366,59 @@ async fn sign_in(
         upkeep_done: None,
         packages_done: None,
         told,
+        restored,
+        dirty: false,
     }))
+}
+
+/// A computer with no database comes back from the user's backup, as a new device of the user (spec/09 §9.6).
+/// The one that was lost stays among the user's devices until it is revoked.
+async fn restore(
+    config: &Config,
+    path: &std::path::Path,
+    key: &[u8; 32],
+    user_id: [u8; 16],
+    recovery_key: &str,
+) -> Result<(Device, Value), Failure> {
+    let bad_key = || Failure::new("recoveryKey", "the recovery key is 64 hexadecimal digits");
+    let recovery: [u8; 32] = unhex(recovery_key).map_err(|_| bad_key())?.try_into().map_err(|_| bad_key())?;
+    let access = recovery_access(&recovery)?;
+    let mut connection = tokio::time::timeout(CONNECT, Connection::connect(&config.delivery_url))
+        .await
+        .map_err(|_| Failure::new("transport", "the delivery service didn't answer"))??;
+    // What is here has no device in it, or the key above is wrong (and this fails): either way it holds nothing to
+    // lose, and a restore that stopped half way would leave a device that is missing groups.
+    Device::request_approval(path, key, user_id)?;
+    remove_database(path);
+    let restored = match Device::restore(path, key, &mut connection, &access, None).await {
+        Ok(restored) => restored,
+        Err(e) => {
+            remove_database(path);
+            return Err(match e {
+                // An unknown box and a wrong key answer alike (spec/05).
+                Error::Server(Status::BadSignature) => {
+                    Failure::new("recoveryKey", "no backup answers to this recovery key")
+                }
+                e => e.into(),
+            });
+        }
+    };
+    // A personal device: it can approve others and read the backup.
+    restored.device.keep_identity_key(&restored.identity)?;
+    restored.device.keep_box_read_access(&access)?;
+    let own = restored.device.self_group()?;
+    let groups = restored.groups.iter().filter(|g| Some(*g) != own.as_ref()).count();
+    // shortcut: a group whose secrets the backup lacks isn't asked for again: the plugin has no join requests yet.
+    let came_back = json!({ "groups": groups, "skipped": restored.skipped.len() });
+    Ok((restored.device, came_back))
+}
+
+fn remove_database(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 struct Actor {
@@ -363,6 +433,10 @@ struct Actor {
     packages_done: Option<Instant>,
     /// Groups this device is out of and the application knows it.
     told: std::collections::HashSet<Vec<u8>>,
+    /// What came back from the backup, for the first answer.
+    restored: Option<Value>,
+    /// The groups changed since the backup was written to.
+    dirty: bool,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -527,6 +601,9 @@ impl Actor {
         if let Err(e) = self.join(mailbox).await {
             self.failed(None, e);
         }
+        if slow || self.dirty {
+            self.back_up().await;
+        }
         if let Err(e) = self.own_devices().await {
             self.failed(None, e);
         }
@@ -553,6 +630,7 @@ impl Actor {
         let Some(connection) = self.connection.as_mut() else { return Ok(()) };
         for group in self.device.join(connection, mailbox).await? {
             if self.device.self_group()?.as_deref() != Some(&group) {
+                self.dirty = true;
                 self.emit(json!({ "type": "joined", "group": hex(&group) }));
                 self.listen(&group).await;
             }
@@ -585,6 +663,23 @@ impl Actor {
         Ok(())
     }
 
+    /// Writes to the user's backup what changed since, if this device has one. Tried again at the next tick when
+    /// it couldn't.
+    async fn back_up(&mut self) {
+        if !matches!(self.device.box_write_access(), Ok(Some(_))) {
+            self.dirty = false;
+            return;
+        }
+        let Some(connection) = self.connection.as_mut() else { return };
+        match tokio::time::timeout(PATIENCE, self.device.back_up(connection)).await {
+            Ok(Ok(_)) => self.dirty = false,
+            // Waits for a token that is old enough, without a word.
+            Ok(Err(Error::NoToken)) => {}
+            Ok(Err(e)) => self.failed(None, e),
+            Err(_) => self.drop_connection(),
+        }
+    }
+
     /// Takes out of every group the devices that the host removed or that their users revoked.
     async fn take_out(&mut self) -> Result<(), Error> {
         let Some(connection) = self.connection.as_mut() else { return Ok(()) };
@@ -602,8 +697,16 @@ impl Actor {
     }
 
     async fn answer(&mut self, request: Request) -> Result<Value, Failure> {
+        let changes_groups = matches!(
+            request,
+            Request::CreateGroup | Request::AddUser { .. } | Request::RemoveUser { .. } | Request::Leave { .. }
+        );
         match tokio::time::timeout(PATIENCE, self.serve(request)).await {
             Ok(answer) => {
+                if changes_groups && answer.is_ok() {
+                    self.dirty = true;
+                    self.back_up().await;
+                }
                 self.deliver();
                 // A dead connection is noticed here too, not only at the next push.
                 self.check_connection();
@@ -689,6 +792,19 @@ impl Actor {
                 // Bring it into the groups as soon as it has KeyPackages.
                 self.own_devices_done = None;
                 Ok(Value::Null)
+            }
+            Request::CreateRecoveryKey => {
+                if self.device.box_write_access()?.is_some() {
+                    return Err(Failure::new("refused", "this user already has a recovery key"));
+                }
+                if self.device.identity_key()?.is_none() {
+                    return Err(Failure::new("refused", "only a device that holds the identity key can make it"));
+                }
+                // shortcut: the key isn't zeroed once it has been handed out.
+                let key = new_recovery_key();
+                self.device.create_box(connection, &recovery_access(&key)?).await?;
+                self.device.back_up(connection).await?;
+                Ok(hex(&key).into())
             }
             Request::SetToken(_)
             | Request::Lookup(_)

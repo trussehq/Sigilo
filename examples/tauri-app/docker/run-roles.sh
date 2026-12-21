@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Inside the container: a virtual screen and the three roles of the self-test, each with its own data folder.
+# Inside the container: a virtual screen and the four roles of the self-test, each with its own data folder.
 # Done when every role has written DONE (or one has written FAIL or ERROR) to its log.
 set -u
 shared=/shared
@@ -19,17 +19,18 @@ start() {
 start ana "ana-$RUN" "bruno-$RUN" main
 start bruno "bruno-$RUN" "ana-$RUN" trusted
 start bruno2 "bruno-$RUN" "ana-$RUN" main
+start bruno3 "bruno-$RUN" "ana-$RUN" main
 
 end=$((SECONDS + ${TIMEOUT:-900}))
 while [ $SECONDS -lt $end ]; do
   done=0
-  for role in ana bruno bruno2; do
+  for role in ana bruno bruno2 bruno3; do
     log=$shared/$role.log
     [ -f "$log" ] || continue
     if grep -qE '^(FAIL|ERROR)' "$log"; then echo "$role failed"; exit 1; fi
     grep -q "^DONE" "$log" && done=$((done + 1))
   done
-  [ $done = 3 ] && exit 0
+  [ $done = 4 ] && exit 0
   sleep 2
 done
 echo "timed out"

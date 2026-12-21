@@ -13,7 +13,7 @@ use common::*;
 use serde_json::{json, Value};
 use tauri_plugin_sigilo::{
     session::{Request, Session},
-    Config, IssuerConfig, Outgoing,
+    Config, Failure, IssuerConfig, Outgoing,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -41,11 +41,20 @@ impl App {
     }
 
     async fn start(&self) -> Running {
+        self.try_start(None).await.unwrap()
+    }
+
+    async fn start_with(&self, recovery_key: String) -> Running {
+        self.try_start(Some(recovery_key)).await.unwrap()
+    }
+
+    async fn try_start(&self, recovery_key: Option<String>) -> Result<Running, Failure> {
         let (sender, events) = mpsc::unbounded_channel();
         let sink = Box::new(move |event| drop(sender.send(event)));
         let dir = self.dir.path().to_path_buf();
-        let (status, session) = Session::start(self.config.clone(), dir, self.token.clone(), sink).await.unwrap();
-        Running { status, session, events }
+        let (status, session) =
+            Session::start(self.config.clone(), dir, self.token.clone(), recovery_key, sink).await?;
+        Ok(Running { status, session, events })
     }
 }
 
@@ -177,6 +186,85 @@ async fn a_second_computer_waits_to_be_approved_and_then_gets_every_group() {
     assert_eq!(again.status["deviceId"], device);
     let history = again.ask(Request::History { group }).await;
     assert_eq!(history[0]["text"], "desde la oficina");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_user_who_lost_the_only_computer_comes_back_with_the_recovery_key() {
+    let services = services().await;
+    let (ana_is, bruno_is) = (subject("ana"), subject("bruno"));
+    let lost = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let bruno_app = App::new(config(&services.delivery, &services.directory), &services.host, &bruno_is);
+    let (mut ana, mut bruno) = (lost.start().await, bruno_app.start().await);
+
+    // The key is made once, and the backup follows the groups made after it.
+    let key = ana.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    assert_eq!(key.len(), 64);
+    assert_eq!(ana.refused(Request::CreateRecoveryKey).await, "refused");
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    let bruno_id = ana.ask(Request::Lookup(bruno_is)).await.as_str().unwrap().to_string();
+    ana.ask(Request::AddUser { group: group.clone(), user_id: bruno_id }).await;
+    bruno.event("joined").await;
+    ana.ask(Request::Send { group: group.clone(), message: text("antes de perderla") }).await;
+    assert_eq!(bruno.event("messages").await["messages"][0]["text"], "antes de perderla");
+
+    // The computer is gone, and with it everything it held. The new one is the same user with no database.
+    let old_device = ana.status["deviceId"].clone();
+    ana.session.take().unwrap().stop().await;
+    let new = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    assert_eq!(new.start().await.status["state"], "needsApproval");
+    // A wrong key brings nothing back and leaves nothing behind.
+    let wrong = new.try_start(Some("00".repeat(32))).await.err().expect("no such backup");
+    assert_eq!(wrong.code, "recoveryKey");
+    assert_eq!(new.try_start(Some("zz".into())).await.err().expect("not a key").code, "recoveryKey");
+
+    let mut back = new.start_with(key.clone()).await;
+    assert_eq!(back.status["state"], "ready");
+    assert_eq!(back.status["restored"], json!({ "groups": 1, "skipped": 0 }));
+    assert_eq!(back.user_id(), ana.user_id());
+    assert_ne!(back.status["deviceId"], old_device);
+    assert_eq!(back.ask(Request::Groups).await[0]["id"], *group);
+    // It is in the backup now: asking for another key is refused.
+    assert_eq!(back.refused(Request::CreateRecoveryKey).await, "refused");
+
+    // Bruno sees an ordinary new device, and they talk as before.
+    back.ask(Request::Send { group: group.clone(), message: text("estoy de vuelta") }).await;
+    assert_eq!(bruno.event("messages").await["messages"][0]["text"], "estoy de vuelta");
+    bruno.ask(Request::Send { group: group.clone(), message: text("que bueno") }).await;
+    assert_eq!(back.event("messages").await["messages"][0]["text"], "que bueno");
+
+    // It is a personal device: it holds the identity key, so it approves one more computer.
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    back.ask(Request::ApproveDevice { request }).await;
+    assert_eq!(home.start().await.status["state"], "ready");
+
+    // The new computer keeps the backup up to date: the next loss is no worse than the first.
+    let other_group = back.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    back.session.take().unwrap().stop().await;
+    let next = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let again = next.start_with(key).await;
+    assert!(again.ask(Request::Groups).await.as_array().unwrap().iter().any(|g| g["id"] == *other_group));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_recovery_key_needs_a_user_with_something_to_come_back_to_and_a_device_that_holds_the_identity() {
+    let services = services().await;
+    let ana_is = subject("ana");
+    let office = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    // A user who never had a device has nothing to come back to.
+    let nobody = App::new(config(&services.delivery, &services.directory), &services.host, &subject("nadie"));
+    assert_eq!(nobody.try_start(Some("00".repeat(32))).await.err().expect("nothing to restore").code, "refused");
+
+    let ana = office.start().await;
+    let waiting = home.start().await;
+    ana.ask(Request::ApproveDevice { request: waiting.status["request"].as_str().unwrap().to_string() }).await;
+    let second = home.start().await;
+    // The second computer was approved, and was never given the identity key.
+    assert_eq!(second.refused(Request::CreateRecoveryKey).await, "refused");
+    ana.ask(Request::CreateRecoveryKey).await;
 }
 
 /// Forwards to the delivery service until cut.

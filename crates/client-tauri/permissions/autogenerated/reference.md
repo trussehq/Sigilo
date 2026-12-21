@@ -1,8 +1,9 @@
 ## Default Permission
 
-Messaging as the signed-in user. Two commands are left out, because each gives away more than a message can:
-`allow-approve-device` lets another device read everything from then on, and `allow-trust-new-identity` accepts
-that a contact is who the directory now says. Grant them only to a screen that asks the user first.
+Messaging as the signed-in user. Three commands are left out, because each gives away more than a message can:
+`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts
+that a contact is who the directory now says, and `allow-create-recovery-key` hands out the key that opens the
+whole backup. Grant them only to a screen that asks the user first.
 
 #### This default permission set includes the following:
 
@@ -127,6 +128,32 @@ Enables the create_group command without any pre-configured scope.
 <td>
 
 Denies the create_group command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-create-recovery-key`
+
+</td>
+<td>
+
+Enables the create_recovery_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-create-recovery-key`
+
+</td>
+<td>
+
+Denies the create_recovery_key command without any pre-configured scope.
 
 </td>
 </tr>

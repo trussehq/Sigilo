@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the self-test on Linux with no screen: Postgres, the throwaway services, and three copies of the app
-# (Ana, Bruno on a trusted window, and Bruno's second computer) under xvfb, all in Docker. Halfway it cuts the
+# Runs the self-test on Linux with no screen: Postgres, the throwaway services, and four copies of the app
+# (Ana, Bruno on a trusted window, Bruno's second computer, and a third one that comes back from his backup) under xvfb, all in Docker. Halfway it cuts the
 # services off and brings them back. Needs Docker. Leaves the logs in $OUT (default: a new folder in /tmp).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -8,8 +8,8 @@ here=examples/tauri-app
 out=${OUT:-$(mktemp -d)}
 run=$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')
 net=sigilo-example
-mkdir -p "$out/shared" "$out/data"
-chmod 777 "$out/shared" "$out/data"
+mkdir -p "$out/shared" "$out/data" "$out/objects"
+chmod 777 "$out/shared" "$out/data" "$out/objects"
 echo "logs in $out"
 
 image=sigilo-tauri-example:$(sha256sum $here/docker/Dockerfile | cut -c1-12)
@@ -33,7 +33,8 @@ sleep 2
 
 services() {
   docker run -d --name sigilo-example-dev --network $net --network-alias services --user "$(id -u):$(id -g)" \
-    -v "$PWD/target/debug/examples:/bin-dev:ro,z" -e SIGILO_DEV_BIND=0.0.0.0 -e SIGILO_DEV_SEED=selftest \
+    -v "$PWD/target/debug/examples:/bin-dev:ro,z" -v "$out/objects:/objects:z" -e SIGILO_DEV_OBJECTS=/objects \
+    -e SIGILO_DEV_PUBLIC=services -e SIGILO_DEV_BIND=0.0.0.0 -e SIGILO_DEV_SEED=selftest \
     -e SIGILO_DEV_DATABASE_URL=postgres://postgres:test@sigilo-example-pg/sigilo \
     "$image" /bin-dev/dev_services >/dev/null
   until docker logs sigilo-example-dev 2>&1 | grep -q 'login '; do sleep 1; done

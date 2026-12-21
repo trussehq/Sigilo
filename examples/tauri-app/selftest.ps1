@@ -26,7 +26,8 @@ function Start-Role($role, $name, $partner, $window) {
 $roles = @(
   (Start-Role ana ana bruno main),
   (Start-Role bruno bruno ana trusted),
-  (Start-Role bruno2 bruno ana main)
+  (Start-Role bruno2 bruno ana main),
+  (Start-Role bruno3 bruno ana main)
 )
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -49,14 +50,14 @@ try {
       else { Write-Host "Both noticed. RESTORE the network now." }
     }
     $done = 0
-    foreach ($role in "ana", "bruno", "bruno2") {
+    foreach ($role in "ana", "bruno", "bruno2", "bruno3") {
       $log = "$shared\$role.log"
       if (-not (Test-Path $log)) { continue }
       $text = Get-Content $log
       if ($text -match "^(FAIL|ERROR)") { $text; throw "$role failed" }
       if ($text -match "^DONE") { $done++ }
     }
-    if ($done -eq 3) { Get-Content "$shared\*.log"; Write-Host "SELFTEST PASSED"; return }
+    if ($done -eq 4) { Get-Content "$shared\*.log"; Write-Host "SELFTEST PASSED"; return }
     Start-Sleep 2
   }
   throw "timed out"

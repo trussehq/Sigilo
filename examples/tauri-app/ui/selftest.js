@@ -85,13 +85,13 @@ async function refusedByPlugin(promise) {
   throw new Error("the command ran");
 }
 
-async function connect(name) {
-  return sigilo("connect", { token: await login(name), onEvent: openChannel() });
+async function connect(name, recoveryKey) {
+  return sigilo("connect", { token: await login(name), onEvent: openChannel(), recoveryKey });
 }
 
 async function runSelfTest(config) {
   const role = config.selftest;
-  const roles = { ana, bruno, bruno2 };
+  const roles = { ana, bruno, bruno2, bruno3 };
   try {
     await report(`START ${role}`);
     await roles[role](config);
@@ -126,6 +126,8 @@ async function ana(config) {
       refusedByTauri(sigilo("approve_device", { request: "00" })));
     await step("c2 trust_new_identity is refused to the ordinary window", () =>
       refusedByTauri(sigilo("trust_new_identity", { userId: "00".repeat(16) })));
+    await step("c4 create_recovery_key is refused to the ordinary window", () =>
+      refusedByTauri(sigilo("create_recovery_key")));
     await step("g2 the webview has no way to read the key or change the services", async () => {
       for (const command of ["get_key", "get_config", "set_config", "set_delivery_url"]) {
         try {
@@ -232,6 +234,12 @@ async function bruno(config) {
   });
   await step("a2 the channel hears online", () => take((e) => e.type === "online", 20000, "online").then(() => "online"));
   await put("bruno-ready");
+  await step("h1 the trusted window makes the recovery key, once", async () => {
+    const key = await sigilo("create_recovery_key");
+    assert(/^[0-9a-f]{64}$/.test(key), "a key of 64 hexadecimal digits");
+    await put("recovery-key", key);
+    assert((await refusedByPlugin(sigilo("create_recovery_key"))) === "refused", "a second key is refused");
+  });
   // The second computer asks to be approved whenever it starts: this window is allowed to.
   const approval = (async () => {
     const request = await waitKey("bruno2-request", 600000);
@@ -278,6 +286,10 @@ async function bruno(config) {
     await sigilo("send", { group, message: { text: "para la ventana nueva" } });
   });
   await waitKey("ana-finished", 120000);
+  await step("h3 what the computer that came back from the backup says arrives", async () => {
+    await takeMessage((m) => m.text === "de vuelta", 120000, "the message of the restored computer");
+    await waitKey("bruno3-done");
+  });
 }
 
 // ------------------------------------------------------------------------------------------- Bruno 2
@@ -304,5 +316,24 @@ async function bruno2(config) {
   await step("d4 what is said afterwards arrives on the second computer", async () => {
     await takeMessage((m) => m.text === "para los dos equipos", 120000, "the message");
     await put("bruno2-saw");
+  });
+}
+
+// ------------------------------------------------------------------------------------------- Bruno 3
+
+// Bruno loses every computer he had and comes back on a new one with the recovery key alone.
+async function bruno3(config) {
+  await waitKey("ana-finished", 600000);
+  const recoveryKey = await waitKey("recovery-key");
+  await step("h2 a new computer comes back from the backup with the recovery key", async () => {
+    const status = await connect(config.name, recoveryKey);
+    assert(status.state === "ready", "ready: " + show(status));
+    assert(status.restored && status.restored.groups === 1 && status.restored.skipped === 0, "restored: " + show(status));
+    const group = await get("group");
+    const groups = await sigilo("groups");
+    assert(groups.some((g) => g.id === group && g.active), "the group is back: " + show(groups));
+    await sigilo("send", { group, message: { text: "de vuelta" } });
+    await put("bruno3-done");
+    return show(status.restored);
   });
 }

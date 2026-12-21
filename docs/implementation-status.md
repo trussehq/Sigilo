@@ -23,6 +23,7 @@ What the code does today against the specification, and what it leaves for later
 | Leaving a group: the user's other devices out, a signed notice that stays good across epochs, the next member who speaks or adds commits it | 04 §4.9 | The app is told with a `Left` event and doesn't have to do anything |
 | Changing a group's rules: admins and who may add, remove and change settings | 04 §4.3, §4.5 | |
 | Tauri 2 plugin: sign in, approve a second computer, groups, text messages, history, reconnection and the upkeep the SDK leaves to the application | | `crates/client-tauri`; its sessions are tested against the services. `examples/tauri-app` runs it in real windows on Linux (WebKitGTK, under xvfb): permissions, events, restart, window reload, a dropped connection, a second computer. The same self-test passed twice on Windows 10 LTSC 2021 (WebView2, x64, in a virtual machine); not tried on Windows 11, ARM64, a machine that never had WebView2, or the OS key store |
+| Tauri plugin: the recovery key and getting back in on a new computer when the user's only device is lost | 01, 09 | `create_recovery_key`; `connect` with `recoveryKey` restores as a new personal device; the plugin keeps the backup up to date. The lost device stays until it is revoked |
 | Ephemeral envelopes: send, receive, short life, an allowance of their own | 03 §3.1, 05 §5.4 | The SDK sends and receives bytes; what a signal says (typing, a read receipt) is the app's |
 
 ## Not done yet
@@ -33,7 +34,7 @@ What the code does today against the specification, and what it leaves for later
 - Attachment content: the SDK gets the URLs and writes the part that describes the file; the app encrypts, uploads and downloads it.
 - What one message says about another (10 §10.4): applying edits, deletions and reactions is the app's.
 - A way into a mobile app: the Kotlin and Swift bindings (architecture §24).
-- In the Tauri plugin: attachments, reading the history while the directory is unreachable, getting back in when the user's only device is lost (a new identity key), handing the identity key to a second device, revoking a device, join requests, sending ephemeral signals and changing a group's rules. The SDK does most of these; the plugin has no command for them.
+- In the Tauri plugin: attachments, reading the history while the directory is unreachable, revoking a device (the lost one stays after a restore), join requests (a group a restore couldn't rejoin stays out), handing the identity key to a second device, sending ephemeral signals and changing a group's rules. The SDK does most of these; the plugin has no command for them.
 - Running it in production: published images, more than one node, monitoring. The example in `deploy/` is one machine.
 - Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).
 

@@ -11,8 +11,8 @@ It is not part of the workspace (it has its own `Cargo.lock`) and CI doesn't bui
 
 - `src/main.rs`: the plugin's configuration in Rust (where the services are, the key of each database), and a few
   `example_*` commands that only the self-test uses. The webview can't read the key or change the services.
-- `capabilities/`: the `main` window has `sigilo:default`; the `trusted` window also has `approve-device` and
-  `trust-new-identity`, as an app would give them to a screen that asks the user first.
+- `capabilities/`: the `main` window has `sigilo:default`; the `trusted` window also has `approve-device`,
+  `trust-new-identity` and `create-recovery-key`, as an app would give them to a screen that asks the user first.
 - `ui/`: plain JavaScript, no bundler. `app.js` is the screen for using it by hand; `selftest.js` is the script.
 - `../../crates/client-tauri/examples/dev_services.rs`: Postgres-backed delivery service, directory and login.
 
@@ -22,8 +22,8 @@ It is not part of the workspace (it has its own `Cargo.lock`) and CI doesn't bui
 ./selftest.sh        # needs Docker; about 25 s once compiled
 ```
 
-It starts Postgres and the services, then three copies of the app under a virtual screen (xvfb): **Ana**, **Bruno**
-(on the `trusted` window) and **Bruno's second computer**. Halfway the services are removed and brought back.
+It starts Postgres and the services, then four copies of the app under a virtual screen (xvfb): **Ana**, **Bruno**
+(on the `trusted` window), **Bruno's second computer** and a third one that comes back from his backup. Halfway the services are removed and brought back.
 Each role reports `PASS`/`FAIL` per step; any `FAIL` fails the run.
 
 | Step | What it shows |
@@ -34,6 +34,7 @@ Each role reports `PASS`/`FAIL` per step; any `FAIL` fails the run.
 | d | a second computer: `needsApproval`, approved by the first, then it gets the group and what is said after |
 | e | the connection drops: `offline`, a send is refused with a code, `online` again and nothing is lost |
 | f | a restart of the application keeps the history; a reload of the window needs `connect` again, and a message arrives once |
+| h | the `trusted` window makes the recovery key (once; the `main` window is refused); a new computer comes back with it alone, into the same group, and what it says arrives |
 | g | extra arguments to `connect` can't redirect it, and there is no command that reads the key or the services |
 
 Not covered: the OS key store, a real network cut (the services are removed, not the network), and anything about

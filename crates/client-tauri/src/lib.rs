@@ -35,6 +35,7 @@ async fn connect<R: Runtime>(
     app: tauri::AppHandle<R>,
     plugin: State<'_, Plugin>,
     token: String,
+    recovery_key: Option<String>,
     on_event: Channel<Value>,
 ) -> Result<Value, Failure> {
     let data_dir = match &plugin.config.data_dir {
@@ -51,7 +52,7 @@ async fn connect<R: Runtime>(
         old.stop().await;
     }
     let events = Box::new(move |event| drop(on_event.send(event)));
-    let (status, started) = Session::start(plugin.config.clone(), data_dir, token, events).await?;
+    let (status, started) = Session::start(plugin.config.clone(), data_dir, token, recovery_key, events).await?;
     *session = started;
     Ok(status)
 }
@@ -110,6 +111,11 @@ async fn send(plugin: State<'_, Plugin>, group: String, message: Outgoing) -> Re
 }
 
 #[tauri::command]
+async fn create_recovery_key(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
+    plugin.request(Request::CreateRecoveryKey).await
+}
+
+#[tauri::command]
 async fn approve_device(plugin: State<'_, Plugin>, request: String) -> Result<Value, Failure> {
     plugin.request(Request::ApproveDevice { request }).await
 }
@@ -135,7 +141,8 @@ pub fn init<R: Runtime>(config: Config) -> TauriPlugin<R> {
             history,
             send,
             approve_device,
-            trust_new_identity
+            trust_new_identity,
+            create_recovery_key
         ])
         .setup(|app, _| {
             app.manage(Plugin { config: Arc::new(config), session: Mutex::new(None) });

@@ -12,6 +12,7 @@ const COMMANDS: &[&str] = &[
     "send",
     "approve_device",
     "trust_new_identity",
+    "create_recovery_key",
 ];
 
 fn main() {

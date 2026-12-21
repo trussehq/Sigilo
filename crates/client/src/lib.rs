@@ -54,13 +54,14 @@ use openmls_traits::{crypto::OpenMlsCrypto, signatures::Signer as _, types::Hpke
 use rusqlite::{params, OptionalExtension};
 pub use sigilo_proto::{
     backup::{BoxEntryType, BoxReadAccess, BoxWriteAccess},
+    frames::Status,
     mls::{DeviceApprovalRequest, IdentityRequest, PolicyActor, Revocation},
 };
 use sigilo_proto::{
     crypto::queue_auth_key,
     crypto::{resync_secret, sign_with_label},
     envelope::{self, Kind},
-    frames::{self, RequestType, Status},
+    frames::{self, RequestType},
     mls::{
         self, CommitData, IdentityKeyFor, ReAdd, RemovalProof, SelfMessage, SELF_IDENTITY_KEY, SELF_IDENTITY_REQUEST,
         SELF_READD,
