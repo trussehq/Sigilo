@@ -9,10 +9,11 @@ The services stay on a Linux machine (`./services.sh`); Windows only runs the ap
 ## On the Linux machine
 
 ```
-./examples/tauri-app/services.sh      # ports 18081-18083, on every address
+PUBLIC=<the address the Windows machine reaches this one by> ./examples/tauri-app/services.sh   # ports 18081-18084
 ```
 
-Let those ports through its firewall, and find its address as the Windows machine sees it.
+`PUBLIC` is what the backup's URLs are made with (the app downloads and uploads its backup there): with the wrong one,
+`create_recovery_key` and the recovery fail. Let the four ports through the firewall.
 
 ## On Windows 10 1809+ or 11
 
