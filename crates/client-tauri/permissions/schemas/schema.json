@@ -355,6 +355,18 @@
           "markdownDescription": "Denies the create_recovery_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the devices command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-devices",
+          "markdownDescription": "Enables the devices command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the devices command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-devices",
+          "markdownDescription": "Denies the devices command without any pre-configured scope."
+        },
+        {
           "description": "Enables the disconnect command without any pre-configured scope.",
           "type": "string",
           "const": "allow-disconnect",
@@ -427,6 +439,18 @@
           "markdownDescription": "Denies the remove_user command without any pre-configured scope."
         },
         {
+          "description": "Enables the revoke_device command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-revoke-device",
+          "markdownDescription": "Enables the revoke_device command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the revoke_device command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-revoke-device",
+          "markdownDescription": "Denies the revoke_device command without any pre-configured scope."
+        },
+        {
           "description": "Enables the send command without any pre-configured scope.",
           "type": "string",
           "const": "allow-send",
@@ -463,10 +487,10 @@
           "markdownDescription": "Denies the trust_new_identity command without any pre-configured scope."
         },
         {
-          "description": "Messaging as the signed-in user. Three commands are left out, because each gives away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, and `allow-create-recovery-key` hands out the key that opens the\nwhole backup. Grant them only to a screen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-send`",
+          "description": "Messaging as the signed-in user. Four commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` hands out the key that opens the\nwhole backup, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-send`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Messaging as the signed-in user. Three commands are left out, because each gives away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, and `allow-create-recovery-key` hands out the key that opens the\nwhole backup. Grant them only to a screen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-send`"
+          "markdownDescription": "Messaging as the signed-in user. Four commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` hands out the key that opens the\nwhole backup, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-send`"
         }
       ]
     }

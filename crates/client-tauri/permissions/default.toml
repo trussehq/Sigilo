@@ -1,9 +1,10 @@
 [default]
 description = """
-Messaging as the signed-in user. Three commands are left out, because each gives away more than a message can:
+Messaging as the signed-in user. Four commands are left out, because each gives away or takes away more than a message can:
 `allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts
-that a contact is who the directory now says, and `allow-create-recovery-key` hands out the key that opens the
-whole backup. Grant them only to a screen that asks the user first.
+that a contact is who the directory now says, `allow-create-recovery-key` hands out the key that opens the
+whole backup, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a
+screen that asks the user first.
 """
 permissions = [
     "allow-connect",
@@ -16,5 +17,6 @@ permissions = [
     "allow-leave-group",
     "allow-groups",
     "allow-history",
+    "allow-devices",
     "allow-send",
 ]

@@ -1783,6 +1783,16 @@ impl Device {
         directory.put_key_packages(self.device_id(), &packages, &last_resort).await
     }
 
+    /// The devices the directory lists for `user_id`, checked as [`Device::verified_contact`] does: the ones whose
+    /// credential verifies under the identity key pinned for the user, without the revoked ones.
+    pub async fn devices_of(
+        &self,
+        directory: &Directory,
+        user_id: [u8; 16],
+    ) -> Result<Vec<mls::DeviceCredential>, Error> {
+        Ok(self.verified_contact(directory, user_id).await?.0)
+    }
+
     /// What the directory says about `user_id`, checked: the devices whose credential verifies under the
     /// identity key pinned for the user and aren't revoked, and the revocations that verify. The first
     /// identity key seen is pinned; a different one later is an [`Error::IdentityChanged`] (spec/01 §1.3).

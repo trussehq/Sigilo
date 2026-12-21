@@ -13,6 +13,8 @@ const COMMANDS: &[&str] = &[
     "approve_device",
     "trust_new_identity",
     "create_recovery_key",
+    "devices",
+    "revoke_device",
 ];
 
 fn main() {

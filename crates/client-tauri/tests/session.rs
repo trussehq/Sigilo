@@ -267,6 +267,70 @@ async fn a_recovery_key_needs_a_user_with_something_to_come_back_to_and_a_device
     ana.ask(Request::CreateRecoveryKey).await;
 }
 
+/// How many devices and people `group` has, as `who` sees it, once it is `members` (the commits take a moment).
+async fn wait_for_members(who: &Running, group: &str, members: usize) {
+    let wait = async {
+        loop {
+            let groups = who.ask(Request::Groups).await;
+            let found = groups.as_array().unwrap().iter().find(|g| g["id"] == *group);
+            if found.is_some_and(|g| g["members"].as_array().unwrap().len() == members) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait).await.unwrap_or_else(|_| panic!("never {members} members"));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_revoked_computer_is_out_of_the_list_and_of_every_group_at_once() {
+    let services = services().await;
+    let (ana_is, bruno_is) = (subject("ana"), subject("bruno"));
+    let (office, home) = (
+        App::new(config(&services.delivery, &services.directory), &services.host, &ana_is),
+        App::new(config(&services.delivery, &services.directory), &services.host, &ana_is),
+    );
+    let bruno_app = App::new(config(&services.delivery, &services.directory), &services.host, &bruno_is);
+    let (ana, mut bruno) = (office.start().await, bruno_app.start().await);
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    let bruno_id = ana.ask(Request::Lookup(bruno_is)).await.as_str().unwrap().to_string();
+    ana.ask(Request::AddUser { group: group.clone(), user_id: bruno_id }).await;
+    bruno.event("joined").await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    second.event("joined").await;
+    // Ana, her second computer and Bruno.
+    wait_for_members(&bruno, &group, 3).await;
+
+    // Each computer sees both, and which one it is.
+    let (mine, other) = (ana.status["deviceId"].clone(), second.status["deviceId"].clone());
+    for (who, current) in [(&ana, &mine), (&second, &other)] {
+        let devices = who.ask(Request::Devices).await;
+        let devices = devices.as_array().unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(
+            devices.iter().filter(|d| d["current"] == true).map(|d| &d["deviceId"]).collect::<Vec<_>>(),
+            [current]
+        );
+    }
+
+    // Only a device that holds the identity key revokes, and not the computer in use, nor one that isn't there.
+    let revoke = |device: &Value| Request::RevokeDevice { device_id: device.as_str().unwrap().to_string() };
+    assert_eq!(second.refused(revoke(&mine)).await, "refused");
+    assert_eq!(ana.refused(revoke(&mine)).await, "refused");
+    assert_eq!(ana.refused(Request::RevokeDevice { device_id: "00".repeat(16) }).await, "refused");
+
+    ana.ask(revoke(&other)).await;
+    assert_eq!(ana.ask(Request::Devices).await.as_array().unwrap().len(), 1);
+    // The revoked computer is cut off from the group, and the others see it go without waiting for their upkeep.
+    assert_eq!(second.event("removed").await["group"], *group);
+    wait_for_members(&bruno, &group, 2).await;
+    ana.ask(Request::Send { group: group.clone(), message: text("sin la otra") }).await;
+    assert_eq!(bruno.event("messages").await["messages"][0]["text"], "sin la otra");
+}
+
 /// Forwards to the delivery service until cut.
 struct Cable {
     url: String,

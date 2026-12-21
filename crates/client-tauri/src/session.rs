@@ -178,6 +178,12 @@ pub enum Request {
     },
     /// Makes the user's backup and gives back the key that opens it, once.
     CreateRecoveryKey,
+    /// The user's devices, as the directory lists them.
+    Devices,
+    /// Takes one of the user's other devices out of the directory's list and out of every group.
+    RevokeDevice {
+        device_id: String,
+    },
 }
 
 type Job = (Request, oneshot::Sender<Result<Value, Failure>>);
@@ -497,6 +503,9 @@ impl Actor {
         // Whichever way this device found out that it's out: the SDK sometimes reads a group on its way to
         // something else and ends up out of it without saying so.
         for group in self.device.groups().unwrap_or_default() {
+            if own.as_ref() == Some(&group) {
+                continue;
+            }
             if !self.device.is_active(&group).unwrap_or(true) && self.told.insert(group.clone()) {
                 self.emit(json!({ "type": "removed", "group": hex(&group) }));
             }
@@ -749,6 +758,40 @@ impl Actor {
                 self.device.trust_new_identity(&self.directory, id(user_id)?).await?;
                 return Ok(Value::Null);
             }
+            Request::Devices => {
+                let own = self.device.device_id();
+                let mut devices = self.device.devices_of(&self.directory, self.device.user_id).await?;
+                devices.sort_by_key(|d| d.issued_at);
+                let devices: Vec<Value> = devices
+                    .iter()
+                    .map(|d| json!({ "deviceId": hex(&d.device_id), "issuedAt": d.issued_at, "current": d.device_id == own }))
+                    .collect();
+                return Ok(devices.into());
+            }
+            Request::RevokeDevice { device_id } => {
+                let target = id(device_id)?;
+                let identity = self
+                    .device
+                    .identity_key()?
+                    .ok_or_else(|| Failure::new("refused", "only a device that holds the identity key can revoke"))?;
+                if target == self.device.device_id() {
+                    return Err(Failure::new(
+                        "refused",
+                        "this is the computer in use: revoking it would lock the user out",
+                    ));
+                }
+                let user = self.device.user_id;
+                if !self.device.devices_of(&self.directory, user).await?.iter().any(|d| d.device_id == target) {
+                    return Err(Failure::new("refused", "the user has no such device"));
+                }
+                let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+                self.directory.revoke(&identity, user, target, at).await?;
+                // Out of the groups now, not at the next upkeep. If that fails the upkeep does it.
+                if let Err(e) = self.take_out().await {
+                    self.failed(None, e);
+                }
+                return Ok(Value::Null);
+            }
             _ => {}
         }
         let connection = self.connection.as_mut().ok_or_else(Failure::offline)?;
@@ -810,7 +853,9 @@ impl Actor {
             | Request::Lookup(_)
             | Request::Groups
             | Request::History { .. }
-            | Request::TrustNewIdentity { .. } => unreachable!("answered above"),
+            | Request::TrustNewIdentity { .. }
+            | Request::Devices
+            | Request::RevokeDevice { .. } => unreachable!("answered above"),
         }
     }
 

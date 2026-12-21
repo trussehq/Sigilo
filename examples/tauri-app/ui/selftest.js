@@ -128,6 +128,8 @@ async function ana(config) {
       refusedByTauri(sigilo("trust_new_identity", { userId: "00".repeat(16) })));
     await step("c4 create_recovery_key is refused to the ordinary window", () =>
       refusedByTauri(sigilo("create_recovery_key")));
+    await step("c5 revoke_device is refused to the ordinary window", () =>
+      refusedByTauri(sigilo("revoke_device", { deviceId: "00".repeat(16) })));
     await step("g2 the webview has no way to read the key or change the services", async () => {
       for (const command of ["get_key", "get_config", "set_config", "set_delivery_url"]) {
         try {
@@ -290,6 +292,16 @@ async function bruno(config) {
     await takeMessage((m) => m.text === "de vuelta", 120000, "the message of the restored computer");
     await waitKey("bruno3-done");
   });
+  await step("h4 devices lists the three computers, and revoke_device takes the second one out", async () => {
+    const second = await get("bruno2-device");
+    const before = await sigilo("devices");
+    assert(before.length === 3 && before.filter((d) => d.current).length === 1, "three devices: " + show(before));
+    assert(before.some((d) => d.deviceId === second), "the second computer is listed");
+    await refusedByPlugin(sigilo("revoke_device", { deviceId: before.find((d) => d.current).deviceId }));
+    await sigilo("revoke_device", { deviceId: second });
+    const after = await sigilo("devices");
+    assert(after.length === 2 && !after.some((d) => d.deviceId === second), "the second computer is gone: " + show(after));
+  });
 }
 
 // ------------------------------------------------------------------------------------------- Bruno 2
@@ -311,6 +323,7 @@ async function bruno2(config) {
       return now && now.state === "ready" ? now : null;
     }, 120000, "ready");
     await until(async () => (await sigilo("groups")).some((g) => g.active), 180000, "the group");
+    await put("bruno2-device", status.deviceId);
     await put("bruno2-ready");
   });
   await step("d4 what is said afterwards arrives on the second computer", async () => {

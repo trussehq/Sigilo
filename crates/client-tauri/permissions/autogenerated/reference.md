@@ -1,9 +1,10 @@
 ## Default Permission
 
-Messaging as the signed-in user. Three commands are left out, because each gives away more than a message can:
+Messaging as the signed-in user. Four commands are left out, because each gives away or takes away more than a message can:
 `allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts
-that a contact is who the directory now says, and `allow-create-recovery-key` hands out the key that opens the
-whole backup. Grant them only to a screen that asks the user first.
+that a contact is who the directory now says, `allow-create-recovery-key` hands out the key that opens the
+whole backup, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a
+screen that asks the user first.
 
 #### This default permission set includes the following:
 
@@ -17,6 +18,7 @@ whole backup. Grant them only to a screen that asks the user first.
 - `allow-leave-group`
 - `allow-groups`
 - `allow-history`
+- `allow-devices`
 - `allow-send`
 
 ## Permission Table
@@ -154,6 +156,32 @@ Enables the create_recovery_key command without any pre-configured scope.
 <td>
 
 Denies the create_recovery_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-devices`
+
+</td>
+<td>
+
+Enables the devices command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-devices`
+
+</td>
+<td>
+
+Denies the devices command without any pre-configured scope.
 
 </td>
 </tr>
@@ -310,6 +338,32 @@ Enables the remove_user command without any pre-configured scope.
 <td>
 
 Denies the remove_user command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-revoke-device`
+
+</td>
+<td>
+
+Enables the revoke_device command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-revoke-device`
+
+</td>
+<td>
+
+Denies the revoke_device command without any pre-configured scope.
 
 </td>
 </tr>

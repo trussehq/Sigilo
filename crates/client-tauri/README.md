@@ -16,7 +16,7 @@ tauri::Builder::default().plugin(tauri_plugin_sigilo::init(config));
 
 `Config` also takes the token issuer (`issuer`), the directory's host removal key (`host_removal_key`) and where the databases go (`data_dir`, by default the application's data folder, one file per user).
 
-Grant `sigilo:default` in the window's capability. `sigilo:allow-approve-device`, `sigilo:allow-trust-new-identity` and `sigilo:allow-create-recovery-key` are apart: give them only to a screen that asks the user first.
+Grant `sigilo:default` in the window's capability. `sigilo:allow-approve-device`, `sigilo:allow-trust-new-identity`, `sigilo:allow-create-recovery-key` and `sigilo:allow-revoke-device` are apart: give them only to a screen that asks the user first.
 
 ## In the webview
 
@@ -44,6 +44,8 @@ const status = await invoke("plugin:sigilo|connect", { token: hostJwt, onEvent: 
 | `history` | `group` | messages, each with `sent` |
 | `send` | `group`, `message` | the message's ID |
 | `create_recovery_key` | | the recovery key, as 64 hexadecimal digits, **once** |
+| `devices` | | `[{ deviceId, issuedAt, current }]`: the user's devices, oldest first; `current` is the one in use |
+| `revoke_device` | `deviceId` | |
 | `approve_device` | `request` | |
 | `trust_new_identity` | `userId` | |
 
@@ -53,7 +55,9 @@ The user has to have made the backup before: call `create_recovery_key` once, on
 
 On a new computer, `connect` with the host's token and the key the user types in: `{ token, recoveryKey, onEvent }`. It is used only on a computer that has no database yet and whose user already has other devices (otherwise `connect` says `needsApproval`, as before). It answers `{ state: "ready", ..., restored: { groups, skipped } }`: `groups` is how many groups the user is back in, and `skipped` how many the backup couldn't take them back to (the plugin has no join requests yet: someone of the group has to add them again). A key that opens no backup is the error `recoveryKey`.
 
-The computer that comes back is a **new device**, and a personal one: it can approve other computers and it goes on writing to the same backup. The lost one stays among the user's devices, and in every group, until it is revoked (the plugin has no command for that yet). If it was stolen and not only lost, that is not safe to leave.
+The computer that comes back is a **new device**, and a personal one: it can approve other computers and it goes on writing to the same backup. The lost one stays among the user's devices, and in every group, until it is revoked: `devices` lists them (the directory doesn't say which is which: the app keeps its own names for the `deviceId`s, the one `connect` gave and the others it saw, and `current` marks the computer in use) and `revoke_device` takes one out of the list and out of every group. It can only be called on a device that holds the identity key (the first one, or one that came back from the backup), never on the computer in use. The members who are online take the revoked device out as soon as they read it from the directory (the user's own computer at once, the others at their next upkeep, five minutes by default), and it hears `removed` for each group.
+
+Revoking doesn't close the backup: a revoked device that had read access to it (a personal one) still can, and it can still write to it, until the recovery key is changed, which the SDK can't do yet. If the computer was stolen and not only lost, that is the part left open.
 
 A message to send is `{ text, contentType?, disposition?, inReplyTo?, replaces? }`. A reaction is `{ text: "👍", disposition: 2, inReplyTo }`, an edit `{ text, replaces }`, a delete `{ replaces }`.
 

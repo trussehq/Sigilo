@@ -116,6 +116,16 @@ async fn create_recovery_key(plugin: State<'_, Plugin>) -> Result<Value, Failure
 }
 
 #[tauri::command]
+async fn devices(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
+    plugin.request(Request::Devices).await
+}
+
+#[tauri::command]
+async fn revoke_device(plugin: State<'_, Plugin>, device_id: String) -> Result<Value, Failure> {
+    plugin.request(Request::RevokeDevice { device_id }).await
+}
+
+#[tauri::command]
 async fn approve_device(plugin: State<'_, Plugin>, request: String) -> Result<Value, Failure> {
     plugin.request(Request::ApproveDevice { request }).await
 }
@@ -142,7 +152,9 @@ pub fn init<R: Runtime>(config: Config) -> TauriPlugin<R> {
             send,
             approve_device,
             trust_new_identity,
-            create_recovery_key
+            create_recovery_key,
+            devices,
+            revoke_device
         ])
         .setup(|app, _| {
             app.manage(Plugin { config: Arc::new(config), session: Mutex::new(None) });

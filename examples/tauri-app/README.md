@@ -35,6 +35,7 @@ Each role reports `PASS`/`FAIL` per step; any `FAIL` fails the run.
 | e | the connection drops: `offline`, a send is refused with a code, `online` again and nothing is lost |
 | f | a restart of the application keeps the history; a reload of the window needs `connect` again, and a message arrives once |
 | h | the `trusted` window makes the recovery key (once; the `main` window is refused); a new computer comes back with it alone, into the same group, and what it says arrives |
+| i | the `trusted` window lists the user's computers and revokes one (`main` is refused), and the list shrinks |
 | g | extra arguments to `connect` can't redirect it, and there is no command that reads the key or the services |
 
 Not covered: the OS key store, a real network cut (the services are removed, not the network), and anything about
