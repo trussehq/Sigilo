@@ -353,6 +353,10 @@ async fn sign_in(
         let identity = device.identity_key()?.ok_or_else(|| Failure::new("store", "no identity key to publish"))?;
         directory.set_identity(&identity.verifying_key(), false).await?;
     }
+    // A computer that was revoked can't sign in again, and the directory wouldn't take it back.
+    if device.is_revoked(&directory).await? {
+        return Err(Failure::new("revoked", "the user took this computer out of their devices"));
+    }
     if !contact.devices.iter().any(|d| d.credential.device_id == device.device_id()) {
         directory.register_device(&device.registration(), None).await?;
     }
@@ -381,6 +385,7 @@ async fn sign_in(
         restored,
         dirty: false,
         backup_closed: false,
+        revoked: false,
     }))
 }
 
@@ -452,6 +457,8 @@ struct Actor {
     dirty: bool,
     /// The backup this device writes to doesn't take it any more, and the application knows.
     backup_closed: bool,
+    /// The user revoked this device and the application knows: there is nothing left to keep up.
+    revoked: bool,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -594,6 +601,14 @@ impl Actor {
             self.connect().await?;
         }
         let slow = due(self.upkeep_done, self.config.poll_every * UPKEEP_EVERY);
+        if self.revoked {
+            return Ok(());
+        }
+        if slow && self.device.is_revoked(&self.directory).await.unwrap_or(false) {
+            self.revoked = true;
+            self.emit(json!({ "type": "revoked" }));
+            return Ok(());
+        }
         // Tokens first: a mailbox and a group each cost one (spec/07).
         if let Some(issuer) = &self.issuer {
             if slow && self.device.tokens()? < 8 {

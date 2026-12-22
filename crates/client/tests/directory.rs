@@ -102,7 +102,10 @@ async fn revoked_and_removed_devices_are_taken_out_of_the_groups() {
     let mut both = vec![bruno.device.device_id(), bruno2.device.device_id()];
     both.sort_unstable();
     assert_eq!(listed(ana.device.devices_of(&ana.directory, bruno.user_id).await.unwrap()), both);
+    assert!(!bruno2.device.is_revoked(&bruno2.directory).await.unwrap());
     bruno.directory.revoke(&bruno.identity, bruno.user_id, bruno2.device.device_id(), now()).await.unwrap();
+    assert!(bruno2.device.is_revoked(&bruno2.directory).await.unwrap());
+    assert!(!bruno.device.is_revoked(&bruno.directory).await.unwrap());
     assert_eq!(listed(ana.device.devices_of(&ana.directory, bruno.user_id).await.unwrap()), [bruno.device.device_id()]);
     ana.device.remove_revoked_devices(&ana.directory, &mut ana.connection, &group).await.unwrap();
     assert!(matches!(bruno2.receive(&bruno2_group).await, Err(Error::Removed)));

@@ -1793,6 +1793,12 @@ impl Device {
         Ok(self.verified_contact(directory, user_id).await?.0)
     }
 
+    /// Whether the user took this device out of their devices (a revocation signed with their identity key).
+    pub async fn is_revoked(&self, directory: &Directory) -> Result<bool, Error> {
+        let me = self.device_id();
+        Ok(self.verified_contact(directory, self.user_id).await?.1.iter().any(|r| r.device_id == me))
+    }
+
     /// What the directory says about `user_id`, checked: the devices whose credential verifies under the
     /// identity key pinned for the user and aren't revoked, and the revocations that verify. The first
     /// identity key seen is pinned; a different one later is an [`Error::IdentityChanged`] (spec/01 §1.3).

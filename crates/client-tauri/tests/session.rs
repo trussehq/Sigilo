@@ -329,6 +329,11 @@ async fn a_revoked_computer_is_out_of_the_list_and_of_every_group_at_once() {
     wait_for_members(&bruno, &group, 2).await;
     ana.ask(Request::Send { group: group.clone(), message: text("sin la otra") }).await;
     assert_eq!(bruno.event("messages").await["messages"][0]["text"], "sin la otra");
+
+    // The revoked computer is told so, and signing in again is refused with a code of its own.
+    second.event("revoked").await;
+    second.session.take().unwrap().stop().await;
+    assert_eq!(home.try_start(None).await.err().expect("revoked").code, "revoked");
 }
 
 /// Forwards to the delivery service until cut.
