@@ -385,6 +385,7 @@ async fn sign_in(
         restored,
         dirty: false,
         backup_closed: false,
+        box_key_asked: None,
         revoked: false,
     }))
 }
@@ -457,6 +458,8 @@ struct Actor {
     dirty: bool,
     /// The backup this device writes to doesn't take it any more, and the application knows.
     backup_closed: bool,
+    /// When this computer last asked for the new access to the backup.
+    box_key_asked: Option<Instant>,
     /// The user revoked this device and the application knows: there is nothing left to keep up.
     revoked: bool,
 }
@@ -637,6 +640,9 @@ impl Actor {
         if slow || self.dirty {
             self.back_up().await;
         }
+        if self.backup_closed && due(self.box_key_asked, self.config.poll_every * UPKEEP_EVERY) {
+            self.ask_box_key().await;
+        }
         if let Err(e) = self.own_devices().await {
             self.failed(None, e);
         }
@@ -718,16 +724,24 @@ impl Actor {
                 self.backup_closed = true;
                 self.dirty = false;
                 self.emit(json!({ "type": "backupClosed" }));
-                // The user's other personal computers send the new access if they have it (spec/09 §9.6); a
-                // terminal can't ask, and the application asks the user for the key.
-                if self.device.identity_key().is_ok_and(|k| k.is_some()) {
-                    if let Some(connection) = self.connection.as_mut() {
-                        if let Err(e) = self.device.request_box_key(connection).await {
-                            self.failed(None, e);
-                        }
-                    }
-                }
             }
+            Ok(Err(e)) => self.failed(None, e),
+            Err(_) => self.drop_connection(),
+        }
+    }
+
+    /// The user's other personal computers send the new access if they have it (spec/09 §9.6). A computer that
+    /// doesn't hold the identity key (an approved one) can't ask, and the application asks the user for the key.
+    /// Asked again until it comes: the group of the user's devices may not have this computer yet, and nobody who
+    /// has it may be on.
+    async fn ask_box_key(&mut self) {
+        self.box_key_asked = Some(Instant::now());
+        if !self.device.identity_key().is_ok_and(|k| k.is_some()) {
+            return;
+        }
+        let Some(connection) = self.connection.as_mut() else { return };
+        match tokio::time::timeout(PATIENCE, self.device.request_box_key(connection)).await {
+            Ok(Err(Error::Refused(_) | Error::NoToken)) | Ok(Ok(())) => {}
             Ok(Err(e)) => self.failed(None, e),
             Err(_) => self.drop_connection(),
         }
