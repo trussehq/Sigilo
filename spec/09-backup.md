@@ -16,7 +16,7 @@ read_seed = SigiloExpandWithLabel(recovery_key, "box read", "", 32)
 - The **read key** is the Ed25519 key pair whose private key is `read_seed` (RFC 8032, section 5.1.5). The delivery service stores only its public part.
 - Every device that writes also has its own **writer key**, a random Ed25519 key pair used only for this box.
 
-What each device gets, through the self group (01, section 1.5; the message format is the same **[open]** as for the identity key):
+What each device gets (01, section 1.5; how a personal device gets a new one when the recovery key changes is in 9.6):
 
 ```
 struct {
@@ -121,7 +121,12 @@ struct { opaque box_id[16]; } DeleteBox;                                        
 
 - **Restoring.** With the recovery key, a client derives the read key, lists and opens every entry, takes the identity key and the device and group entries, and rejoins its groups (04, section 4.6). For each group it tries the `rotation_secret` of every device's entry, newest `rotation_epoch` first: the one that opens the slot is current. A group none of them opens, because its queue key rotated after the last entry, is left for another member of the group to add the device to again.
 - **Whose entries count.** A device with a writer key can write any entry, its own `identity` entry among them. A restore takes the first `identity` entry the box was given (the lowest `seq`) whose key matches the identity key of its credential, and then only the entries whose credentials carry that identity key and that user. It restores either a device named in a `device` entry, with the same keys, so that its old leaf in each group is replaced, or a new device of the user.
-- **Changing the recovery key.** A personal device makes a new key and a new box, copies every entry into it (entries keep their signatures; only the sealing changes), registers the writer keys again, sends the new `BoxWriteAccess` and `BoxReadAccess` through the self group and deletes the old box. Whoever had the old key can no longer read anything new.
+- **Changing the recovery key.** A personal device makes a new key and a new box, copies into it every entry the other devices wrote (entries keep their signatures; only the sealing changes), registers its own writer key there, writes its own entries again, and deletes the old box. Its counter goes on from where it was, so that what it writes outranks what it copied. Whoever had the old key can no longer read anything new, and a writer key of the old box (a lost device's) writes nowhere.
+- **The other personal devices.** They keep writing to the old box, which is gone: the delivery service answers `BadSignature`. A personal device that gets that answer asks for the new access through the self group, as the identity key is asked for (01, section 1.5), with two more `SelfMessage`s:
+  1. Kind 4, `BoxKeyRequest { device_id, public_key, signature }`: a fresh HPKE key pair as there, and an Ed25519 signature, with the identity key, over `"Sigilo v0 box key request" || user_id || device_id || len(public_key) || public_key` (lengths as 4 bytes, big-endian). Only a device that holds the identity key can sign it, so a shared terminal can't ask.
+  2. Kind 5, `BoxKeyFor { device_id, kem_output, ciphertext, signature }`, from any personal device that reads the box and sees a request signed by the identity key from a device of the self group: `box_id || hpke_seed || read_seed` sealed to `public_key` (`info = "Sigilo v0 box key" || user_id || device_id`, the self group's ID as `aad`), signed with the identity key over `"Sigilo v0 box key" || user_id || device_id || len(kem_output) || kem_output || len(ciphertext) || ciphertext`. No one is asked: the identity key already says it is the user's.
+  The device opens it with the private key it kept, checks the signature against the identity key pinned for its user, checks that the box answers to the read key (a device that is itself out of date answers with an access that is gone), registers its writer key and goes on in that box. An answer that fails any of these is dropped and the request stays.
+  **[open]** A shared terminal's writer key isn't registered in the new box: there is no message for it yet, so a terminal can't write until a personal device registers it.
 - **A user deleted by the host** (01, section 1.6): a device that sees its own user removed deletes the box if it has the read key. Otherwise the box expires with `box_idle_expiry`: nobody else can find it.
 
 ## 9.7 What this costs

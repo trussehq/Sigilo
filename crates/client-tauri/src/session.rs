@@ -682,7 +682,12 @@ impl Actor {
             }
         }
         let Some(own) = self.device.self_group()? else { return Ok(()) };
-        self.device.answer_other_devices(&self.directory, connection).await?;
+        let answered = self.device.answer_other_devices(&self.directory, connection).await?;
+        if answered.box_key_received {
+            self.backup_closed = false;
+            self.dirty = true;
+            (self.events)(json!({ "type": "backupReopened" }));
+        }
         if due(self.own_devices_done, self.config.poll_every * OWN_DEVICES_EVERY) {
             let user = self.device.user_id;
             // A new device that hasn't uploaded its KeyPackages yet is refused: next time.
@@ -713,6 +718,15 @@ impl Actor {
                 self.backup_closed = true;
                 self.dirty = false;
                 self.emit(json!({ "type": "backupClosed" }));
+                // The user's other personal computers send the new access if they have it (spec/09 §9.6); a
+                // terminal can't ask, and the application asks the user for the key.
+                if self.device.identity_key().is_ok_and(|k| k.is_some()) {
+                    if let Some(connection) = self.connection.as_mut() {
+                        if let Err(e) = self.device.request_box_key(connection).await {
+                            self.failed(None, e);
+                        }
+                    }
+                }
             }
             Ok(Err(e)) => self.failed(None, e),
             Err(_) => self.drop_connection(),

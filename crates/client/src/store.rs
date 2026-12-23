@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS enrollment (
 CREATE TABLE IF NOT EXISTS identity_key (only_row INTEGER PRIMARY KEY CHECK (only_row = 1), key BLOB NOT NULL);
 -- the keys this device asked for the identity key with, until the answer comes
 CREATE TABLE IF NOT EXISTS identity_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
+-- the keys this device asked for the new backup access with, until the answer comes (spec/09 §9.6)
+CREATE TABLE IF NOT EXISTS box_key_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
 -- anonymous tokens fetched and not yet spent (spec/07)
 CREATE TABLE IF NOT EXISTS tokens (token BLOB PRIMARY KEY, fetched_at INTEGER NOT NULL);
 -- the backup box this device writes to (spec/09): its writer key, and the seeds only a personal device keeps

@@ -175,6 +175,9 @@ pub async fn delete_box_entries_of(
     Ok(deleted)
 }
 
+const BOX_REQUEST_LABEL: &[u8] = b"Sigilo v0 box key request";
+const BOX_KEY_LABEL: &[u8] = b"Sigilo v0 box key";
+
 /// What [`Device::change_recovery_key`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangedKey {
@@ -270,12 +273,14 @@ impl Device {
             }
         }
         let writer = SigningKey::from_bytes(&rand::random());
+        // The counter goes on in another box: what this device wrote there, copied, must not outrank what it writes.
+        let counter: i64 = self.db.query_row("SELECT COALESCE(MAX(counter), 0) FROM box", [], |r| r.get(0))?;
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM box", [])?;
         tx.execute("DELETE FROM box_written", [])?;
         tx.execute(
-            "INSERT INTO box (only_row, box_id, box_public_key, writer_key) VALUES (1, ?, ?, ?)",
-            params![access.box_id, access.box_public_key.as_slice(), writer.to_bytes().as_slice()],
+            "INSERT INTO box (only_row, box_id, box_public_key, writer_key, counter) VALUES (1, ?, ?, ?, ?)",
+            params![access.box_id, access.box_public_key.as_slice(), writer.to_bytes().as_slice(), counter],
         )?;
         tx.commit()?;
         Ok(writer.verifying_key().to_bytes())
@@ -383,6 +388,142 @@ impl Device {
             self.forget_box_read_access()?;
         }
         Ok(())
+    }
+
+    /// The identity key pinned for this user.
+    fn pinned_identity(&self) -> Result<ed25519_dalek::VerifyingKey, Error> {
+        let pinned: Vec<u8> =
+            self.db.query_row("SELECT identity_key FROM pins WHERE user_id = ?", [self.user_id], |r| r.get(0))?;
+        ed25519_dalek::VerifyingKey::from_bytes(&array(pinned)?).map_err(|_| Error::Refused("bad identity key"))
+    }
+
+    /// What a [`BoxKeyRequest`] or a [`BoxKeyFor`] says, for signing: the user and the device it is for come first.
+    fn box_key_text(&self, label: &[u8], device_id: &[u8; 16], parts: &[&[u8]]) -> Vec<u8> {
+        let mut text = [label, &self.user_id, device_id].concat();
+        for part in parts {
+            text.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            text.extend_from_slice(part);
+        }
+        text
+    }
+
+    /// This personal device can't write to the backup (the recovery key was changed): asks the user's other
+    /// personal devices, through the self group, for the new access. Only a device that holds the identity key can
+    /// ask, and the answer comes sealed to a key made now (spec/09 §9.6).
+    pub async fn request_box_key(&mut self, connection: &mut Connection) -> Result<(), Error> {
+        use ed25519_dalek::Signer as _;
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        let identity = self.identity_key()?.ok_or(Error::Refused("this device doesn't hold the identity key"))?;
+        // The others read it in the epoch the group is in now.
+        self.sync(connection, &own).await?;
+        let pair = self
+            .crypto
+            .derive_hpke_keypair(CIPHERSUITE.hpke_config(), &rand::random::<[u8; 32]>())
+            .map_err(Error::mls)?;
+        self.db.execute("INSERT INTO box_key_requests VALUES (?, ?)", params![pair.public, &*pair.private])?;
+        // Old requests that never got an answer don't pile up.
+        self.db.execute(
+            "DELETE FROM box_key_requests WHERE rowid NOT IN (SELECT rowid FROM box_key_requests ORDER BY rowid DESC LIMIT 3)",
+            [],
+        )?;
+        let device_id = self.device_id();
+        let text = self.box_key_text(BOX_REQUEST_LABEL, &device_id, &[&pair.public]);
+        let request = BoxKeyRequest {
+            device_id,
+            public_key: VLBytes::new(pair.public),
+            signature: VLBytes::new(identity.sign(&text).to_bytes().to_vec()),
+        };
+        self.send(connection, &own, &SelfMessage::encode(SELF_BOX_REQUEST, &request)).await.map(drop)
+    }
+
+    /// Answers a [`BoxKeyRequest`] of another device of the user with the access this device reads the backup
+    /// with, if it has it. Returns whether it answered. A request that the identity key didn't sign, or from a
+    /// device that isn't in the self group, is dropped.
+    pub(crate) async fn answer_box_request(
+        &mut self,
+        connection: &mut Connection,
+        own: &[u8],
+        request: &BoxKeyRequest,
+    ) -> Result<bool, Error> {
+        use ed25519_dalek::{Signer as _, Verifier as _};
+        let (Some(access), Some(identity)) = (self.box_read_access()?, self.identity_key()?) else { return Ok(false) };
+        let text = self.box_key_text(BOX_REQUEST_LABEL, &request.device_id, &[request.public_key.as_slice()]);
+        let signature = ed25519_dalek::Signature::from_slice(request.signature.as_slice());
+        let signed = signature.is_ok_and(|s| self.pinned_identity().is_ok_and(|k| k.verify(&text, &s).is_ok()));
+        if !signed
+            || request.device_id == self.device_id()
+            || !self.view(own)?.members.iter().any(|(_, c)| c.device_id == request.device_id)
+        {
+            return Ok(false);
+        }
+        let info = [BOX_KEY_LABEL, &self.user_id, &request.device_id].concat();
+        let plain = [access.box_id.as_slice(), &access.hpke_seed, &access.read_seed].concat();
+        let sealed = self
+            .crypto
+            .hpke_seal(CIPHERSUITE.hpke_config(), request.public_key.as_slice(), &info, own, &plain)
+            .map_err(Error::mls)?;
+        let text = self.box_key_text(
+            BOX_KEY_LABEL,
+            &request.device_id,
+            &[sealed.kem_output.as_slice(), sealed.ciphertext.as_slice()],
+        );
+        let body = BoxKeyFor {
+            device_id: request.device_id,
+            kem_output: sealed.kem_output,
+            ciphertext: sealed.ciphertext,
+            signature: VLBytes::new(identity.sign(&text).to_bytes().to_vec()),
+        };
+        self.send(connection, own, &SelfMessage::encode(SELF_BOX_KEY, &body)).await?;
+        Ok(true)
+    }
+
+    /// Opens the access that another device of the user sent this one, and goes to that box as a personal device.
+    /// Dropped (and the request stays) if the identity key didn't sign it, or the box doesn't answer to the key: a
+    /// device that is out of date answers with the old one too. Returns whether it moved.
+    pub(crate) async fn take_box_key(
+        &mut self,
+        connection: &mut Connection,
+        own: &[u8],
+        sealed: &BoxKeyFor,
+    ) -> Result<bool, Error> {
+        use ed25519_dalek::Verifier as _;
+        let text = self.box_key_text(
+            BOX_KEY_LABEL,
+            &sealed.device_id,
+            &[sealed.kem_output.as_slice(), sealed.ciphertext.as_slice()],
+        );
+        let signature = ed25519_dalek::Signature::from_slice(sealed.signature.as_slice());
+        if !signature.is_ok_and(|s| self.pinned_identity().is_ok_and(|k| k.verify(&text, &s).is_ok())) {
+            return Ok(false);
+        }
+        let info = [BOX_KEY_LABEL, &self.user_id, &sealed.device_id].concat();
+        let ciphertext =
+            HpkeCiphertext { kem_output: sealed.kem_output.clone(), ciphertext: sealed.ciphertext.clone() };
+        let mut statement = self.db.prepare("SELECT secret FROM box_key_requests ORDER BY rowid DESC")?;
+        let secrets: Vec<Vec<u8>> = statement.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        drop(statement);
+        for secret in secrets {
+            let Ok(plain) = self.crypto.hpke_open(CIPHERSUITE.hpke_config(), &ciphertext, &secret, &info, own) else {
+                continue;
+            };
+            let Ok(plain) = <[u8; 80]>::try_from(plain) else { return Ok(false) };
+            let access = BoxReadAccess {
+                box_id: array(plain[..16].to_vec())?,
+                hpke_seed: array(plain[16..48].to_vec())?,
+                read_seed: array(plain[48..].to_vec())?,
+            };
+            if self.box_read_access()?.is_some_and(|a| a.box_id == access.box_id) {
+                return Ok(false);
+            }
+            match read_box(connection, &access).await {
+                Err(Error::Server(Status::BadSignature)) => return Ok(false),
+                other => drop(other?),
+            }
+            self.join_box(connection, &access, true).await?;
+            self.db.execute("DELETE FROM box_key_requests", [])?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Writes to the box what changed since the last time: the identity key if this device keeps it, this

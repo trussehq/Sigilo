@@ -150,6 +150,33 @@ pub struct IdentityKeyFor {
     pub ciphertext: VLBytes,
 }
 
+/// [`SelfMessage::kind`] of a [`BoxKeyRequest`].
+pub const SELF_BOX_REQUEST: u8 = 4;
+
+/// [`SelfMessage::kind`] of a [`BoxKeyFor`].
+pub const SELF_BOX_KEY: u8 = 5;
+
+/// A personal device that can't write to the backup any more (the recovery key was changed) asks for the new
+/// access, and says which public key to seal it to. Signed with the identity key, so that only a device that
+/// holds it can ask: a shared terminal sees the self group and can't (spec/09 §9.6).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxKeyRequest {
+    pub device_id: [u8; 16],
+    pub public_key: VLBytes,
+    pub signature: VLBytes,
+}
+
+/// The answer: the box's `BoxReadAccess` (`box_id`, `hpke_seed`, `read_seed`), sealed with HPKE to the
+/// `public_key` of a [`BoxKeyRequest`] of `device_id` and signed with the identity key, so that nobody else of the
+/// self group can read it or put another box in its place.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxKeyFor {
+    pub device_id: [u8; 16],
+    pub kem_output: VLBytes,
+    pub ciphertext: VLBytes,
+    pub signature: VLBytes,
+}
+
 impl SelfMessage {
     pub fn encode(kind: u8, body: &impl Serialize) -> Vec<u8> {
         let body = VLBytes::new(body.tls_serialize_detached().expect("in-memory serialization"));

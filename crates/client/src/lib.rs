@@ -63,8 +63,8 @@ use sigilo_proto::{
     envelope::{self, Kind},
     frames::{self, RequestType},
     mls::{
-        self, CommitData, IdentityKeyFor, ReAdd, RemovalProof, SelfMessage, SELF_IDENTITY_KEY, SELF_IDENTITY_REQUEST,
-        SELF_READD,
+        self, BoxKeyFor, BoxKeyRequest, CommitData, IdentityKeyFor, ReAdd, RemovalProof, SelfMessage, SELF_BOX_KEY,
+        SELF_BOX_REQUEST, SELF_IDENTITY_KEY, SELF_IDENTITY_REQUEST, SELF_READD,
     },
 };
 use store::Provider;
@@ -1759,6 +1759,10 @@ pub struct Answered {
     pub identity_requests: Vec<IdentityRequest>,
     /// This device got the identity key it asked for.
     pub identity_key_received: bool,
+    /// How many devices of the user it sent the backup's new access to, because they asked (09 §9.6).
+    pub box_keys_sent: usize,
+    /// This device got the new access to the backup it asked for, and writes to that box now.
+    pub box_key_received: bool,
 }
 
 /// A group's leaves, this device's own among them, and the host removal key in its policy.
@@ -2385,6 +2389,16 @@ impl Device {
                     let Ok(sealed) = IdentityKeyFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
                     answered.identity_key_received |=
                         sealed.device_id == self.device_id() && self.take_identity_key(&own, &sealed)?;
+                }
+                SELF_BOX_REQUEST => {
+                    let Ok(request) = BoxKeyRequest::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    answered.box_keys_sent += usize::from(self.answer_box_request(connection, &own, &request).await?);
+                }
+                SELF_BOX_KEY => {
+                    let Ok(sealed) = BoxKeyFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    if sealed.device_id == self.device_id() {
+                        answered.box_key_received |= self.take_box_key(connection, &own, &sealed).await?;
+                    }
                 }
                 _ => {}
             }
