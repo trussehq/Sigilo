@@ -63,8 +63,9 @@ use sigilo_proto::{
     envelope::{self, Kind},
     frames::{self, RequestType},
     mls::{
-        self, BoxKeyFor, BoxKeyRequest, CommitData, IdentityKeyFor, ReAdd, RemovalProof, SelfMessage, SELF_BOX_KEY,
-        SELF_BOX_REQUEST, SELF_IDENTITY_KEY, SELF_IDENTITY_REQUEST, SELF_READD,
+        self, BoxKeyFor, BoxKeyRequest, BoxWriteFor, BoxWriterRequest, CommitData, IdentityKeyFor, ReAdd, RemovalProof,
+        SelfMessage, SELF_BOX_KEY, SELF_BOX_REQUEST, SELF_BOX_WRITER, SELF_BOX_WRITER_REQUEST, SELF_IDENTITY_KEY,
+        SELF_IDENTITY_REQUEST, SELF_READD,
     },
 };
 use store::Provider;
@@ -1763,6 +1764,10 @@ pub struct Answered {
     pub box_keys_sent: usize,
     /// This device got the new access to the backup it asked for, and writes to that box now.
     pub box_key_received: bool,
+    /// How many devices it registered a writer key for in the box it reads, because they asked (09 §9.6).
+    pub box_writers_added: usize,
+    /// This device got a place in the new box, and writes to it now.
+    pub box_writer_received: bool,
 }
 
 /// A group's leaves, this device's own among them, and the host removal key in its policy.
@@ -2398,6 +2403,19 @@ impl Device {
                     let Ok(sealed) = BoxKeyFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
                     if sealed.device_id == self.device_id() {
                         answered.box_key_received |= self.take_box_key(connection, &own, &sealed).await?;
+                    }
+                }
+                SELF_BOX_WRITER_REQUEST => {
+                    let Ok(request) = BoxWriterRequest::tls_deserialize_exact(message.body.as_slice()) else {
+                        continue;
+                    };
+                    answered.box_writers_added +=
+                        usize::from(self.answer_box_writer(connection, &own, &request).await?);
+                }
+                SELF_BOX_WRITER => {
+                    let Ok(answer) = BoxWriteFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    if answer.device_id == self.device_id() {
+                        answered.box_writer_received |= self.take_box_writer(&answer)?;
                     }
                 }
                 _ => {}

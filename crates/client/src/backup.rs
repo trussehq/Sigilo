@@ -177,6 +177,7 @@ pub async fn delete_box_entries_of(
 
 const BOX_REQUEST_LABEL: &[u8] = b"Sigilo v0 box key request";
 const BOX_KEY_LABEL: &[u8] = b"Sigilo v0 box key";
+const BOX_WRITER_LABEL: &[u8] = b"Sigilo v0 box writer";
 
 /// What [`Device::change_recovery_key`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +274,13 @@ impl Device {
             }
         }
         let writer = SigningKey::from_bytes(&rand::random());
-        // The counter goes on in another box: what this device wrote there, copied, must not outrank what it writes.
+        self.switch_box(access, &writer)?;
+        Ok(writer.verifying_key().to_bytes())
+    }
+
+    /// Goes to the box `access` with `writer` as this device's key there. The counter goes on: what this device
+    /// wrote in another box, copied, must not outrank what it writes.
+    fn switch_box(&self, access: &BoxWriteAccess, writer: &SigningKey) -> Result<(), Error> {
         let counter: i64 = self.db.query_row("SELECT COALESCE(MAX(counter), 0) FROM box", [], |r| r.get(0))?;
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM box", [])?;
@@ -283,7 +290,7 @@ impl Device {
             params![access.box_id, access.box_public_key.as_slice(), writer.to_bytes().as_slice(), counter],
         )?;
         tx.commit()?;
-        Ok(writer.verifying_key().to_bytes())
+        Ok(())
     }
 
     /// Keeps the read access too, as a personal device does so that it can register the writer keys of the
@@ -524,6 +531,94 @@ impl Device {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// A device that only writes to the backup (a shared terminal) and got `BadSignature` because the recovery key
+    /// changed asks a personal device, through the self group, to register a writer key it makes now in the new
+    /// box (spec/09 §9.6). The answer is [`Answered::box_writer_received`].
+    pub async fn request_box_writer(&mut self, connection: &mut Connection) -> Result<(), Error> {
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        // The others read it in the epoch the group is in now.
+        self.sync(connection, &own).await?;
+        let writer = SigningKey::from_bytes(&rand::random());
+        let public = writer.verifying_key().to_bytes();
+        self.db
+            .execute("INSERT INTO box_writer_requests VALUES (?, ?)", params![public, writer.to_bytes().as_slice()])?;
+        // Old requests that never got an answer don't pile up.
+        self.db.execute(
+            "DELETE FROM box_writer_requests WHERE rowid NOT IN (SELECT rowid FROM box_writer_requests ORDER BY rowid DESC LIMIT 3)",
+            [],
+        )?;
+        let request = BoxWriterRequest { device_id: self.device_id(), writer_key: VLBytes::new(public.to_vec()) };
+        self.send(connection, &own, &SelfMessage::encode(SELF_BOX_WRITER_REQUEST, &request)).await.map(drop)
+    }
+
+    /// Registers the writer key of a [`BoxWriterRequest`] in the box this device reads, and says so to the device
+    /// that asked. Returns whether it did. A request from a device that isn't in the self group, or that this
+    /// device can't register for (it reads a box that is gone), is dropped.
+    pub(crate) async fn answer_box_writer(
+        &mut self,
+        connection: &mut Connection,
+        own: &[u8],
+        request: &BoxWriterRequest,
+    ) -> Result<bool, Error> {
+        use ed25519_dalek::Signer as _;
+        let (Some(access), Some(identity)) = (self.box_read_access()?, self.identity_key()?) else { return Ok(false) };
+        let Ok(writer) = <[u8; 32]>::try_from(request.writer_key.as_slice()) else { return Ok(false) };
+        if request.device_id == self.device_id()
+            || !self.view(own)?.members.iter().any(|(_, c)| c.device_id == request.device_id)
+        {
+            return Ok(false);
+        }
+        match add_box_writer(connection, &access, &writer).await {
+            Ok(()) => {}
+            Err(Error::Server(Status::BadSignature)) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let write = access.write_access(&self.crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
+        let text = self.box_key_text(
+            BOX_WRITER_LABEL,
+            &request.device_id,
+            &[&write.box_id, write.box_public_key.as_slice(), &writer],
+        );
+        let body = BoxWriteFor {
+            device_id: request.device_id,
+            box_id: write.box_id,
+            box_public_key: write.box_public_key,
+            writer_key: request.writer_key.clone(),
+            signature: VLBytes::new(identity.sign(&text).to_bytes().to_vec()),
+        };
+        self.send(connection, own, &SelfMessage::encode(SELF_BOX_WRITER, &body)).await?;
+        Ok(true)
+    }
+
+    /// Goes to the new box with the writer key a personal device registered there, if the identity key signed the
+    /// answer and it names a key this device asked with. Returns whether it moved.
+    pub(crate) fn take_box_writer(&self, answer: &BoxWriteFor) -> Result<bool, Error> {
+        use ed25519_dalek::Verifier as _;
+        let text = self.box_key_text(
+            BOX_WRITER_LABEL,
+            &answer.device_id,
+            &[&answer.box_id, answer.box_public_key.as_slice(), answer.writer_key.as_slice()],
+        );
+        let signature = ed25519_dalek::Signature::from_slice(answer.signature.as_slice());
+        if !signature.is_ok_and(|s| self.pinned_identity().is_ok_and(|k| k.verify(&text, &s).is_ok())) {
+            return Ok(false);
+        }
+        let secret: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT secret FROM box_writer_requests WHERE public_key = ?",
+                [answer.writer_key.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(secret) = secret else { return Ok(false) };
+        let writer = SigningKey::from_bytes(&array(secret)?);
+        let access = BoxWriteAccess { box_id: answer.box_id, box_public_key: answer.box_public_key.clone() };
+        self.switch_box(&access, &writer)?;
+        self.db.execute("DELETE FROM box_writer_requests", [])?;
+        Ok(true)
     }
 
     /// Writes to the box what changed since the last time: the identity key if this device keeps it, this

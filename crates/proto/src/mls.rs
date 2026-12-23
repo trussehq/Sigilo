@@ -177,6 +177,31 @@ pub struct BoxKeyFor {
     pub signature: VLBytes,
 }
 
+/// [`SelfMessage::kind`] of a [`BoxWriterRequest`].
+pub const SELF_BOX_WRITER_REQUEST: u8 = 6;
+
+/// [`SelfMessage::kind`] of a [`BoxWriteFor`].
+pub const SELF_BOX_WRITER: u8 = 7;
+
+/// A device that can't read the backup (a shared terminal) and can't write to it any more, because the recovery
+/// key changed, asks a personal device to register a writer key it just made in the new box (spec/09 §9.6).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxWriterRequest {
+    pub device_id: [u8; 16],
+    pub writer_key: VLBytes,
+}
+
+/// The answer: the new box's `BoxWriteAccess`, and the writer key of the request, registered there. Signed with
+/// the identity key, so that nobody else of the self group can put another box in its place.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct BoxWriteFor {
+    pub device_id: [u8; 16],
+    pub box_id: [u8; 16],
+    pub box_public_key: VLBytes,
+    pub writer_key: VLBytes,
+    pub signature: VLBytes,
+}
+
 impl SelfMessage {
     pub fn encode(kind: u8, body: &impl Serialize) -> Vec<u8> {
         let body = VLBytes::new(body.tls_serialize_detached().expect("in-memory serialization"));

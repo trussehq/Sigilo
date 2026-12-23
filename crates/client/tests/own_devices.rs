@@ -361,3 +361,99 @@ async fn a_device_two_changes_behind_skips_the_answer_of_one_that_is_one_behind(
     assert!(answered.box_key_received);
     assert_eq!(tablet.device.box_read_access().unwrap(), Some(third));
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_terminal_gets_a_place_in_the_new_box_from_a_personal_device_and_from_no_one_else() {
+    use sigilo_client::{new_recovery_key, read_box, recovery_access};
+    use sigilo_proto::{
+        frames::Status,
+        mls::{BoxWriteFor, BoxWriterRequest, SelfMessage, SELF_BOX_WRITER, SELF_BOX_WRITER_REQUEST},
+    };
+    use tls_codec::{Deserialize, VLBytes};
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    let own = phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    let mut other_terminal = enroll(&services, &mut phone).await;
+    let old = recovery_access(&new_recovery_key()).unwrap();
+    phone.device.create_box(&mut phone.connection, &old).await.unwrap();
+    phone.device.back_up(&mut phone.connection).await.unwrap();
+    tablet.device.keep_identity_key(&tablet.identity).unwrap();
+    tablet.device.join_box(&mut tablet.connection, &old, true).await.unwrap();
+    for t in [&mut terminal, &mut other_terminal] {
+        t.device.join_box(&mut t.connection, &old, false).await.unwrap();
+    }
+    terminal.device.create_group(&mut terminal.connection).await.unwrap();
+    assert!(terminal.device.back_up(&mut terminal.connection).await.unwrap() > 0);
+
+    // The key changes and the tablet gets the new access; the terminal is shut out.
+    let new = recovery_access(&new_recovery_key()).unwrap();
+    phone.device.change_recovery_key(&mut phone.connection, &new).await.unwrap();
+    tablet.device.request_box_key(&mut tablet.connection).await.unwrap();
+    phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert!(
+        tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap().box_key_received
+    );
+    terminal.device.create_group(&mut terminal.connection).await.unwrap();
+    let closed = terminal.device.back_up(&mut terminal.connection).await;
+    assert!(matches!(closed, Err(Error::Server(Status::BadSignature))), "{closed:?}");
+
+    // A device that holds no read access can't be asked, and the other terminal reads the request.
+    terminal.device.request_box_writer(&mut terminal.connection).await.unwrap();
+    let seen = other_terminal.device.receive(&mut other_terminal.connection, &own).await.unwrap();
+    let request = seen
+        .iter()
+        .filter_map(|m| SelfMessage::tls_deserialize_exact(&m.content).ok())
+        .filter(|m| m.kind == SELF_BOX_WRITER_REQUEST)
+        .filter_map(|m| BoxWriterRequest::tls_deserialize_exact(m.body.as_slice()).ok())
+        .find(|r| r.device_id == terminal.device.device_id())
+        .expect("the terminal's request");
+    let answered = other_terminal
+        .device
+        .answer_other_devices(&other_terminal.directory, &mut other_terminal.connection)
+        .await
+        .unwrap();
+    assert_eq!(answered.box_writers_added, 0);
+
+    // It puts an answer of its own in the personal devices' place: another box, the same writer key, no signature.
+    let mut mallory = Person::new(&services, "mallory").await;
+    let theirs = recovery_access(&new_recovery_key()).unwrap();
+    mallory.device.create_box(&mut mallory.connection, &theirs).await.unwrap();
+    let theirs = mallory.device.box_write_access().unwrap().unwrap();
+    let forged = BoxWriteFor {
+        device_id: terminal.device.device_id(),
+        box_id: theirs.box_id,
+        box_public_key: theirs.box_public_key.clone(),
+        writer_key: request.writer_key.clone(),
+        signature: VLBytes::new(vec![0; 64]),
+    };
+    other_terminal
+        .device
+        .send(&mut other_terminal.connection, &own, &SelfMessage::encode(SELF_BOX_WRITER, &forged))
+        .await
+        .unwrap();
+
+    // Two personal devices answer; the terminal takes the one signed by the identity key, once.
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 1);
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 1);
+    let answered = terminal.device.answer_other_devices(&terminal.directory, &mut terminal.connection).await.unwrap();
+    assert!(answered.box_writer_received);
+    assert!(terminal.device.box_read_access().unwrap().is_none());
+    assert_eq!(terminal.device.box_write_access().unwrap().unwrap().box_id, new.box_id);
+
+    // It writes to the new box, which a reader sees, and the box of the one who forged has nothing.
+    assert!(terminal.device.back_up(&mut terminal.connection).await.unwrap() > 0);
+    let items = read_box(&mut phone.connection, &new).await.unwrap();
+    assert!(items.iter().any(|i| i.credential.device_id == terminal.device.device_id()));
+    assert!(read_box(&mut mallory.connection, &recovery_access(&new_recovery_key()).unwrap()).await.is_err());
+    assert_eq!(
+        read_box(&mut mallory.connection, &mallory.device.box_read_access().unwrap().unwrap()).await.unwrap().len(),
+        0
+    );
+}
