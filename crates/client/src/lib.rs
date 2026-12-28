@@ -2429,6 +2429,8 @@ impl Device {
     /// application asks its user and answers with [`Device::send_identity_key`].
     pub async fn request_identity_key(&mut self, connection: &mut Connection) -> Result<(), Error> {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        // The others read it in the epoch the group is in now.
+        self.sync(connection, &own).await?;
         let pair = self
             .crypto
             .derive_hpke_keypair(CIPHERSUITE.hpke_config(), &rand::random::<[u8; 32]>())

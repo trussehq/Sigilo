@@ -25,6 +25,7 @@ What the code does today against the specification, and what it leaves for later
 | Tauri 2 plugin: sign in, approve a second computer, groups, text messages, history, reconnection and the upkeep the SDK leaves to the application | | `crates/client-tauri`; its sessions are tested against the services. `examples/tauri-app` runs it in real windows on Linux (WebKitGTK, under xvfb): permissions, events, restart, window reload, a dropped connection, a second computer. The same self-test passed twice on Windows 10 LTSC 2021 (WebView2, x64, in a virtual machine); not tried on Windows 11, ARM64, a machine that never had WebView2, or the OS key store |
 | Tauri plugin: the recovery key and getting back in on a new computer when the user's only device is lost | 01, 09 | `create_recovery_key`, `change_recovery_key` (the other computers get the new key on their own, or the user types it with `use_recovery_key`); `connect` with `recoveryKey` restores as a new personal device; the plugin keeps the backup up to date. The lost device stays until it is revoked |
 | Tauri plugin: list the user's devices and revoke one, out of every group | 01 §1.6 | `devices`, `revoke_device`; the SDK's `Device::devices_of` lists them checked against the pinned identity key |
+| Tauri plugin: an approved computer asks for the identity key, and a trusted one gives it once the user says it is personal | 01 §1.5 | `request_identity_key` (asked again until it comes), `send_identity_key` (outside `sigilo:default`), events `identityRequested` and `identityKeyReceived` |
 | Ephemeral envelopes: send, receive, short life, an allowance of their own | 03 §3.1, 05 §5.4 | The SDK sends and receives bytes; what a signal says (typing, a read receipt) is the app's |
 
 ## Not done yet
@@ -35,7 +36,7 @@ What the code does today against the specification, and what it leaves for later
 - Attachment content: the SDK gets the URLs and writes the part that describes the file; the app encrypts, uploads and downloads it.
 - What one message says about another (10 §10.4): applying edits, deletions and reactions is the app's.
 - A way into a mobile app: the Kotlin and Swift bindings (architecture §24).
-- In the Tauri plugin: attachments, reading the history while the directory is unreachable, join requests (a group a restore couldn't rejoin stays out), handing the identity key to a second device, sending ephemeral signals and changing a group's rules. The SDK does most of these; the plugin has no command for them.
+- In the Tauri plugin: attachments, reading the history while the directory is unreachable, join requests (a group a restore couldn't rejoin stays out), sending ephemeral signals and changing a group's rules. The SDK does most of these; the plugin has no command for them.
 - Running it in production: published images, more than one node, monitoring. The example in `deploy/` is one machine.
 - Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).
 

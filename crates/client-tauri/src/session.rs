@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sigilo_client::{
     content::{self, Body, Content, MessageId, Part},
     new_recovery_key, read_box, recovery_access, Connection, Device, DeviceApprovalRequest, Directory, Error, Event,
-    Issuer, Pushed, Received, Settings, Status,
+    IdentityRequest, Issuer, Pushed, Received, Settings, Status,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -185,6 +185,13 @@ pub enum Request {
     /// The new recovery key, typed on a device that was writing to the backup the old one opened.
     UseRecoveryKey {
         key: String,
+    },
+    /// This computer is a personal one and wants the identity key from the user's other computers. Asked again
+    /// until it comes.
+    RequestIdentityKey,
+    /// The user said that the computer that asked is a personal one: gives it the identity key.
+    SendIdentityKey {
+        device_id: String,
     },
     /// Takes one of the user's other devices out of the directory's list and out of every group.
     RevokeDevice {
@@ -387,6 +394,9 @@ async fn sign_in(
         backup_closed: false,
         box_key_asked: None,
         revoked: false,
+        asking_identity: false,
+        identity_asked: None,
+        identity_requests: Vec::new(),
     }))
 }
 
@@ -462,6 +472,11 @@ struct Actor {
     box_key_asked: Option<Instant>,
     /// The user revoked this device and the application knows: there is nothing left to keep up.
     revoked: bool,
+    /// This computer asked for the identity key and hasn't got it, and when it last asked.
+    asking_identity: bool,
+    identity_asked: Option<Instant>,
+    /// Computers of the user that ask for the identity key, the last request of each, until the user answers.
+    identity_requests: Vec<IdentityRequest>,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -646,6 +661,9 @@ impl Actor {
         if let Err(e) = self.own_devices().await {
             self.failed(None, e);
         }
+        if self.asking_identity && due(self.identity_asked, self.config.poll_every * UPKEEP_EVERY) {
+            self.ask_identity_key().await;
+        }
         if slow {
             if let Err(e) = self.take_out().await {
                 self.failed(None, e);
@@ -689,6 +707,19 @@ impl Actor {
         }
         let Some(own) = self.device.self_group()? else { return Ok(()) };
         let answered = self.device.answer_other_devices(&self.directory, connection).await?;
+        for request in answered.identity_requests {
+            let known = self.identity_requests.iter().any(|r| r.device_id == request.device_id);
+            self.identity_requests.retain(|r| r.device_id != request.device_id);
+            // Told once per computer: asking again only brings a fresher key.
+            if !known {
+                (self.events)(json!({ "type": "identityRequested", "deviceId": hex(&request.device_id) }));
+            }
+            self.identity_requests.push(request);
+        }
+        if answered.identity_key_received {
+            self.asking_identity = false;
+            (self.events)(json!({ "type": "identityKeyReceived" }));
+        }
         if answered.box_key_received {
             self.backup_closed = false;
             self.dirty = true;
@@ -742,6 +773,18 @@ impl Actor {
         let Some(connection) = self.connection.as_mut() else { return };
         match tokio::time::timeout(PATIENCE, self.device.request_box_key(connection)).await {
             Ok(Err(Error::Refused(_) | Error::NoToken)) | Ok(Ok(())) => {}
+            Ok(Err(e)) => self.failed(None, e),
+            Err(_) => self.drop_connection(),
+        }
+    }
+
+    /// Asks again for the identity key: the others may not have had this computer in their group, or been on.
+    async fn ask_identity_key(&mut self) {
+        let Some(connection) = self.connection.as_mut() else { return };
+        match tokio::time::timeout(PATIENCE, self.device.request_identity_key(connection)).await {
+            Ok(Ok(())) => self.identity_asked = Some(Instant::now()),
+            // No group of the user's computers yet, or no token old enough: at the next tick.
+            Ok(Err(Error::Refused(_) | Error::NoToken)) => {}
             Ok(Err(e)) => self.failed(None, e),
             Err(_) => self.drop_connection(),
         }
@@ -892,6 +935,27 @@ impl Actor {
                 self.device.approve_device(&self.directory, &identity, &request).await?;
                 // Bring it into the groups as soon as it has KeyPackages.
                 self.own_devices_done = None;
+                Ok(Value::Null)
+            }
+            Request::RequestIdentityKey => {
+                if self.device.identity_key()?.is_some() {
+                    return Err(Failure::new("refused", "this device holds the identity key already"));
+                }
+                self.asking_identity = true;
+                self.identity_asked = None;
+                self.ask_identity_key().await;
+                Ok(Value::Null)
+            }
+            Request::SendIdentityKey { device_id } => {
+                let device_id = unhex(&device_id)?;
+                let request = self
+                    .identity_requests
+                    .iter()
+                    .find(|r| r.device_id[..] == device_id[..])
+                    .ok_or_else(|| Failure::new("refused", "that computer hasn't asked for the identity key"))?
+                    .clone();
+                self.device.send_identity_key(connection, &request).await?;
+                self.identity_requests.retain(|r| r.device_id != request.device_id);
                 Ok(Value::Null)
             }
             Request::CreateRecoveryKey => {

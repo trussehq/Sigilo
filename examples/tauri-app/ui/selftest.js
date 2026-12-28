@@ -130,7 +130,8 @@ async function ana(config) {
       refusedByTauri(sigilo("create_recovery_key")));
     await step("c5 revoke_device is refused to the ordinary window", () =>
       refusedByTauri(sigilo("revoke_device", { deviceId: "00".repeat(16) })));
-    await step("c6 change_recovery_key and use_recovery_key are refused to the ordinary window", async () => {
+    await step("c6 change_recovery_key, use_recovery_key and send_identity_key are refused to the ordinary window", async () => {
+      await refusedByTauri(sigilo("send_identity_key", { deviceId: "00".repeat(16) }));
       await refusedByTauri(sigilo("change_recovery_key"));
       await refusedByTauri(sigilo("use_recovery_key", { key: "00".repeat(32) }));
     });
@@ -252,6 +253,13 @@ async function bruno(config) {
     await sigilo("approve_device", { request });
     await put("bruno2-approved");
   })();
+  // The second computer asks for the identity key once it is up: this window is allowed to give it.
+  const identityAnswer = (async () => {
+    const asked = await take((e) => e.type === "identityRequested", 600000, "identityRequested");
+    await sigilo("send_identity_key", { deviceId: asked.deviceId });
+    await waitKey("bruno2-identity", 240000);
+    return asked.deviceId;
+  })();
   await step("c3 trust_new_identity reaches the plugin in the trusted window", async () => {
     // It names nobody, so the plugin answers (a code) or does nothing: what matters is that Tauri allows it.
     try {
@@ -295,6 +303,9 @@ async function bruno(config) {
   await step("h3 what the computer that came back from the backup says arrives", async () => {
     await takeMessage((m) => m.text === "de vuelta", 120000, "the message of the restored computer");
     await waitKey("bruno3-done");
+  });
+  await step("i1 send_identity_key in the trusted window gives the second computer the identity key", async () => {
+    assert((await identityAnswer) === (await get("bruno2-device")), "it was the second computer that asked");
   });
   await step("h4 devices lists the three computers, and revoke_device takes the second one out", async () => {
     const second = await get("bruno2-device");
@@ -340,6 +351,12 @@ async function bruno2(config) {
   await step("d4 what is said afterwards arrives on the second computer", async () => {
     await takeMessage((m) => m.text === "para los dos equipos", 120000, "the message");
     await put("bruno2-saw");
+  });
+  await step("i2 request_identity_key brings the identity key from the trusted window", async () => {
+    await sigilo("request_identity_key");
+    await take((e) => e.type === "identityKeyReceived", 180000, "identityKeyReceived");
+    assert((await refusedByPlugin(sigilo("request_identity_key"))) === "refused", "it holds the key now");
+    await put("bruno2-identity");
   });
 }
 

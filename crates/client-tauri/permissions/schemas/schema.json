@@ -451,6 +451,18 @@
           "markdownDescription": "Denies the remove_user command without any pre-configured scope."
         },
         {
+          "description": "Enables the request_identity_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-request-identity-key",
+          "markdownDescription": "Enables the request_identity_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the request_identity_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-request-identity-key",
+          "markdownDescription": "Denies the request_identity_key command without any pre-configured scope."
+        },
+        {
           "description": "Enables the revoke_device command without any pre-configured scope.",
           "type": "string",
           "const": "allow-revoke-device",
@@ -473,6 +485,18 @@
           "type": "string",
           "const": "deny-send",
           "markdownDescription": "Denies the send command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the send_identity_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-send-identity-key",
+          "markdownDescription": "Enables the send_identity_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the send_identity_key command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-send-identity-key",
+          "markdownDescription": "Denies the send_identity_key command without any pre-configured scope."
         },
         {
           "description": "Enables the set_token command without any pre-configured scope.",
@@ -511,10 +535,10 @@
           "markdownDescription": "Denies the use_recovery_key command without any pre-configured scope."
         },
         {
-          "description": "Messaging as the signed-in user. Six commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-send`",
+          "description": "Messaging as the signed-in user. Seven commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-request-identity-key`\n- `allow-send`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Messaging as the signed-in user. Six commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-send`"
+          "markdownDescription": "Messaging as the signed-in user. Seven commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-request-identity-key`\n- `allow-send`"
         }
       ]
     }

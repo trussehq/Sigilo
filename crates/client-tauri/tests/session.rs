@@ -494,3 +494,34 @@ async fn a_computer_left_on_the_old_backup_gets_the_new_access_from_the_others_o
         after.ask(Request::Groups).await.as_array().unwrap().iter().map(|g| g["id"].clone()).collect();
     assert!(ids.contains(&json!(lost_group)) && ids.contains(&json!(again)), "{ids:?}");
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn an_approved_computer_gets_the_identity_key_when_the_user_says_it_is_a_personal_one() {
+    let services = services().await;
+    let ana_is = subject("ana");
+    let office = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let mut ana = office.start().await;
+    let waiting = home.start().await;
+    let request = waiting.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    let device = second.status["deviceId"].as_str().unwrap().to_string();
+
+    // An approved computer holds no identity key: it can't revoke, and can't give it either.
+    let lost = ana.status["deviceId"].as_str().unwrap().to_string();
+    assert_eq!(second.refused(Request::RevokeDevice { device_id: lost.clone() }).await, "refused");
+    assert_eq!(second.refused(Request::SendIdentityKey { device_id: device.clone() }).await, "refused");
+    // It asks (before its group of computers may exist: that is tried again on its own), and Ana is told once.
+    second.ask(Request::RequestIdentityKey).await;
+    assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
+    // Not a computer that asked.
+    assert_eq!(ana.refused(Request::SendIdentityKey { device_id: "09".repeat(16) }).await, "refused");
+    ana.ask(Request::SendIdentityKey { device_id: device.clone() }).await;
+    second.event("identityKeyReceived").await;
+
+    // Now it is a trusted computer: it can do what only one that holds the identity key can.
+    assert_eq!(second.ask(Request::RevokeDevice { device_id: lost }).await, Value::Null);
+    assert_eq!(second.refused(Request::RequestIdentityKey).await, "refused");
+}

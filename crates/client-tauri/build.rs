@@ -15,6 +15,8 @@ const COMMANDS: &[&str] = &[
     "create_recovery_key",
     "change_recovery_key",
     "use_recovery_key",
+    "request_identity_key",
+    "send_identity_key",
     "devices",
     "revoke_device",
 ];

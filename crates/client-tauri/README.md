@@ -16,7 +16,7 @@ tauri::Builder::default().plugin(tauri_plugin_sigilo::init(config));
 
 `Config` also takes the token issuer (`issuer`), the directory's host removal key (`host_removal_key`) and where the databases go (`data_dir`, by default the application's data folder, one file per user).
 
-Grant `sigilo:default` in the window's capability. `sigilo:allow-approve-device`, `sigilo:allow-trust-new-identity`, `sigilo:allow-create-recovery-key`, `sigilo:allow-change-recovery-key`, `sigilo:allow-use-recovery-key` and `sigilo:allow-revoke-device` are apart: give them only to a screen that asks the user first.
+Grant `sigilo:default` in the window's capability. `sigilo:allow-approve-device`, `sigilo:allow-trust-new-identity`, `sigilo:allow-create-recovery-key`, `sigilo:allow-change-recovery-key`, `sigilo:allow-use-recovery-key`, `sigilo:allow-send-identity-key` and `sigilo:allow-revoke-device` are apart: give them only to a screen that asks the user first.
 
 ## In the webview
 
@@ -48,6 +48,8 @@ const status = await invoke("plugin:sigilo|connect", { token: hostJwt, onEvent: 
 | `use_recovery_key` | `key` | |
 | `devices` | | `[{ deviceId, issuedAt, current }]`: the user's devices, oldest first; `current` is the one in use |
 | `revoke_device` | `deviceId` | |
+| `request_identity_key` | | |
+| `send_identity_key` | `deviceId` | |
 | `approve_device` | `request` | |
 | `trust_new_identity` | `userId` | |
 
@@ -63,6 +65,8 @@ Revoking doesn't close the backup by itself: a revoked device that had read acce
 
 The user's other computers keep writing to the old backup, which is gone. The first time one of them tries, it hears `{ type: "backupClosed" }` (once): the backup doesn't take it any more, either because the key was changed or because it was taken out of the backup. A computer that holds the identity key then asks the user's other computers for the new access, through the user's own group of devices (spec/09 §9.6), and the first one that has it answers: the computer hears `{ type: "backupReopened" }` and goes on writing to the new backup, and nobody typed anything. That works while one of the other personal computers is on; if none is (or the computer holds no identity key, as an approved one doesn't), the request waits and the app asks the user for the key and calls `use_recovery_key` with it. A wrong key is the error `recoveryKey`.
 
+A computer that was approved holds no identity key: it can't revoke a device, change the recovery key or approve another computer. To make it a personal computer, the app asks the user and calls `request_identity_key` on it (the error `refused` if it holds the key already). The user's other computers, through their own group of devices (spec/01 §1.5), hear `{ type: "identityRequested", deviceId }` once for each computer that asks; the app on one that holds the key shows the user which computer asks, and only if the user says it is a personal one calls `send_identity_key` with the `deviceId` (`refused` if no such computer asked). Not answering is declining: the asking computer asks again every upkeep (five minutes by default), so the app should show it only once. The asking computer hears `{ type: "identityKeyReceived" }` and holds the key from then on, sealed so that no other computer of the user can read it. It is asked again until it comes, while one of the other personal computers is on.
+
 A message to send is `{ text, contentType?, disposition?, inReplyTo?, replaces? }`. A reaction is `{ text: "👍", disposition: 2, inReplyTo }`, an edit `{ text, replaces }`, a delete `{ replaces }`.
 
 A message received is `{ sender, kind, id, contentType, text, disposition, inReplyTo, replaces }`, where `kind` is `message`, `left` (the sender left the group), `ephemeral`, `unsupported` (an attachment or several parts) or `invalid`.
@@ -71,6 +75,6 @@ A message received is `{ sender, kind, id, contentType, text, disposition, inRep
 
 If the window reloads, the session in Rust keeps going but its channel is gone: call `connect` again with a new channel (the one before is closed for good, and what it would have heard is in `history`).
 
-Events: `messages` (`group`, `messages`), `joined`, `removed`, `outdated` (the user's other devices are asked to put this one back), each with `group`; `online`, `offline`; `revoked`, `backupClosed` and `backupReopened` (no fields; see above); `error` (`group?`, `error`). Until `online`, there is no connection. The same message can't be counted on to come only once across restarts: key what you show by `id`.
+Events: `messages` (`group`, `messages`), `joined`, `removed`, `outdated` (the user's other devices are asked to put this one back), each with `group`; `online`, `offline`; `revoked`, `backupClosed`, `backupReopened` and `identityKeyReceived` (no fields; see above); `identityRequested` (`deviceId`); `error` (`group?`, `error`). Until `online`, there is no connection. The same message can't be counted on to come only once across restarts: key what you show by `id`.
 
 A command that fails gives `{ code, message, userId? }`: `code` is `notConnected`, `offline`, `removed`, `noToken` (wait and try again), `identityChanged` (tell the user; `trust_new_identity` accepts it), `keyOutdated`, `directory`, `server`, `transport`, `issuer`, `refused`, `mls`, `store`, `key`, `revoked` (`connect` only: the user took this computer out of their devices) or `recoveryKey` (the key is not 64 hexadecimal digits, or opens no backup).

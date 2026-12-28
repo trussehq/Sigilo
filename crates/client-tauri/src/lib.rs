@@ -126,6 +126,16 @@ async fn use_recovery_key(plugin: State<'_, Plugin>, key: String) -> Result<Valu
 }
 
 #[tauri::command]
+async fn request_identity_key(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
+    plugin.request(Request::RequestIdentityKey).await
+}
+
+#[tauri::command]
+async fn send_identity_key(plugin: State<'_, Plugin>, device_id: String) -> Result<Value, Failure> {
+    plugin.request(Request::SendIdentityKey { device_id }).await
+}
+
+#[tauri::command]
 async fn devices(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
     plugin.request(Request::Devices).await
 }
@@ -165,6 +175,8 @@ pub fn init<R: Runtime>(config: Config) -> TauriPlugin<R> {
             create_recovery_key,
             change_recovery_key,
             use_recovery_key,
+            request_identity_key,
+            send_identity_key,
             devices,
             revoke_device
         ])

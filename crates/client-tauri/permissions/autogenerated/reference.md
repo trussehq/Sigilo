@@ -1,7 +1,7 @@
 ## Default Permission
 
-Messaging as the signed-in user. Six commands are left out, because each gives away or takes away more than a message can:
-`allow-approve-device` lets another device read everything from then on, `allow-trust-new-identity` accepts
+Messaging as the signed-in user. Seven commands are left out, because each gives away or takes away more than a message can:
+`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-trust-new-identity` accepts
 that a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the
 whole backup, `allow-use-recovery-key` sends what the backup holds to whoever
 knows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a
@@ -20,6 +20,7 @@ screen that asks the user first.
 - `allow-groups`
 - `allow-history`
 - `allow-devices`
+- `allow-request-identity-key`
 - `allow-send`
 
 ## Permission Table
@@ -372,6 +373,32 @@ Denies the remove_user command without any pre-configured scope.
 <tr>
 <td>
 
+`sigilo:allow-request-identity-key`
+
+</td>
+<td>
+
+Enables the request_identity_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-request-identity-key`
+
+</td>
+<td>
+
+Denies the request_identity_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `sigilo:allow-revoke-device`
 
 </td>
@@ -417,6 +444,32 @@ Enables the send command without any pre-configured scope.
 <td>
 
 Denies the send command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-send-identity-key`
+
+</td>
+<td>
+
+Enables the send_identity_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-send-identity-key`
+
+</td>
+<td>
+
+Denies the send_identity_key command without any pre-configured scope.
 
 </td>
 </tr>

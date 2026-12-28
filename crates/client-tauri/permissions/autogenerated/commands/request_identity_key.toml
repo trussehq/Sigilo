@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-request-identity-key"
+description = "Enables the request_identity_key command without any pre-configured scope."
+commands.allow = ["request_identity_key"]
+
+[[permission]]
+identifier = "deny-request-identity-key"
+description = "Denies the request_identity_key command without any pre-configured scope."
+commands.deny = ["request_identity_key"]
