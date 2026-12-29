@@ -12,14 +12,15 @@ It is not part of the workspace (it has its own `Cargo.lock`) and CI doesn't bui
 - `src/main.rs`: the plugin's configuration in Rust (where the services are, the key of each database), and a few
   `example_*` commands that only the self-test uses. The webview can't read the key or change the services.
 - `capabilities/`: the `main` window has `sigilo:default`; the `trusted` window also has `approve-device`,
-  `trust-new-identity`, `create-recovery-key`, `change-recovery-key` and `use-recovery-key`, as an app would give them to a screen that asks the user first.
+  `trust-new-identity`, `create-recovery-key`, `change-recovery-key`, `use-recovery-key`, `send-identity-key`,
+  `accept-join-request` and `revoke-device`, as an app would give them to a screen that asks the user first.
 - `ui/`: plain JavaScript, no bundler. `app.js` is the screen for using it by hand; `selftest.js` is the script.
 - `../../crates/client-tauri/examples/dev_services.rs`: Postgres-backed delivery service, directory and login.
 
 ## The self-test on Linux
 
 ```
-./selftest.sh        # needs Docker; about 25 s once compiled
+./selftest.sh        # needs Docker; about a minute once compiled
 ```
 
 It starts Postgres and the services, then four copies of the app under a virtual screen (xvfb): **Ana**, **Bruno**

@@ -159,6 +159,70 @@ async fn the_devices_a_request_replaces_go_out_first_in_a_commit_of_their_own() 
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_knock_whose_tokens_are_too_young_builds_nothing() {
+    let s = scene().await;
+    let (dir, key) = (tempfile::tempdir().unwrap(), [9u8; 32]);
+    let path = dir.path().join("device.db");
+    let mut connection = Connection::connect(&s.services.delivery).await.unwrap();
+    let mut restored = Device::restore(&path, &key, &mut connection, &s.bruno_box, None).await.unwrap();
+    let mailbox = restored.device.create_mailbox(&mut connection).await.unwrap();
+    let queue = restored.skipped[0].clone();
+    // It has a token, and it isn't old enough yet.
+    restored.device.set_token_min_age(1_000_000);
+    let db = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "key", format!("x'{}'", key.map(|b| format!("{b:02x}")).concat())).unwrap();
+        db
+    };
+    db().execute("INSERT INTO tokens VALUES (x'00', strftime('%s', 'now'))", []).unwrap();
+    let key_packages =
+        || db().query_row("SELECT count(*) FROM openmls_key_packages", [], |r| r.get::<_, i64>(0)).unwrap();
+    let before = key_packages();
+    for _ in 0..3 {
+        let refused =
+            restored.device.request_to_join(&mut connection, mailbox, queue.queue_id, &queue.knock_key, &[]).await;
+        assert!(matches!(refused, Err(Error::NoToken)), "{refused:?}");
+    }
+    assert_eq!(key_packages(), before);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_that_fails_when_it_is_accepted_is_not_the_users_no() {
+    let mut s = scene().await;
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    let queue = new.restored.skipped[0].clone();
+    let id = new.restored.device.device_id();
+    // Whoever holds the knock key can word a request that doesn't hold: a revocation nobody signed.
+    let doctored = Revocation::sign(
+        &ed25519_dalek::SigningKey::from_bytes(&rand::random()),
+        s.bruno.user_id,
+        s.bruno.device.device_id(),
+        1_700_000_000,
+    );
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[doctored])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.device.join_requests().unwrap().len(), 1);
+    let refused = s.ana.device.accept_join_request(&s.ana.directory, &mut s.ana.connection, &s.group, id).await;
+    assert!(matches!(refused, Err(Error::Refused("a revocation in the request doesn't verify"))), "{refused:?}");
+    assert!(s.ana.device.join_requests().unwrap().is_empty());
+
+    // The device itself did nothing wrong: its next request, as it makes it, is kept.
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.device.join_requests().unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_user_whose_last_device_was_taken_out_for_being_revoked_can_ask_again() {
     let mut s = scene().await;
     let revocation = Revocation::sign(&s.bruno.identity, s.bruno.user_id, s.bruno.device.device_id(), 1_700_000_000);
@@ -312,7 +376,8 @@ async fn a_knock_is_not_sent_again_before_its_time_and_not_after_the_last_try() 
             .unwrap();
         knocks += 1;
     }
-    assert!(knocks > 1);
+    // The first knock and five more.
+    assert_eq!(knocks, 6);
     assert_eq!(new.restored.device.abandoned_join_requests().unwrap(), vec![queue.queue_id]);
     assert!(new.restored.device.abandoned_join_requests().unwrap().is_empty());
 }
@@ -330,6 +395,7 @@ async fn a_device_the_user_said_no_to_is_not_kept_again_by_its_next_knock() {
         .await
         .unwrap();
     s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.device.join_requests().unwrap().len(), 1);
     s.ana.device.decline_join_request(&s.group, id).unwrap();
 
     new.restored

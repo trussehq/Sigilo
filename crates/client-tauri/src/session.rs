@@ -23,6 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 const POLL: Duration = Duration::from_secs(10);
 /// Longer than this and the connection is taken for dead: a laptop that slept, a network that changed.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// What a restore, and the requests that move the whole backup, are given: they do one request for each entry of
+/// the box and for each group, and one that is cut short is started again from nothing.
+const LONG_PATIENCE: Duration = Duration::from_secs(600);
 /// To open the connection: the requests wait behind it.
 const CONNECT: Duration = Duration::from_secs(10);
 /// The upkeep that costs a directory request per user or per group, counted in polls: 30 seconds and 5 minutes.
@@ -199,8 +202,8 @@ pub enum Request {
     SendIdentityKey {
         device_id: String,
     },
-    /// The user said no: the computer that asked is told, stops asking, and the user's other computers stop
-    /// showing the request.
+    /// The user said no: the computer that asked is told and stops asking, and the user's other trusted computers
+    /// drop the request, so `send_identity_key` for it answers `refused` there (the application isn't told).
     DeclineIdentityKey {
         device_id: String,
     },
@@ -283,7 +286,8 @@ async fn run(
     mut jobs: mpsc::Receiver<Job>,
     ready: oneshot::Sender<Result<Value, Failure>>,
 ) {
-    let mut actor = match tokio::time::timeout(PATIENCE, sign_in(config, data_dir, token, recovery_key, events)).await {
+    let patience = if recovery_key.is_some() { LONG_PATIENCE } else { PATIENCE };
+    let mut actor = match tokio::time::timeout(patience, sign_in(config, data_dir, token, recovery_key, events)).await {
         Ok(Ok(Ok(actor))) => actor,
         Ok(Ok(Err(status))) => return drop(ready.send(Ok(status))),
         Ok(Err(failure)) => return drop(ready.send(Err(failure))),
@@ -345,6 +349,9 @@ async fn sign_in(
     let unfinished = restore_marker(&path);
     if unfinished.exists() {
         remove_database(&path);
+        if path.exists() {
+            return Err(Failure::new("store", "an unfinished restore left a database that can't be deleted"));
+        }
         let _ = std::fs::remove_file(&unfinished);
     }
     let mut device = match Device::open(&path, &key) {
@@ -429,7 +436,7 @@ async fn sign_in(
         identity_asked: None,
         identity_asks: 0,
         identity_requests: Vec::new(),
-        identity_declined: Default::default(),
+        nos: Nos::default(),
         join_told: Default::default(),
     }))
 }
@@ -451,15 +458,20 @@ async fn restore(
         .map_err(|_| Failure::new("transport", "the delivery service didn't answer"))??;
     // What is here has no device in it, or the key above is wrong (and this fails): either way it holds nothing to
     // lose, and a restore that stopped half way would leave a device that is missing groups.
+    // This is the check that the database is no device of the user's (or that the key is the right one): a database
+    // that is, and is only not opened here because the key is wrong, must not be marked to be deleted.
+    Device::request_approval(path, key, user_id)?;
     let marker = restore_marker(path);
     std::fs::write(&marker, []).map_err(|e| Failure::new("store", e.to_string()))?;
-    Device::request_approval(path, key, user_id)?;
     remove_database(path);
     let restored = match Device::restore(path, key, &mut connection, &access, None).await {
         Ok(restored) => restored,
         Err(e) => {
             remove_database(path);
-            let _ = std::fs::remove_file(&marker);
+            // A database that couldn't be deleted keeps the note, and the next connect tries again.
+            if !path.exists() {
+                let _ = std::fs::remove_file(&marker);
+            }
             return Err(match e {
                 // An unknown box and a wrong key answer alike (spec/05).
                 Error::Server(Status::BadSignature) => {
@@ -525,14 +537,41 @@ struct Actor {
     /// shortcut: kept in memory, so a restart before the user answers forgets them; the computer asks again, slower
     /// each time, and a persisted list is for when that proves too slow.
     identity_requests: Vec<IdentityRequest>,
-    /// Computers the user said no to, and when: their requests that were already on the way aren't shown again.
-    identity_declined: std::collections::HashMap<[u8; 16], Instant>,
+    /// What the user said no to.
+    nos: Nos,
     /// Join requests the application was told about.
     join_told: std::collections::HashSet<(Vec<u8>, [u8; 16])>,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
     last.is_none_or(|at| at.elapsed() >= every)
+}
+
+/// The nos of the user to computers that asked for the identity key.
+#[derive(Default)]
+struct Nos {
+    /// The ones acted on, by computer and the key it asked with. A signed no that comes again (a terminal can keep
+    /// one and play it back) does nothing, and can't take a real request away.
+    seen: std::collections::HashSet<([u8; 16], Vec<u8>)>,
+    /// When the last new no to each computer was heard.
+    at: std::collections::HashMap<[u8; 16], Instant>,
+}
+
+impl Nos {
+    /// A no to the request `public_key` of `device_id`; false if it was heard before.
+    fn hear(&mut self, device_id: [u8; 16], public_key: &[u8]) -> bool {
+        let new = self.seen.insert((device_id, public_key.to_vec()));
+        if new {
+            self.at.insert(device_id, Instant::now());
+        }
+        new
+    }
+
+    /// Whether a request of `device_id` is the one that was already on its way when the no was said, which isn't
+    /// shown. It takes away one request, not a time of silence: the next one is the user changing their mind.
+    fn swallows(&mut self, device_id: &[u8; 16], within: Duration) -> bool {
+        self.at.remove(device_id).is_some_and(|at| at.elapsed() < within)
+    }
 }
 
 /// The wait before asking for the identity key again, after `asks` asks: `every` the first time, then twice the
@@ -770,7 +809,8 @@ impl Actor {
         Ok(())
     }
 
-    /// Asks the groups a restore couldn't come back to, once each, as soon as there is a token for it (spec/04 §4.8).
+    /// Asks the groups a restore couldn't come back to, as soon as there is a token for it and again each time it is
+    /// due, a few times (spec/04 §4.8).
     async fn ask_to_join(&mut self, mailbox: [u8; 16]) -> Result<(), Error> {
         let Some(connection) = self.connection.as_mut() else { return Ok(()) };
         for group in self.device.pending_join_requests()? {
@@ -816,8 +856,11 @@ impl Actor {
         let Some(own) = self.device.self_group()? else { return Ok(()) };
         let answered = self.device.answer_other_devices(&self.directory, connection).await?;
         for declined in answered.identity_declined {
-            self.identity_requests.retain(|r| r.public_key != declined.public_key);
-            self.identity_declined.insert(declined.device_id, Instant::now());
+            if !self.nos.hear(declined.device_id, declined.public_key.as_slice()) {
+                continue;
+            }
+            self.identity_requests
+                .retain(|r| !(r.device_id == declined.device_id && r.public_key == declined.public_key));
             if declined.device_id == self.device.device_id() {
                 self.asking_identity = false;
                 (self.events)(json!({ "type": "identityDeclined" }));
@@ -825,8 +868,8 @@ impl Actor {
         }
         for request in answered.identity_requests {
             // A request sent before its computer read the no.
-            let no = self.identity_declined.get(&request.device_id);
-            if no.is_some_and(|at| at.elapsed() < self.config.poll_every * UPKEEP_EVERY) {
+            // It takes away one request, not a time of silence: the next one is the user changing their mind.
+            if self.nos.swallows(&request.device_id, self.config.poll_every * UPKEEP_EVERY) {
                 continue;
             }
             let known = self.identity_requests.iter().any(|r| r.device_id == request.device_id);
@@ -914,6 +957,11 @@ impl Actor {
                 self.identity_asked = Some(Instant::now());
                 self.identity_asks += 1;
             }
+            // The key came, and what said so was lost on the way (an error in the same read): it is held, and it stops.
+            Ok(Err(Error::Refused(_))) if self.device.identity_key().is_ok_and(|key| key.is_some()) => {
+                self.asking_identity = false;
+                (self.events)(json!({ "type": "identityKeyReceived" }));
+            }
             // No group of the user's computers yet, or no token old enough: at the next tick.
             Ok(Err(Error::Refused(_) | Error::NoToken)) => {}
             Ok(Err(e)) => self.failed(None, e),
@@ -944,7 +992,11 @@ impl Actor {
             request,
             Request::CreateGroup | Request::AddUser { .. } | Request::RemoveUser { .. } | Request::Leave { .. }
         );
-        match tokio::time::timeout(PATIENCE, self.serve(request)).await {
+        let patience = match request {
+            Request::CreateRecoveryKey | Request::ChangeRecoveryKey => LONG_PATIENCE,
+            _ => PATIENCE,
+        };
+        match tokio::time::timeout(patience, self.serve(request)).await {
             Ok(answer) => {
                 if changes_groups && answer.is_ok() {
                     self.dirty = true;
@@ -1114,7 +1166,7 @@ impl Actor {
                     .clone();
                 self.device.decline_identity_key(connection, &request).await?;
                 self.identity_requests.retain(|r| r.device_id != request.device_id);
-                self.identity_declined.insert(request.device_id, Instant::now());
+                self.nos.hear(request.device_id, request.public_key.as_slice());
                 Ok(Value::Null)
             }
             Request::CreateRecoveryKey => {
@@ -1275,6 +1327,26 @@ fn id(text: &str) -> Result<[u8; 16], Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_takes_away_one_request_that_was_on_its_way_and_playing_it_back_takes_none() {
+        let (tablet, minute) = ([1; 16], Duration::from_secs(60));
+        let mut nos = Nos::default();
+        assert!(!nos.swallows(&tablet, minute), "no no was said");
+        assert!(nos.hear(tablet, b"first"));
+        assert!(nos.swallows(&tablet, minute));
+        // The request after the one on its way is the user changing their mind.
+        assert!(!nos.swallows(&tablet, minute));
+        // The same no again, by someone who kept it: nothing happens, and no request is lost.
+        assert!(!nos.hear(tablet, b"first"));
+        assert!(!nos.swallows(&tablet, minute));
+        // A no to another request of the same computer is a new one.
+        assert!(nos.hear(tablet, b"second"));
+        assert!(nos.swallows(&tablet, minute));
+        // A request that comes long after isn't the one that was on its way.
+        assert!(nos.hear(tablet, b"third"));
+        assert!(!nos.swallows(&tablet, Duration::ZERO));
+    }
 
     #[test]
     fn asking_for_the_identity_key_slows_down_to_a_limit() {

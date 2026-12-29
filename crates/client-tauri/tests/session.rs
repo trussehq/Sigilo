@@ -378,6 +378,31 @@ async fn a_database_left_by_a_restore_that_never_finished_is_not_taken_for_a_com
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_wrong_database_key_with_a_recovery_key_doesnt_get_a_real_database_deleted() {
+    let services = services().await;
+    let app = App::new(config(&services.delivery, &services.directory), &services.host, &subject("ana"));
+    let mut ana = app.start().await;
+    let key = ana.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    let device = ana.status["deviceId"].clone();
+    ana.session.take().unwrap().stop().await;
+
+    // The app asks for the database with another key (say, the OS key store was reset) and gives the recovery key:
+    // the database can't be opened, so it looks like a computer to bring back, and it must not be touched.
+    let other_key = Config::new(&services.delivery, &services.directory, |user| Ok([user[0] ^ 1; 32]));
+    let (sender, _events) = mpsc::unbounded_channel::<Value>();
+    let sink = Box::new(move |event| drop(sender.send(event)));
+    let refused =
+        Session::start(Arc::new(other_key), app.dir.path().to_path_buf(), app.token.clone(), Some(key), sink).await;
+    assert!(refused.is_err());
+
+    // With the right key again, it is the same computer, with what it had.
+    let back = app.start().await;
+    assert_eq!(back.status["state"], "ready");
+    assert_eq!(back.status["deviceId"], device);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_restore_whose_link_is_closed_with_a_goodbye_halfway_fails_like_one_that_is_cut() {
     use sigilo_proto::frames::RequestType;
 
@@ -964,6 +989,38 @@ async fn a_request_that_was_on_its_way_when_the_user_said_no_is_not_shown() {
     second.ask(Request::RequestIdentityKey).await;
     ana.silence("identityRequested", Duration::from_millis(500)).await;
     assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_no_takes_away_the_request_that_was_on_its_way_and_not_the_one_after_it() {
+    let limits = sigilo_server::Limits {
+        queue_reads_per_minute: 1_000_000,
+        mailbox_reads_per_minute: 1_000_000,
+        ..sigilo_server::Limits::default()
+    };
+    let services = services_with(limits, None).await;
+    let ana_is = subject("ana");
+    let poll = Duration::from_millis(50);
+    let office = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let home = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let mut ana = office.start().await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    let device = second.status["deviceId"].as_str().unwrap().to_string();
+    second.ask(Request::RequestIdentityKey).await;
+    ana.event("identityRequested").await;
+    ana.ask(Request::DeclineIdentityKey { device_id: device.clone() }).await;
+    second.event("identityDeclined").await;
+
+    // The computer asks twice at once: the first is the one that left before it read the no, and the second is
+    // the user changing their mind, and is shown now and not when the five minutes of a no have gone.
+    second.ask(Request::RequestIdentityKey).await;
+    second.ask(Request::RequestIdentityKey).await;
+    // Sooner than the computer's own retry (1.5 s here) would bring it.
+    let shown = tokio::time::timeout(Duration::from_secs(1), ana.event("identityRequested")).await;
+    assert_eq!(shown.expect("shown at once")["deviceId"], *device);
 }
 
 /// Ana (who made the group, and is the only one who may let anybody in) and Bruno, whose backup keeps the key a

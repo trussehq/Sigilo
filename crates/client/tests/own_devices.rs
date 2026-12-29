@@ -581,6 +581,42 @@ async fn a_trusted_device_says_no_and_only_a_trusted_device_can() {
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_no_to_one_computer_doesnt_take_the_request_of_another_that_has_the_same_key() {
+    use sigilo_proto::mls::{IdentityRequest, SelfMessage, SELF_IDENTITY_REQUEST};
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    let mut laptop = enroll(&services, &mut phone).await;
+    laptop.device.keep_identity_key(&phone.identity).unwrap();
+    let own = terminal.device.self_group().unwrap().unwrap();
+
+    // The terminal asks for itself with the very key the tablet asked with, which it read in the group.
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    let seen = terminal.device.answer_other_devices(&terminal.directory, &mut terminal.connection).await.unwrap();
+    let tablets = seen.identity_requests[0].clone();
+    assert_eq!(tablets.device_id, tablet.device.device_id());
+    let copied = IdentityRequest { device_id: terminal.device.device_id(), public_key: tablets.public_key.clone() };
+    terminal
+        .device
+        .send(&mut terminal.connection, &own, &SelfMessage::encode(SELF_IDENTITY_REQUEST, &copied))
+        .await
+        .unwrap();
+
+    // The user says no to the terminal: the tablet's request, read in the same go, is still there.
+    phone.device.decline_identity_key(&mut phone.connection, &copied).await.unwrap();
+    let answered = laptop.device.answer_other_devices(&laptop.directory, &mut laptop.connection).await.unwrap();
+    assert_eq!(answered.identity_declined.len(), 1);
+    assert_eq!(answered.identity_declined[0].device_id, terminal.device.device_id());
+    let left: Vec<_> = answered.identity_requests.iter().map(|r| r.device_id).collect();
+    assert_eq!(left, vec![tablet.device.device_id()]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_request_for_the_identity_key_waits_in_the_self_group_across_an_epoch_for_a_trusted_device_that_was_off() {
     let services = services().await;
     let mut phone = Person::new(&services, "ana").await;

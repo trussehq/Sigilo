@@ -1,7 +1,7 @@
 # Trying it on Windows
 
 Tried once, on Windows 10 Enterprise LTSC 2021 (21H2, x64) in a virtual machine: it builds, and the self-test
-passed twice in a row (about 25 s each). Not tried: Windows 11, ARM64, a machine that never had the WebView2
+passed twice in a row (about 25 s each), before the steps for the recovery key, the join requests and the lost computer's groups were added: those were run on Linux only. Not tried: Windows 11, ARM64, a machine that never had the WebView2
 runtime, and the system key store (the example keeps the key in a file).
 
 The services stay on a Linux machine (`./services.sh`); Windows only runs the app, which talks to them over the network.

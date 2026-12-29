@@ -2461,7 +2461,9 @@ impl Device {
                     };
                     if let Some(request) = self.take_identity_decline(&declined)? {
                         // A request read in this same pass, before the no.
-                        answered.identity_requests.retain(|r| r.public_key != request.public_key);
+                        answered
+                            .identity_requests
+                            .retain(|r| !(r.device_id == request.device_id && r.public_key == request.public_key));
                         answered.identity_declined.push(request);
                     }
                 }

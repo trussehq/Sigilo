@@ -45,6 +45,12 @@ impl Device {
         knock_key: &[u8; 32],
         revocations: &[Revocation],
     ) -> Result<(), Error> {
+        // Tokens that aren't old enough: the delivery service would refuse the knock, and the KeyPackage it carries
+        // would stay in the database, one for each try. (With no tokens at all, it may be a delivery service that
+        // asks for none.)
+        if self.tokens()? > 0 && self.next_token()?.is_none() {
+            return Err(Error::NoToken);
+        }
         let content =
             [self.key_package(mailbox)?, revocations.to_vec().tls_serialize_detached().map_err(Error::mls)?].concat();
         let sealed = envelope::seal(&self.crypto, Kind::JoinRequest, knock_key, &queue_id, rand::random(), &content)
@@ -112,8 +118,16 @@ impl Device {
     /// The user said no: the request is dropped, and so is any later one from that device (it can't tell a no from
     /// silence, so it would ask again and again).
     pub fn decline_join_request(&self, group: &[u8], device_id: [u8; 16]) -> Result<(), Error> {
-        self.db.execute("DELETE FROM join_requests WHERE group_id = ? AND device_id = ?", params![group, device_id])?;
+        self.drop_join_request(group, device_id)?;
         self.db.execute("INSERT OR IGNORE INTO join_declined VALUES (?, ?)", params![group, device_id])?;
+        Ok(())
+    }
+
+    /// Forgets a request without holding it against the device: one that failed its checks, or was answered, isn't
+    /// the user's no. Anybody who holds the knock key can make a request that fails, so it can't be allowed to
+    /// shut a device out for good.
+    fn drop_join_request(&self, group: &[u8], device_id: [u8; 16]) -> Result<(), Error> {
+        self.db.execute("DELETE FROM join_requests WHERE group_id = ? AND device_id = ?", params![group, device_id])?;
         Ok(())
     }
 
@@ -142,12 +156,12 @@ impl Device {
         let (_, known) = self.verified_contact(directory, user_id).await?;
         let view = self.view(group)?;
         if view.members.iter().any(|(_, c)| c.device_id == device_id) {
-            return self.decline_join_request(group, device_id);
+            return self.drop_join_request(group, device_id);
         }
         if known.iter().any(|r| r.device_id == device_id)
             || !self.vet_join(group, &view.members, &key_package).is_some_and(|c| c.user_id == user_id)
         {
-            self.decline_join_request(group, device_id)?;
+            self.drop_join_request(group, device_id)?;
             return Err(Error::Refused("that request doesn't hold any more"));
         }
         let mut proofs = Vec::new();
@@ -158,7 +172,7 @@ impl Device {
             };
             let proof = RemovalProof::revocation(leaf.u32(), revocation);
             if !proof.verify(credential, &[]) {
-                self.decline_join_request(group, device_id)?;
+                self.drop_join_request(group, device_id)?;
                 return Err(Error::Refused("a revocation in the request doesn't verify"));
             }
             proofs.push((*leaf, proof));
@@ -167,7 +181,7 @@ impl Device {
         self.add_many(connection, group, &[key_package]).await?;
         self.db
             .execute("DELETE FROM emptied_by_revocation WHERE group_id = ? AND user_id = ?", params![group, user_id])?;
-        self.decline_join_request(group, device_id)
+        self.drop_join_request(group, device_id)
     }
 
     /// The three checks of spec/04 §4.8 on the KeyPackage of a request, with what this device knows. Returns the
