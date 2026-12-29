@@ -55,6 +55,10 @@ pub struct Config {
     /// How long a computer waits before it knocks again on a group a restore couldn't bring it back to (less than the
     /// five days of the SDK: for tests). `None`: five days.
     pub knock_every: Option<Duration>,
+    /// How long a computer waits before it looks at a group's GroupInfo slot after another computer rejoined the
+    /// group, and fills it if it is still old (less than the SDK's ten seconds, and up to as many more: for tests).
+    /// `None`: the SDK's.
+    pub group_info_wait: Option<Duration>,
 }
 
 /// From a `user_id` to the 32 bytes that lock that user's database.
@@ -84,6 +88,7 @@ impl Config {
             key: Box::new(key),
             poll_every: POLL,
             knock_every: None,
+            group_info_wait: None,
         }
     }
 }
@@ -408,6 +413,9 @@ async fn sign_in(
     }
     if let Some(every) = config.knock_every {
         device.set_knock_every(every.as_secs());
+    }
+    if let Some(wait) = config.group_info_wait {
+        device.set_group_info_wait(wait.as_secs());
     }
     let issuer = config.issuer.as_ref().map(|i| Issuer::new(&i.url, &token, &i.issuer_name, &i.origin_name));
     let mut told = std::collections::HashSet::new();

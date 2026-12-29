@@ -76,6 +76,12 @@ const IDENTITY_DECLINED_LABEL: &[u8] = b"Sigilo v0 identity declined";
 /// How long a token waits in the wallet before it's spent, so that fetching and spending don't line up in time
 /// (spec/07 §7.5).
 const TOKEN_MIN_AGE: u64 = 3600;
+/// After somebody else's external commit, how many members on average look at the GroupInfo slot later, and put
+/// one there if it is still old (spec/04 §4.6). Each one decides by chance, so that the load doesn't grow with the
+/// group: `GROUP_INFO_BACKUPS` out of `members`, and every member of a group that small.
+const GROUP_INFO_BACKUPS: u32 = 5;
+/// Seconds a member waits before it looks, and up to as many more: the device that joined uploads at once.
+const GROUP_INFO_WAIT: u64 = 10;
 /// Epochs whose outer secret is kept, the current one included (spec/02 §2.7).
 const EPOCHS: u64 = 4;
 
@@ -190,6 +196,8 @@ pub struct Device {
     token_min_age: u64,
     /// Seconds between two knocks on the same group (join.rs).
     knock_every: u64,
+    /// Seconds before a member looks at the GroupInfo slot after somebody else's external commit.
+    group_info_wait: u64,
     /// What was read and not taken yet, for an application that asked with [`Device::keep_received`].
     unread: Option<RefCell<Vec<(GroupId, Received)>>>,
 }
@@ -460,6 +468,7 @@ impl Device {
             user_id,
             token_min_age: TOKEN_MIN_AGE,
             knock_every: join::KNOCK_EVERY,
+            group_info_wait: GROUP_INFO_WAIT,
             unread: None,
         })
     }
@@ -489,6 +498,7 @@ impl Device {
             user_id: array(user_id)?,
             token_min_age: TOKEN_MIN_AGE,
             knock_every: join::KNOCK_EVERY,
+            group_info_wait: GROUP_INFO_WAIT,
             unread: None,
         })
     }
@@ -1109,10 +1119,11 @@ impl Device {
     }
 
     /// Uploads the GroupInfo of the current epoch to the queue's slot if this device's last commit
-    /// made the slot stale (spec/04 §4.6).
+    /// made the slot stale, or if it was picked to look after somebody else's external commit and the slot is
+    /// still old when it does (spec/04 §4.6).
     async fn upload_group_info(&self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
         let row = self.group_row(group)?;
-        if !row.group_info_stale {
+        if !row.group_info_stale && !self.slot_is_old(connection, &row, group).await? {
             return Ok(());
         }
         let provider = self.provider();
@@ -1128,8 +1139,45 @@ impl Device {
                 .map_err(Error::mls)?;
         let request = frames::PutGroupInfo { queue_id: row.queue.queue_id, envelope: VLBytes::new(envelope) };
         connection.request(RequestType::PutGroupInfo, &request, Some(&self.auth(&row))).await?;
-        self.db.execute("UPDATE groups SET group_info_stale = 0 WHERE group_id = ?", [group])?;
+        self.db.execute(
+            "UPDATE groups SET group_info_stale = 0, group_info_check_at = NULL WHERE group_id = ?",
+            [group],
+        )?;
         Ok(())
+    }
+
+    /// Whether the slot holds a GroupInfo of an epoch before this device's. Only when this device was picked to look
+    /// and its wait is over, and only once: what it finds, nothing, junk or an older epoch, is old, and
+    /// what it can't read is left alone.
+    async fn slot_is_old(&self, connection: &mut Connection, row: &GroupRow, group: &[u8]) -> Result<bool, Error> {
+        let due: Option<i64> =
+            self.db.query_row("SELECT group_info_check_at FROM groups WHERE group_id = ?", [group], |r| r.get(0))?;
+        if due.is_none_or(|due| due as u64 > now()) {
+            return Ok(false);
+        }
+        self.db.execute("UPDATE groups SET group_info_check_at = NULL WHERE group_id = ?", [group])?;
+        let request = frames::GetGroupInfo { queue_id: row.queue.queue_id };
+        let envelope = match connection.request(RequestType::GetGroupInfo, &request, Some(&self.auth(row))).await {
+            Ok(envelope) => envelope,
+            Err(Error::Server(Status::NotFound)) => return Ok(true),
+            // Only the current key reads the slot, and only it writes there.
+            Err(Error::Server(Status::BadSignature)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let opened = self.resync_secrets(row).iter().find_map(|secret| {
+            envelope::open(&self.crypto, secret, &row.queue.queue_id, &envelope)
+                .ok()
+                .filter(|(k, _)| *k == Kind::GroupInfo)
+        });
+        let epoch =
+            opened.and_then(|(_, info)| MlsMessageIn::tls_deserialize_exact(info).ok()).and_then(
+                |message| match message.extract() {
+                    MlsMessageBodyIn::GroupInfo(info) => Some(info.group_context().epoch()),
+                    _ => None,
+                },
+            );
+        let mine = self.load(&self.provider(), group)?.epoch();
+        Ok(epoch.is_none_or(|epoch| epoch < mine))
     }
 
     /// Comes back to a group after being away for longer than its queue keeps things: takes the
@@ -1409,9 +1457,18 @@ impl Device {
                     return Ok(Applied::Removed);
                 }
                 // The device that joined uploads the new GroupInfo, and if it dies before it does, nobody else
-                // would: every member that reads the commit puts one there too (spec/04 §4.6).
-                if external {
-                    self.db.execute("UPDATE groups SET group_info_stale = 1 WHERE group_id = ?", [group])?;
+                // would: a few members, by chance, look at the slot later and fill it if it is still old (spec/04
+                // §4.6).
+                //
+                // shortcut: if the device that joined dies and none of the members picked reads the commit, the
+                // slot stays old until the next commit (about one time in 150 with five). Upgrade by taking the
+                // members in turn.
+                if external && rand::random::<u32>() % (mls.members().count() as u32) < GROUP_INFO_BACKUPS {
+                    let due = now() + self.group_info_wait + rand::random::<u64>() % (self.group_info_wait + 1);
+                    self.db.execute(
+                        "UPDATE groups SET group_info_check_at = ? WHERE group_id = ?",
+                        params![due as i64, group],
+                    )?;
                 }
                 self.merged(&mls, &row.queue, rotation)?;
                 Ok(Applied::Commit)
@@ -2729,6 +2786,12 @@ impl Device {
     /// How long this device waits before it knocks again on a group it was left out of. The default is five days.
     pub fn set_knock_every(&mut self, seconds: u64) {
         self.knock_every = seconds;
+    }
+
+    /// How long this device waits before it looks at the GroupInfo slot after somebody else's external commit, and
+    /// puts one there if it is still old. The default is ten seconds, and up to as many more.
+    pub fn set_group_info_wait(&mut self, seconds: u64) {
+        self.group_info_wait = seconds;
     }
 
     /// How many tokens are in the wallet, old enough or not.

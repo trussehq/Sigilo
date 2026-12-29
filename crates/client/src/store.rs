@@ -154,6 +154,9 @@ CREATE TABLE IF NOT EXISTS groups (
     active INTEGER NOT NULL DEFAULT 1,
     -- the GroupInfo slot needs this epoch's GroupInfo (we committed and haven't uploaded it)
     group_info_stale INTEGER NOT NULL DEFAULT 1,
+    -- when this device looks at the slot after somebody else's external commit, and puts a GroupInfo there only if it
+    -- is still old (spec/04 §4.6); NULL: it doesn't
+    group_info_check_at INTEGER,
     -- an external commit of ours that already moved this device on, not yet published (spec/04 §4.6)
     pending_external BLOB,
     -- a commit of ours, staged and not yet seen back in the queue
@@ -193,6 +196,7 @@ pub fn open(path: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
     // `CREATE TABLE IF NOT EXISTS` leaves a table of an older version as it was: the columns added since go here.
     add_column(&db, "join_knocks", "sent_at", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&db, "join_knocks", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(&db, "groups", "group_info_check_at", "INTEGER")?;
     Ok(db)
 }
 

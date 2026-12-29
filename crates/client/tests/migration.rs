@@ -27,3 +27,19 @@ fn a_database_from_before_the_knocks_were_counted_opens_and_its_groups_are_still
     drop(device);
     assert_eq!(Device::open(&path, &key).unwrap().pending_join_requests().unwrap().len(), 1);
 }
+
+#[test]
+fn a_database_from_before_a_member_looked_at_the_group_info_slot_opens_with_the_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, key) = (dir.path().join("device.db"), [7u8; 32]);
+    drop(Device::create(&path, &key, &ed25519_dalek::SigningKey::from_bytes(&rand::random()), [1; 16]).unwrap());
+    let open = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "key", format!("x'{}'", key.map(|b| format!("{b:02x}")).concat())).unwrap();
+        db
+    };
+
+    open().execute_batch("ALTER TABLE groups DROP COLUMN group_info_check_at").unwrap();
+    drop(Device::open(&path, &key).unwrap());
+    open().execute_batch("SELECT group_info_check_at FROM groups").unwrap();
+}

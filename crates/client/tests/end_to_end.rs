@@ -425,6 +425,90 @@ async fn a_device_away_for_longer_than_the_queue_keeps_comes_back_with_an_extern
     assert_eq!(alice.receive(&mut ac, &group).await.unwrap(), [from(pb.user_id, b"sigo aca")]);
 }
 
+async fn slot(pool: &PgPool, queue: &[u8]) -> Option<Vec<u8>> {
+    sqlx::query_scalar("SELECT envelope FROM group_infos WHERE queue_id = $1")
+        .bind(queue)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+/// Bob was away for longer than the queue keeps and has come back with an external commit, and the GroupInfo he
+/// put in the slot is there. Alice, who looks at the slot after `wait` seconds, hasn't read the commit. Returns what the
+/// slot held before he came back.
+async fn bob_came_back(wait: u64) -> (PgPool, Vec<u8>, (Phone, Device), Connection, Vec<u8>, Vec<u8>) {
+    let (url, pool) = server().await;
+    let (mut ac, mut bc) = (Connection::connect(&url).await.unwrap(), Connection::connect(&url).await.unwrap());
+    let ((pa, mut alice), (_pb, mut bob)) = (Phone::new(1), Phone::new(2));
+    alice.set_group_info_wait(wait);
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    alice.send(&mut ac, &group, b"mientras dormias").await.unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    let queue = alice.queue_id(&group).unwrap().to_vec();
+    sqlx::query("UPDATE queue_items SET expires_at = 0 WHERE queue_id = $1").bind(&queue).execute(&pool).await.unwrap();
+    let before = slot(&pool, &queue).await.expect("Alice put one there when Bob joined");
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    assert_ne!(slot(&pool, &queue).await.unwrap(), before, "Bob put the GroupInfo of his epoch there");
+    (pool, queue, (pa, alice), ac, group, before)
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_member_that_reads_an_external_commit_leaves_the_slot_alone_when_the_device_that_joined_filled_it() {
+    let (pool, queue, (_phone, mut alice), mut ac, group, _) = bob_came_back(0).await;
+    let bobs = slot(&pool, &queue).await.unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    assert_eq!(slot(&pool, &queue).await.unwrap(), bobs, "Alice found it as new as hers and didn't write it again");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_member_that_reads_an_external_commit_fills_the_slot_when_the_device_that_joined_didnt() {
+    // What the device that joined may have left in the slot: the GroupInfo of the epoch before, junk, or nothing.
+    for left in ["the epoch before", "junk", "nothing"] {
+        let (pool, queue, (_phone, mut alice), mut ac, group, before) = bob_came_back(0).await;
+        let put = match left {
+            "the epoch before" => Some(before.clone()),
+            "junk" => Some(b"junk".to_vec()),
+            _ => None,
+        };
+        match &put {
+            Some(envelope) => {
+                sqlx::query("UPDATE group_infos SET envelope = $2 WHERE queue_id = $1").bind(&queue).bind(envelope)
+            }
+            None => sqlx::query("DELETE FROM group_infos WHERE queue_id = $1").bind(&queue),
+        }
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        alice.receive(&mut ac, &group).await.unwrap();
+        let now =
+            slot(&pool, &queue).await.unwrap_or_else(|| panic!("with {left} in the slot, Alice put nothing there"));
+        assert_ne!(Some(&now), put.as_ref(), "with {left} in the slot, Alice left it");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_member_that_reads_an_external_commit_waits_before_it_looks_at_the_slot() {
+    let (pool, queue, (_phone, mut alice), mut ac, group, before) = bob_came_back(3600).await;
+    sqlx::query("UPDATE group_infos SET envelope = $2 WHERE queue_id = $1")
+        .bind(&queue)
+        .bind(&before)
+        .execute(&pool)
+        .await
+        .unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    assert_eq!(
+        slot(&pool, &queue).await.unwrap(),
+        before,
+        "Alice's wait isn't over: the device that joined may still be uploading"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_reply_names_the_message_by_the_id_both_sides_compute() {

@@ -68,7 +68,10 @@ impl App {
 }
 
 fn config(delivery: &str, directory: &str) -> Config {
-    Config::new(delivery, directory, |user| Ok([user[0]; 32]))
+    let mut config = Config::new(delivery, directory, |user| Ok([user[0]; 32]));
+    // The members that look after a rejoin don't wait ten seconds here.
+    config.group_info_wait = Some(Duration::ZERO);
+    config
 }
 
 impl Running {
