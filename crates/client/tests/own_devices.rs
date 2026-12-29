@@ -567,6 +567,36 @@ async fn a_terminal_cant_ask_for_the_identity_key_in_the_name_of_another_device(
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_terminal_cant_have_another_device_put_back_in_a_group() {
+    use sigilo_proto::mls::{ReAdd, SelfMessage, SELF_READD};
+    use tls_codec::VLBytes;
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let group = phone.device.create_group(&mut phone.connection).await.unwrap();
+    let tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    let own = terminal.device.self_group().unwrap().unwrap();
+
+    // The terminal asks in the name of the tablet; both have KeyPackages in the directory, so only the sender stops it.
+    terminal.device.receive(&mut terminal.connection, &own).await.unwrap();
+    let forged = ReAdd { group_id: VLBytes::new(group.clone()), device_id: tablet.device.device_id() };
+    terminal.device.send(&mut terminal.connection, &own, &SelfMessage::encode(SELF_READD, &forged)).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert!(answered.readded.is_empty(), "{:?}", answered.readded);
+    assert!(answered.stopped.is_none(), "{:?}", answered.stopped);
+
+    // What each device asks for itself still arrives.
+    terminal.device.ask_to_be_added_again(&mut terminal.connection, &group).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.readded, std::slice::from_ref(&group));
+    assert_eq!(terminal.join().await, group);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_trusted_device_says_no_and_only_a_trusted_device_can() {
     use sigilo_proto::mls::{IdentityDeclined, SelfMessage, SELF_IDENTITY_DECLINED};
     use tls_codec::{Deserialize as _, VLBytes};

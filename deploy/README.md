@@ -55,6 +55,10 @@ cargo run -p sigilo-client --example smoke
   up for it. Keep it that way if you change them, and don't add an access log.
 - **Old files:** the delivery service deletes what expires. As a safety net against an upload that outlives its
   deletion, have the storage expire what is under `attachments/` after more than 30 days (an S3 lifecycle rule).
+- **The storage answers `404` for an object that isn't there** (Garage does). A backup read skips an entry whose
+  upload never finished only on a `404`, and fails on any other answer: a proxy in front of the storage must not
+  change it, and on AWS S3 the key the delivery service signs with needs the permission to list the bucket, or a
+  missing object answers `403`.
 - **Your own Postgres or S3:** point `SIGILO_DATABASE_URL` (add `?sslmode=verify-full` across a network) and the
   `SIGILO_S3_*` variables at them. The directory and the issuer must not share the delivery service's database
   server or credentials.

@@ -2471,6 +2471,11 @@ impl Device {
             match message.kind {
                 SELF_READD => {
                     let Ok(readd) = ReAdd::tls_deserialize_exact(message.body.as_slice()) else { continue };
+                    // A device asks for itself: any device of the self group, a shared terminal too, can write
+                    // anything, and a device put back in a group loses the state it had there.
+                    if readd.device_id != from {
+                        continue;
+                    }
                     match self.re_add(directory, connection, readd.group_id.as_slice(), readd.device_id, own).await {
                         Ok(()) => answered.readded.push(readd.group_id.as_slice().to_vec()),
                         // This device can't read that group either: the one that asks asks again, or another answers.

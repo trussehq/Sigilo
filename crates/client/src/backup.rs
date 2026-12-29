@@ -65,6 +65,25 @@ pub struct BoxItem {
     pub entry: BoxEntry,
 }
 
+/// How long a read of a box waits before it asks again after the delivery service said "rate limited", and how
+/// many times it does: a bit more than the minute the limit counts, the same for all of a box's readers and
+/// writers together (spec/05 §5.9). A box of some hundreds of entries needs one request for each.
+///
+/// shortcut: no progress for the app and no batching, so a box of thousands of entries takes minutes; upgrade with a batch read in the protocol.
+const RATE_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+const RATE_TRIES: u32 = 35;
+
+/// Does `request`, and does it again after `pause` as long as the answer is "rate limited", up to [`RATE_TRIES`].
+async fn paced<T>(pause: std::time::Duration, mut request: impl AsyncFnMut() -> Result<T, Error>) -> Result<T, Error> {
+    for _ in 1..RATE_TRIES {
+        match request().await {
+            Err(Error::Server(Status::RateLimited)) => tokio::time::sleep(pause).await,
+            answer => return answer,
+        }
+    }
+    request().await
+}
+
 /// Every entry of the box that opens and whose signature and credential are right, newest first among those of
 /// one device and one thing.
 async fn list_items(connection: &mut Connection, access: &BoxReadAccess) -> Result<Vec<BoxItem>, Error> {
@@ -74,17 +93,21 @@ async fn list_items(connection: &mut Connection, access: &BoxReadAccess) -> Resu
     let (mut items, mut after_seq) = (Vec::new(), 0);
     loop {
         let list = ListBox { box_id: access.box_id, after_seq, max: PAGE };
-        let answer = connection.request(RequestType::ListBox, &list, Some(&read)).await?;
+        let answer =
+            paced(RATE_PAUSE, async || connection.request(RequestType::ListBox, &list, Some(&read)).await).await?;
         let listings = BoxListings::tls_deserialize_exact(answer).map_err(Error::transport)?.entries;
         let Some(last) = listings.last() else { return Ok(items) };
         after_seq = last.seq;
         for listing in listings {
             let get = BoxEntryRef { box_id: access.box_id, entry_id: listing.entry_id };
-            let answer = match connection.request(RequestType::GetBoxEntry, &get, Some(&read)).await {
-                Ok(answer) => answer,
-                Err(Error::Server(Status::NotFound)) => continue,
-                Err(e) => return Err(e),
-            };
+            let answer =
+                match paced(RATE_PAUSE, async || connection.request(RequestType::GetBoxEntry, &get, Some(&read)).await)
+                    .await
+                {
+                    Ok(answer) => answer,
+                    Err(Error::Server(Status::NotFound)) => continue,
+                    Err(e) => return Err(e),
+                };
             // An entry whose upload never finished isn't there (the storage says 404): the writer deletes it, or it
             // stays unread. Any other failure is an error and not a missing entry: a read that skipped an entry
             // would copy the box without it and then delete the old one.
@@ -951,4 +974,44 @@ async fn delete_entry(
 ) -> Result<(), Error> {
     let request = BoxEntryRef { box_id: access.box_id, entry_id };
     connection.request(RequestType::DeleteBoxEntry, &request, Some(writer)).await.map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_rate_limited_request_is_asked_again_and_any_other_error_is_not() {
+        let mut calls = 0;
+        let answer = paced(Duration::from_millis(1), async || {
+            calls += 1;
+            if calls < 3 {
+                Err(Error::Server(Status::RateLimited))
+            } else {
+                Ok(calls)
+            }
+        })
+        .await;
+        assert_eq!(answer.unwrap(), 3);
+
+        let mut calls = 0;
+        let answer = paced(Duration::from_millis(1), async || {
+            calls += 1;
+            Err::<(), _>(Error::Server(Status::NotFound))
+        })
+        .await;
+        assert!(matches!(answer, Err(Error::Server(Status::NotFound))));
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let answer = paced(Duration::from_millis(1), async || {
+            calls += 1;
+            Err::<(), _>(Error::Server(Status::RateLimited))
+        })
+        .await;
+        assert!(matches!(answer, Err(Error::Server(Status::RateLimited))), "it gives up at some point");
+        assert_eq!(calls, RATE_TRIES);
+    }
 }
