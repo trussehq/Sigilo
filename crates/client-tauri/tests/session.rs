@@ -75,22 +75,32 @@ impl Running {
     #[track_caller]
     fn event<'a>(&'a mut self, kind: &'a str) -> impl std::future::Future<Output = Value> + 'a {
         let caller = std::panic::Location::caller();
-        self.wait_for(kind, caller)
+        async move { self.wait_for(&[kind], caller).await.remove(0) }
     }
 
-    async fn wait_for(&mut self, kind: &str, caller: &std::panic::Location<'_>) -> Value {
+    /// The next event of each of these types, in the order given, whichever order they come in; the others are
+    /// passed over. For events that two independent paths bring, so that neither is promised to come first.
+    #[track_caller]
+    fn events<'a>(&'a mut self, kinds: &'a [&'a str]) -> impl std::future::Future<Output = Vec<Value>> + 'a {
+        let caller = std::panic::Location::caller();
+        self.wait_for(kinds, caller)
+    }
+
+    async fn wait_for(&mut self, kinds: &[&str], caller: &std::panic::Location<'_>) -> Vec<Value> {
         let wait = async {
-            loop {
+            let mut found = vec![None; kinds.len()];
+            while found.iter().any(Option::is_none) {
                 let event = self.events.recv().await.expect("the session is running");
                 assert_ne!(event["type"], "error", "{event}");
-                if event["type"] == kind {
-                    return event;
+                if let Some(at) = kinds.iter().position(|kind| event["type"] == *kind) {
+                    found[at].get_or_insert(event);
                 }
             }
+            found.into_iter().flatten().collect()
         };
         tokio::time::timeout(Duration::from_secs(30), wait)
             .await
-            .unwrap_or_else(|_| panic!("no {kind} event at {caller}"))
+            .unwrap_or_else(|_| panic!("no {} event at {caller}", kinds.join(" and ")))
     }
 
     fn user_id(&self) -> String {
@@ -324,14 +334,16 @@ async fn a_revoked_computer_is_out_of_the_list_and_of_every_group_at_once() {
 
     ana.ask(revoke(&other)).await;
     assert_eq!(ana.ask(Request::Devices).await.as_array().unwrap().len(), 1);
-    // The revoked computer is cut off from the group, and the others see it go without waiting for their upkeep.
-    assert_eq!(second.event("removed").await["group"], *group);
+    // The others see it go without waiting for their upkeep.
     wait_for_members(&bruno, &group, 2).await;
     ana.ask(Request::Send { group: group.clone(), message: text("sin la otra") }).await;
     assert_eq!(bruno.event("messages").await["messages"][0]["text"], "sin la otra");
 
-    // The revoked computer is told so, and signing in again is refused with a code of its own.
-    second.event("revoked").await;
+    // The revoked computer is cut off from the group and told it was revoked, from two sides at once: the commit
+    // and the directory. Either may come first.
+    let heard = second.events(&["removed", "revoked"]).await;
+    assert_eq!(heard[0]["group"], *group);
+    // Signing in again is refused with a code of its own.
     second.session.take().unwrap().stop().await;
     assert_eq!(home.try_start(None).await.err().expect("revoked").code, "revoked");
 }

@@ -132,6 +132,8 @@ async fn an_upload_that_arrives_after_its_entry_was_deleted_doesnt_stay() {
 
     // The writer gets its upload URL, takes the entry back, which frees its room, and only then uploads.
     let put = PutBoxEntry { box_id, entry_id, size: 1024 };
+    let digest = sigilo_proto::token::sha256(&[&box_id[..], &entry_id[..]].concat());
+    let object = format!("boxes/{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
     let answer = connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await.unwrap();
     let url = String::from_utf8(BoxUrl::tls_deserialize_exact_bytes(&answer).unwrap().url.as_slice().to_vec()).unwrap();
     let delete = BoxEntryRef { box_id, entry_id };
@@ -142,8 +144,51 @@ async fn an_upload_that_arrives_after_its_entry_was_deleted_doesnt_stay() {
     let taken = connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await;
     assert!(matches!(taken, Err(Error::Server(Status::IdTaken))), "{taken:?}");
 
-    // Two days later, for every dead entry there is: other tests leave theirs behind.
-    sqlx::query("UPDATE dead_objects SET delete_after = 0 WHERE object LIKE 'boxes/%'").execute(&pool).await.unwrap();
+    // Two days later. The ID is free once the object is forgotten, which comes after it is deleted.
+    day_of_last_deletion_comes(&pool, &object).await;
+    until("the late upload is deleted", async || {
+        services.store.count("boxes/") == 0 && !listed_as_dead(&pool, &object).await
+    })
+    .await;
+    connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn an_id_stays_taken_until_the_dead_object_is_forgotten() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let services = services_with(Limits::default(), Some(Duration::from_millis(100))).await;
+    let pool = pool().await;
+    let mut connection = Connection::connect(&services.delivery).await.unwrap();
+    let (box_id, entry_id) = (rand::random::<[u8; 16]>(), rand::random::<[u8; 16]>());
+    let (read, writer) = (SigningKey::from_bytes(&rand::random()), SigningKey::from_bytes(&rand::random()));
+    let public = |key: &SigningKey| VLBytes::new(key.verifying_key().to_bytes().to_vec());
+    let create = CreateBox { token: VLBytes::new(Vec::new()), box_id, read_public_key: public(&read) };
+    connection.request(RequestType::CreateBox, &create, None).await.unwrap();
+    let add = BoxWriter { box_id, writer: public(&writer) };
+    connection.request(RequestType::AddBoxWriter, &add, Some(&read)).await.unwrap();
+    let put = PutBoxEntry { box_id, entry_id, size: 1024 };
+    let answer = connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await.unwrap();
+    let url = String::from_utf8(BoxUrl::tls_deserialize_exact_bytes(&answer).unwrap().url.as_slice().to_vec()).unwrap();
+    let delete = BoxEntryRef { box_id, entry_id };
+    connection.request(RequestType::DeleteBoxEntry, &delete, Some(&writer)).await.unwrap();
+    upload(&url, &[7; 1024]).await;
+    let digest = sigilo_proto::token::sha256(&[&box_id[..], &entry_id[..]].concat());
+    let object = format!("boxes/{}", digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+
+    // A lock on the row stops the sweeper from forgetting it, after it has deleted the object: the order spec/05
+    // §5.8 asks for, because forgetting first would let a new put's content be deleted with the old object.
+    let mut hold = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM dead_objects WHERE object = $1 FOR KEY SHARE")
+        .bind(&object)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    day_of_last_deletion_comes(&pool, &object).await;
     until("the late upload is deleted", async || services.store.count("boxes/") == 0).await;
+    let taken = connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await;
+    assert!(matches!(taken, Err(Error::Server(Status::IdTaken))), "{taken:?}");
+    hold.commit().await.unwrap();
+    until("the entry is forgotten", async || !listed_as_dead(&pool, &object).await).await;
     connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await.unwrap();
 }

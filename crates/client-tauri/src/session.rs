@@ -634,9 +634,7 @@ impl Actor {
         if self.revoked {
             return Ok(());
         }
-        if slow && self.device.is_revoked(&self.directory).await.unwrap_or(false) {
-            self.revoked = true;
-            self.emit(json!({ "type": "revoked" }));
+        if slow && self.noticed_revocation().await {
             return Ok(());
         }
         // Tokens first: a mailbox and a group each cost one (spec/07).
@@ -658,6 +656,10 @@ impl Actor {
         let mailbox = self.device.mailboxes()?[0];
         if slow {
             if let Err(e) = self.hand_out_keys(mailbox).await {
+                // The directory refuses a revoked computer's KeyPackages before this one has looked: not an error.
+                if self.noticed_revocation().await {
+                    return Ok(());
+                }
                 self.failed(None, e);
             }
         }
@@ -689,6 +691,15 @@ impl Actor {
             self.upkeep_done = Some(Instant::now());
         }
         Ok(())
+    }
+
+    /// Whether the user revoked this device, told to the application once (spec/01 §1.6).
+    async fn noticed_revocation(&mut self) -> bool {
+        if !self.revoked && self.device.is_revoked(&self.directory).await.unwrap_or(false) {
+            self.revoked = true;
+            self.emit(json!({ "type": "revoked" }));
+        }
+        self.revoked
     }
 
     /// Keeps KeyPackages in the directory, for others to add this device with.
@@ -846,8 +857,10 @@ impl Actor {
             if !self.device.is_active(&group)? {
                 continue;
             }
-            if let Err(e) = self.device.remove_revoked_devices(&self.directory, connection, &group).await {
-                self.failed(Some(&group), e);
+            match self.device.remove_revoked_devices(&self.directory, connection, &group).await {
+                // Another member's commit got there first: the next upkeep sees what is left to do.
+                Ok(_) | Err(Error::Refused(_)) => {}
+                Err(e) => self.failed(Some(&group), e),
             }
         }
         Ok(())
