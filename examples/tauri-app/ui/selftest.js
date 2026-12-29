@@ -135,6 +135,8 @@ async function ana(config) {
       await refusedByTauri(sigilo("change_recovery_key"));
       await refusedByTauri(sigilo("use_recovery_key", { key: "00".repeat(32) }));
     });
+    await step("c7 accept_join_request is refused to the ordinary window", () =>
+      refusedByTauri(sigilo("accept_join_request", { group: "00", deviceId: "00".repeat(16) })));
     await step("g2 the webview has no way to read the key or change the services", async () => {
       for (const command of ["get_key", "get_config", "set_config", "set_delivery_url"]) {
         try {
@@ -300,6 +302,49 @@ async function bruno(config) {
     await sigilo("send", { group, message: { text: "para la ventana nueva" } });
   });
   await waitKey("ana-finished", 120000);
+  // From here to k4 this window is a second user, Carla: she makes a group of her own, so she is its only admin and
+  // the only one who may let a computer in. While she is signed in Bruno's session is closed, so nothing writes to
+  // his backup and the group's new key can't reach it.
+  // shortcut: the trusted window plays Carla; a fifth process only if two windows of two users must be on at once.
+  await identityAnswer; // its requests live in the session that is about to be replaced
+  const carla = config.name.replace(/^bruno-/, "carla-");
+  let group2, brunoId;
+  await step("k1 another user makes a group with Bruno's computers in it, and Bruno's backup takes it", async () => {
+    assert((await connect(carla)).state === "ready", "Carla is ready");
+    brunoId = await sigilo("lookup", { subject: config.name });
+    group2 = await sigilo("create_group");
+    await sigilo("add_user", { group: group2, userId: brunoId });
+    await put("group2", group2);
+    assert((await connect(config.name)).state === "ready", "Bruno is ready"); // joins and writes the backup
+    await take((e) => e.type === "joined" && e.group === group2, 30000, "joined");
+    assert((await sigilo("groups")).some((g) => g.id === group2 && g.active), "Bruno is in the group");
+    // shortcut: nothing says the backup was written; two upkeeps pass (a failed write is tried again), and when
+    // there is an event for it, use it.
+    await sleep(5000);
+  });
+  await step("k2 Carla takes Ana out: the group moves on to a new key and Bruno's backup keeps the old one", async () => {
+    assert((await connect(carla)).state === "ready", "Carla is ready"); // closes Bruno's session
+    await sigilo("add_user", { group: group2, userId: anaId });
+    await sigilo("remove_user", { group: group2, userId: anaId });
+    await put("group2-moved");
+  });
+  await step("k3 the computer that came back asks on its own: this window is told once and lets it in", async () => {
+    const device = await waitKey("bruno3-device", 300000);
+    const asked = await take((e) => e.type === "joinRequested" && e.group === group2, 180000, "joinRequested");
+    assert(asked.userId === brunoId && asked.deviceId === device && asked.replaces.length === 0, "who asks: " + show(asked));
+    await sleep(5000);
+    const told = inbox.events.filter((e) => e.type === "joinRequested" && e.group === group2).length;
+    assert(told === 1, "told " + told + " times");
+    assert((await refusedByPlugin(sigilo("accept_join_request", { group: group2, deviceId: "09".repeat(16) }))) === "refused", "an unknown request is refused");
+    await sigilo("accept_join_request", { group: group2, deviceId: device });
+    assert((await refusedByPlugin(sigilo("accept_join_request", { group: group2, deviceId: device }))) === "refused", "answered: it is gone");
+    await sigilo("send", { group: group2, message: { text: "bienvenido" } });
+    await takeMessage((m) => m.text === "gracias", 120000, "the answer of the new computer");
+  });
+  await step("k4 Bruno's window is back and catches up through the key it missed", async () => {
+    assert((await connect(config.name)).state === "ready", "Bruno is ready");
+    await takeMessage((m) => m.text === "gracias", 120000, "what was said in the group while Bruno's window was closed");
+  });
   await step("h3 what the computer that came back from the backup says arrives", async () => {
     await takeMessage((m) => m.text === "de vuelta", 120000, "the message of the restored computer");
     await waitKey("bruno3-done");
@@ -366,15 +411,24 @@ async function bruno2(config) {
 async function bruno3(config) {
   await waitKey("ana-finished", 600000);
   const recoveryKey = await waitKey("recovery-key");
+  const group2 = await waitKey("group2");
+  await waitKey("group2-moved", 600000); // the group's key has moved on since the backup was last written
   await step("h2 a new computer comes back from the backup with the recovery key", async () => {
     const status = await connect(config.name, recoveryKey);
     assert(status.state === "ready", "ready: " + show(status));
-    assert(status.restored && status.restored.groups === 1 && status.restored.skipped === 0, "restored: " + show(status));
+    assert(status.restored && status.restored.groups === 1 && status.restored.skipped === 1, "restored: " + show(status));
     const group = await get("group");
     const groups = await sigilo("groups");
     assert(groups.some((g) => g.id === group && g.active), "the group is back: " + show(groups));
+    assert(!groups.some((g) => g.id === group2), "the group the backup can't bring back isn't there yet: " + show(groups));
     await sigilo("send", { group, message: { text: "de vuelta" } });
-    await put("bruno3-done");
+    await put("bruno3-device", status.deviceId);
     return show(status.restored);
+  });
+  await step("k5 the computer asks for the group it was left out of on its own, is let in, and what is said there arrives", async () => {
+    await take((e) => e.type === "joined" && e.group === group2, 180000, "joined");
+    await takeMessage((m) => m.text === "bienvenido", 60000, "the welcome");
+    await sigilo("send", { group: group2, message: { text: "gracias" } });
+    await put("bruno3-done"); // h3 of the trusted window waits for it
   });
 }

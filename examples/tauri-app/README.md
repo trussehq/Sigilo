@@ -30,11 +30,12 @@ Each role reports `PASS`/`FAIL` per step; any `FAIL` fails the run.
 | --- | --- |
 | a | `connect` gives `ready`, and the channel hears `online` |
 | b | lookup, a group, a user added, messages as events, reply, reaction, edit and delete (applied only if from the sender) |
-| c | `sigilo:default` is enough to chat; `approve_device` and `trust_new_identity` are refused by Tauri to the `main` window and allowed in `trusted` |
+| c | `sigilo:default` is enough to chat; `approve_device`, `trust_new_identity` and `accept_join_request` are refused by Tauri to the `main` window and allowed in `trusted` |
 | d | a second computer: `needsApproval`, approved by the first, then it gets the group and what is said after |
 | e | the connection drops: `offline`, a send is refused with a code, `online` again and nothing is lost |
 | f | a restart of the application keeps the history; a reload of the window needs `connect` again, and a message arrives once |
-| h | the `trusted` window makes the recovery key (once; the `main` window is refused); a new computer comes back with it alone, into the same group, and what it says arrives |
+| h | the `trusted` window makes the recovery key (once; the `main` window is refused); a new computer comes back with it alone, into the same group, and what it says arrives; a group whose key moved on since the backup is left out as `skipped` |
+| k | a group the backup can't bring back: the computer asks to be let in on its own, the `trusted` window (signed in as another user, the group's only admin, for a while) is told once and lets it in, what is said there arrives both ways, and on the window that was away |
 | i | the `trusted` window lists the user's computers and revokes one (`main` is refused), and the list shrinks |
 | j | the `trusted` window changes the recovery key (`main` is refused): a new key, the old backup gone, the old key opens nothing |
 | g | extra arguments to `connect` can't redirect it, and there is no command that reads the key or the services |
