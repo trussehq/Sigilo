@@ -38,8 +38,13 @@ struct Running {
 }
 
 impl App {
-    fn new(mut config: Config, host: &Host, subject: &str) -> Self {
-        config.poll_every = Duration::from_millis(200);
+    fn new(config: Config, host: &Host, subject: &str) -> Self {
+        Self::with_poll(config, host, subject, Duration::from_millis(200))
+    }
+
+    /// Looks for news every `poll_every`: what the plugin does every few of them (asking again, upkeep) follows.
+    fn with_poll(mut config: Config, host: &Host, subject: &str, poll_every: Duration) -> Self {
+        config.poll_every = poll_every;
         Self { config: Arc::new(config), dir: tempfile::tempdir().unwrap(), token: host.token(subject, false) }
     }
 
@@ -104,6 +109,18 @@ impl Running {
         tokio::time::timeout(Duration::from_secs(30), wait)
             .await
             .unwrap_or_else(|_| panic!("no {} event at {caller}", kinds.join(" and ")))
+    }
+
+    /// No event of this type for `how_long`; the others are passed over.
+    async fn silence(&mut self, kind: &str, how_long: Duration) {
+        let listen = async {
+            loop {
+                let event = self.events.recv().await.expect("the session is running");
+                assert_ne!(event["type"], "error", "{event}");
+                assert_ne!(event["type"], kind, "{event}");
+            }
+        };
+        assert!(tokio::time::timeout(how_long, listen).await.is_err());
     }
 
     fn user_id(&self) -> String {
@@ -556,6 +573,135 @@ async fn an_approved_computer_gets_the_identity_key_when_the_user_says_it_is_a_p
     // Now it is a trusted computer: it can do what only one that holds the identity key can.
     assert_eq!(second.ask(Request::RevokeDevice { device_id: lost }).await, Value::Null);
     assert_eq!(second.refused(Request::RequestIdentityKey).await, "refused");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_for_the_identity_key_waits_in_the_group_for_a_trusted_computer_that_is_off() {
+    let services = services().await;
+    let ana_is = subject("ana");
+    let office = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let mut ana = office.start().await;
+    // An ordinary group first: the approved computer is let into it only once it is in the self group.
+    ana.ask(Request::CreateGroup).await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    let device = second.status["deviceId"].as_str().unwrap().to_string();
+    second.event("joined").await;
+    // The only trusted computer goes off; then the other one asks once, and goes off too: no retry can come.
+    ana.session.take().unwrap().stop().await;
+    second.ask(Request::RequestIdentityKey).await;
+    second.session.take().unwrap().stop().await;
+
+    // The trusted computer is back: it hears the request that waited, and answers it.
+    let mut ana = office.start().await;
+    assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
+    ana.ask(Request::SendIdentityKey { device_id: device.clone() }).await;
+    // The answer waits too: the asking computer opens it with the key it kept, without asking again.
+    let mut second = home.start().await;
+    second.event("identityKeyReceived").await;
+    assert_eq!(second.refused(Request::RequestIdentityKey).await, "refused");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_computer_the_user_said_no_to_stops_asking_and_is_not_shown_again_until_it_asks_anew() {
+    // Reading every 50 ms is more than the delivery service lets one queue do in a minute.
+    let limits = sigilo_server::Limits {
+        queue_reads_per_minute: 1_000_000,
+        mailbox_reads_per_minute: 1_000_000,
+        ..sigilo_server::Limits::default()
+    };
+    let services = services_with(limits, None).await;
+    let ana_is = subject("ana");
+    // Asking again takes 1.5 s here, and then 3, 6...
+    let poll = Duration::from_millis(50);
+    let office = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let home = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let mut ana = office.start().await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    let device = second.status["deviceId"].as_str().unwrap().to_string();
+    second.ask(Request::RequestIdentityKey).await;
+    assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
+
+    // Ana says no: the computer is told, and the request is gone from her side.
+    ana.ask(Request::DeclineIdentityKey { device_id: device.clone() }).await;
+    second.event("identityDeclined").await;
+    assert_eq!(ana.refused(Request::DeclineIdentityKey { device_id: device.clone() }).await, "refused");
+    assert_eq!(ana.refused(Request::SendIdentityKey { device_id: device.clone() }).await, "refused");
+    // It doesn't ask again: it would have, three times, in this time.
+    ana.silence("identityRequested", Duration::from_secs(8)).await;
+
+    // The user changes their mind: the computer asks anew, and that is a new question.
+    second.ask(Request::RequestIdentityKey).await;
+    assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
+    ana.ask(Request::SendIdentityKey { device_id: device }).await;
+    second.event("identityKeyReceived").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_no_from_one_trusted_computer_takes_the_request_off_the_others() {
+    let services = services().await;
+    let ana_is = subject("ana");
+    let poll = Duration::from_millis(50);
+    let new_app = || App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let (office, laptop, home) = (new_app(), new_app(), new_app());
+    let mut ana = office.start().await;
+    let request = laptop.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = laptop.start().await;
+    second.ask(Request::RequestIdentityKey).await;
+    ana.event("identityRequested").await;
+    ana.ask(Request::SendIdentityKey { device_id: second.status["deviceId"].as_str().unwrap().to_string() }).await;
+    second.event("identityKeyReceived").await;
+
+    // A third computer asks, both trusted ones are asked, and when Ana says no the other one doesn't keep it.
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut third = home.start().await;
+    let device = third.status["deviceId"].as_str().unwrap().to_string();
+    third.ask(Request::RequestIdentityKey).await;
+    ana.event("identityRequested").await;
+    second.event("identityRequested").await;
+    ana.ask(Request::DeclineIdentityKey { device_id: device.clone() }).await;
+    third.event("identityDeclined").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(second.refused(Request::SendIdentityKey { device_id: device }).await, "refused");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_that_was_on_its_way_when_the_user_said_no_is_not_shown() {
+    let limits = sigilo_server::Limits {
+        queue_reads_per_minute: 1_000_000,
+        mailbox_reads_per_minute: 1_000_000,
+        ..sigilo_server::Limits::default()
+    };
+    let services = services_with(limits, None).await;
+    let ana_is = subject("ana");
+    let poll = Duration::from_millis(50);
+    let office = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let home = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let mut ana = office.start().await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    let device = second.status["deviceId"].as_str().unwrap().to_string();
+    second.ask(Request::RequestIdentityKey).await;
+    ana.event("identityRequested").await;
+    ana.ask(Request::DeclineIdentityKey { device_id: device.clone() }).await;
+    second.event("identityDeclined").await;
+
+    // It asks anew at once, as a retry that left before it read the no would: Ana isn't asked again for a while,
+    // and is when the computer asks again after that.
+    second.ask(Request::RequestIdentityKey).await;
+    ana.silence("identityRequested", Duration::from_millis(500)).await;
+    assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
 }
 
 /// Ana (who made the group, and is the only one who may let anybody in) and Bruno, whose backup keeps the key a

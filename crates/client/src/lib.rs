@@ -63,15 +63,16 @@ use sigilo_proto::{
     envelope::{self, Kind},
     frames::{self, RequestType},
     mls::{
-        self, BoxKeyFor, BoxKeyRequest, BoxWriteFor, BoxWriterRequest, CommitData, IdentityKeyFor, ReAdd, RemovalProof,
-        SelfMessage, SELF_BOX_KEY, SELF_BOX_REQUEST, SELF_BOX_WRITER, SELF_BOX_WRITER_REQUEST, SELF_IDENTITY_KEY,
-        SELF_IDENTITY_REQUEST, SELF_READD,
+        self, BoxKeyFor, BoxKeyRequest, BoxWriteFor, BoxWriterRequest, CommitData, IdentityDeclined, IdentityKeyFor,
+        ReAdd, RemovalProof, SelfMessage, SELF_BOX_KEY, SELF_BOX_REQUEST, SELF_BOX_WRITER, SELF_BOX_WRITER_REQUEST,
+        SELF_IDENTITY_DECLINED, SELF_IDENTITY_KEY, SELF_IDENTITY_REQUEST, SELF_READD,
     },
 };
 use store::Provider;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
 const DAY: u64 = 86_400;
+const IDENTITY_DECLINED_LABEL: &[u8] = b"Sigilo v0 identity declined";
 /// How long a token waits in the wallet before it's spent, so that fetching and spending don't line up in time
 /// (spec/07 §7.5).
 const TOKEN_MIN_AGE: u64 = 3600;
@@ -1261,6 +1262,13 @@ impl Device {
             Err(Failure::Fatal(e)) => return Err(e),
         };
         self.db.execute("UPDATE groups SET cursor = ? WHERE group_id = ?", params![item.seq as i64, group])?;
+        if let Applied::Message(message) = &applied {
+            // Whichever operation reads the self group first, `answer_other_devices` finds what it said.
+            self.db.execute(
+                "INSERT INTO self_inbox (device_id, content) SELECT ?, ? WHERE ? IN (SELECT group_id FROM self_group)",
+                params![&message.device_id[..], message.content, group],
+            )?;
+        }
         tx.commit()?;
         if let (Some(unread), Applied::Message(message)) = (&self.unread, &applied) {
             unread.borrow_mut().push((group.to_vec(), message.clone()));
@@ -1788,6 +1796,9 @@ impl From<rusqlite::Error> for Failure {
     }
 }
 
+/// A message of the self group that this device hasn't answered: the sender's device and what it said.
+type SelfMail = ([u8; 16], Vec<u8>);
+
 /// What [`Device::answer_other_devices`] did and what it leaves to the application.
 #[derive(Debug, Default)]
 pub struct Answered {
@@ -1798,6 +1809,9 @@ pub struct Answered {
     pub identity_requests: Vec<IdentityRequest>,
     /// This device got the identity key it asked for.
     pub identity_key_received: bool,
+    /// Requests for the identity key that a trusted device of the user said no to (spec/01 §1.5). One of this
+    /// device's own, when it held that key: it stops asking. Of another device's, the application drops the prompt.
+    pub identity_declined: Vec<IdentityRequest>,
     /// How many devices of the user it sent the backup's new access to, because they asked (09 §9.6).
     pub box_keys_sent: usize,
     /// This device got the new access to the backup it asked for, and writes to that box now.
@@ -2415,8 +2429,10 @@ impl Device {
     ) -> Result<Answered, Error> {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
         let mut answered = Answered::default();
-        for received in self.receive(connection, &own).await? {
-            let Some(message) = SelfMessage::tls_deserialize_exact(&received.content).ok() else { continue };
+        self.receive(connection, &own).await?;
+        // One at a time, each out of the inbox before it is answered: one that fails isn't tried again forever.
+        while let Some((from, content)) = self.next_self_message()? {
+            let Some(message) = SelfMessage::tls_deserialize_exact(&content).ok() else { continue };
             match message.kind {
                 SELF_READD => {
                     let Ok(readd) = ReAdd::tls_deserialize_exact(message.body.as_slice()) else { continue };
@@ -2430,8 +2446,18 @@ impl Device {
                     let Ok(request) = IdentityRequest::tls_deserialize_exact(message.body.as_slice()) else { continue };
                     // A device asks for itself: the group says who sent this, `device_id` is only what the sender
                     // says, and every device of the self group, a shared terminal too, can write anything.
-                    if request.device_id != self.device_id() && request.device_id == received.device_id {
+                    if request.device_id != self.device_id() && request.device_id == from {
                         answered.identity_requests.push(request);
+                    }
+                }
+                SELF_IDENTITY_DECLINED => {
+                    let Ok(declined) = IdentityDeclined::tls_deserialize_exact(message.body.as_slice()) else {
+                        continue;
+                    };
+                    if let Some(request) = self.take_identity_decline(&declined)? {
+                        // A request read in this same pass, before the no.
+                        answered.identity_requests.retain(|r| r.public_key != request.public_key);
+                        answered.identity_declined.push(request);
                     }
                 }
                 SELF_IDENTITY_KEY => {
@@ -2454,7 +2480,7 @@ impl Device {
                         continue;
                     };
                     answered.box_writers_added +=
-                        usize::from(self.answer_box_writer(connection, &own, received.device_id, &request).await?);
+                        usize::from(self.answer_box_writer(connection, &own, from, &request).await?);
                 }
                 SELF_BOX_WRITER => {
                     let Ok(answer) = BoxWriteFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
@@ -2466,6 +2492,19 @@ impl Device {
             }
         }
         Ok(answered)
+    }
+
+    /// The oldest thing the self group said that this device hasn't looked at, and forgets it.
+    fn next_self_message(&self) -> Result<Option<SelfMail>, Error> {
+        let found: Option<(i64, Vec<u8>, Vec<u8>)> = self
+            .db
+            .query_row("SELECT id, device_id, content FROM self_inbox ORDER BY id LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((id, from, content)) = found else { return Ok(None) };
+        self.db.execute("DELETE FROM self_inbox WHERE id = ?", [id])?;
+        Ok(Some((array(from)?, content)))
     }
 
     /// This device wants the user's identity key, because the user said it's a personal device and not a shared
@@ -2487,6 +2526,50 @@ impl Device {
         )?;
         let request = IdentityRequest { device_id: self.device_id(), public_key: VLBytes::new(pair.public) };
         self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_REQUEST, &request)).await.map(drop)
+    }
+
+    /// The user said no to the device that made `request`: tells it, and the user's other trusted devices, through
+    /// the self group. Only a device that holds the identity key can (spec/01 §1.5).
+    pub async fn decline_identity_key(
+        &mut self,
+        connection: &mut Connection,
+        request: &IdentityRequest,
+    ) -> Result<(), Error> {
+        use ed25519_dalek::Signer as _;
+        let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
+        let identity = self.identity_key()?.ok_or(Error::Refused("this device doesn't hold the identity key"))?;
+        let text = self.box_key_text(IDENTITY_DECLINED_LABEL, &request.device_id, &[request.public_key.as_slice()]);
+        let body = IdentityDeclined {
+            device_id: request.device_id,
+            public_key: request.public_key.clone(),
+            signature: VLBytes::new(identity.sign(&text).to_bytes().to_vec()),
+        };
+        self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_DECLINED, &body)).await.map(drop)
+    }
+
+    /// Checks a no that came through the self group. A no for another device's request is returned as it is. A no
+    /// for this device's own is returned only if this device still holds the key it names, and then it forgets
+    /// every key it asked with: it is not asking any more, and the same no, played again, finds nothing.
+    fn take_identity_decline(&self, declined: &IdentityDeclined) -> Result<Option<IdentityRequest>, Error> {
+        use ed25519_dalek::Verifier as _;
+        let text = self.box_key_text(IDENTITY_DECLINED_LABEL, &declined.device_id, &[declined.public_key.as_slice()]);
+        let signed = ed25519_dalek::Signature::from_slice(declined.signature.as_slice())
+            .is_ok_and(|s| self.pinned_identity().is_ok_and(|key| key.verify(&text, &s).is_ok()));
+        if !signed {
+            return Ok(None);
+        }
+        if declined.device_id == self.device_id() {
+            let held: i64 = self.db.query_row(
+                "SELECT COUNT(*) FROM identity_requests WHERE public_key = ?",
+                [declined.public_key.as_slice()],
+                |r| r.get(0),
+            )?;
+            if held == 0 {
+                return Ok(None);
+            }
+            self.db.execute("DELETE FROM identity_requests", [])?;
+        }
+        Ok(Some(IdentityRequest { device_id: declined.device_id, public_key: declined.public_key.clone() }))
     }
 
     /// Gives the identity key to the device that made `request`, sealed to the key in it, so that no other

@@ -74,6 +74,12 @@ CREATE TABLE IF NOT EXISTS enrollment (
 );
 -- the identity key, on a trusted device only (spec/01 §1.5)
 CREATE TABLE IF NOT EXISTS identity_key (only_row INTEGER PRIMARY KEY CHECK (only_row = 1), key BLOB NOT NULL);
+-- what the self group said to this device and it hasn't answered yet (spec/01 §1.5): any operation that reads the
+-- group puts it here, in the same transaction that moves the cursor, so that none is lost to an operation that
+-- didn't look at it
+CREATE TABLE IF NOT EXISTS self_inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, device_id BLOB NOT NULL, content BLOB NOT NULL
+);
 -- the keys this device asked for the identity key with, until the answer comes
 CREATE TABLE IF NOT EXISTS identity_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
 -- the keys this device asked for the new backup access with, until the answer comes (spec/09 §9.6)

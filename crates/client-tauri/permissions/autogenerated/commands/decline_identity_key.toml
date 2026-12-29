@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-decline-identity-key"
+description = "Enables the decline_identity_key command without any pre-configured scope."
+commands.allow = ["decline_identity_key"]
+
+[[permission]]
+identifier = "deny-decline-identity-key"
+description = "Denies the decline_identity_key command without any pre-configured scope."
+commands.deny = ["decline_identity_key"]

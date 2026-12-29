@@ -21,6 +21,7 @@ screen that asks the user first.
 - `allow-history`
 - `allow-devices`
 - `allow-request-identity-key`
+- `allow-decline-identity-key`
 - `allow-decline-join-request`
 - `allow-send`
 
@@ -211,6 +212,32 @@ Enables the create_recovery_key command without any pre-configured scope.
 <td>
 
 Denies the create_recovery_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-decline-identity-key`
+
+</td>
+<td>
+
+Enables the decline_identity_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-decline-identity-key`
+
+</td>
+<td>
+
+Denies the decline_identity_key command without any pre-configured scope.
 
 </td>
 </tr>

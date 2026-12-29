@@ -20,6 +20,7 @@ permissions = [
     "allow-history",
     "allow-devices",
     "allow-request-identity-key",
+    "allow-decline-identity-key",
     "allow-decline-join-request",
     "allow-send",
 ]

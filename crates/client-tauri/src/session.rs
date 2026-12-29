@@ -28,6 +28,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 /// The upkeep that costs a directory request per user or per group, counted in polls: 30 seconds and 5 minutes.
 const OWN_DEVICES_EVERY: u32 = 3;
 const UPKEEP_EVERY: u32 = 30;
+/// The most a computer waits to ask again for the identity key, in upkeeps: six hours at the defaults.
+const IDENTITY_WAIT_MAX: u32 = 72;
 /// KeyPackages live 82 days and have to have 31 left to be used (spec/04 §4.5).
 const PACKAGES_EVERY: Duration = Duration::from_secs(7 * 86_400);
 
@@ -195,6 +197,11 @@ pub enum Request {
     RequestIdentityKey,
     /// The user said that the computer that asked is a personal one: gives it the identity key.
     SendIdentityKey {
+        device_id: String,
+    },
+    /// The user said no: the computer that asked is told, stops asking, and the user's other computers stop
+    /// showing the request.
+    DeclineIdentityKey {
         device_id: String,
     },
     /// The user said yes to a computer that asked to be added to a group (`joinRequested`).
@@ -413,7 +420,9 @@ async fn sign_in(
         revoked: false,
         asking_identity: false,
         identity_asked: None,
+        identity_asks: 0,
         identity_requests: Vec::new(),
+        identity_declined: Default::default(),
         join_told: Default::default(),
     }))
 }
@@ -492,14 +501,26 @@ struct Actor {
     /// This computer asked for the identity key and hasn't got it, and when it last asked.
     asking_identity: bool,
     identity_asked: Option<Instant>,
+    /// How many times it asked since the app did: each wait is twice the one before, up to [`IDENTITY_WAIT_MAX`].
+    identity_asks: u32,
     /// Computers of the user that ask for the identity key, the last request of each, until the user answers.
+    /// shortcut: kept in memory, so a restart before the user answers forgets them; the computer asks again, slower
+    /// each time, and a persisted list is for when that proves too slow.
     identity_requests: Vec<IdentityRequest>,
+    /// Computers the user said no to, and when: their requests that were already on the way aren't shown again.
+    identity_declined: std::collections::HashMap<[u8; 16], Instant>,
     /// Join requests the application was told about.
     join_told: std::collections::HashSet<(Vec<u8>, [u8; 16])>,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
     last.is_none_or(|at| at.elapsed() >= every)
+}
+
+/// The wait before asking for the identity key again, after `asks` asks: `every` the first time, then twice the
+/// one before, up to [`IDENTITY_WAIT_MAX`] times `every`.
+fn identity_wait(every: Duration, asks: u32) -> Duration {
+    (every * 2u32.saturating_pow(asks.saturating_sub(1))).min(every * IDENTITY_WAIT_MAX)
 }
 
 impl Actor {
@@ -688,7 +709,7 @@ impl Actor {
         if let Err(e) = self.own_devices().await {
             self.failed(None, e);
         }
-        if self.asking_identity && due(self.identity_asked, self.config.poll_every * UPKEEP_EVERY) {
+        if self.asking_identity && due(self.identity_asked, self.identity_wait()) {
             self.ask_identity_key().await;
         }
         if slow {
@@ -776,7 +797,20 @@ impl Actor {
         }
         let Some(own) = self.device.self_group()? else { return Ok(()) };
         let answered = self.device.answer_other_devices(&self.directory, connection).await?;
+        for declined in answered.identity_declined {
+            self.identity_requests.retain(|r| r.public_key != declined.public_key);
+            self.identity_declined.insert(declined.device_id, Instant::now());
+            if declined.device_id == self.device.device_id() {
+                self.asking_identity = false;
+                (self.events)(json!({ "type": "identityDeclined" }));
+            }
+        }
         for request in answered.identity_requests {
+            // A request sent before its computer read the no.
+            let no = self.identity_declined.get(&request.device_id);
+            if no.is_some_and(|at| at.elapsed() < self.config.poll_every * UPKEEP_EVERY) {
+                continue;
+            }
             let known = self.identity_requests.iter().any(|r| r.device_id == request.device_id);
             self.identity_requests.retain(|r| r.device_id != request.device_id);
             // Told once per computer: asking again only brings a fresher key.
@@ -847,11 +881,21 @@ impl Actor {
         }
     }
 
-    /// Asks again for the identity key: the others may not have had this computer in their group, or been on.
+    /// How long to wait before asking for the identity key again: the others may not have had this computer in
+    /// their group, or been on, and the request waits for them in the group; asking more and more slowly keeps
+    /// a computer nobody answers from filling every device's database.
+    fn identity_wait(&self) -> Duration {
+        identity_wait(self.config.poll_every * UPKEEP_EVERY, self.identity_asks)
+    }
+
+    /// Asks again for the identity key.
     async fn ask_identity_key(&mut self) {
         let Some(connection) = self.connection.as_mut() else { return };
         match tokio::time::timeout(PATIENCE, self.device.request_identity_key(connection)).await {
-            Ok(Ok(())) => self.identity_asked = Some(Instant::now()),
+            Ok(Ok(())) => {
+                self.identity_asked = Some(Instant::now());
+                self.identity_asks += 1;
+            }
             // No group of the user's computers yet, or no token old enough: at the next tick.
             Ok(Err(Error::Refused(_) | Error::NoToken)) => {}
             Ok(Err(e)) => self.failed(None, e),
@@ -1026,6 +1070,7 @@ impl Actor {
                 }
                 self.asking_identity = true;
                 self.identity_asked = None;
+                self.identity_asks = 0;
                 self.ask_identity_key().await;
                 Ok(Value::Null)
             }
@@ -1039,6 +1084,19 @@ impl Actor {
                     .clone();
                 self.device.send_identity_key(connection, &request).await?;
                 self.identity_requests.retain(|r| r.device_id != request.device_id);
+                Ok(Value::Null)
+            }
+            Request::DeclineIdentityKey { device_id } => {
+                let device_id = unhex(&device_id)?;
+                let request = self
+                    .identity_requests
+                    .iter()
+                    .find(|r| r.device_id[..] == device_id[..])
+                    .ok_or_else(|| Failure::new("refused", "that computer hasn't asked for the identity key"))?
+                    .clone();
+                self.device.decline_identity_key(connection, &request).await?;
+                self.identity_requests.retain(|r| r.device_id != request.device_id);
+                self.identity_declined.insert(request.device_id, Instant::now());
                 Ok(Value::Null)
             }
             Request::CreateRecoveryKey => {
@@ -1192,4 +1250,18 @@ fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
 
 fn id(text: &str) -> Result<[u8; 16], Failure> {
     unhex(text)?.try_into().map_err(|_| Failure::new("refused", "a user ID is 16 bytes"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asking_for_the_identity_key_slows_down_to_a_limit() {
+        let every = Duration::from_secs(300);
+        let waits: Vec<u64> = (0..9).map(|asks| identity_wait(every, asks).as_secs() / 60).collect();
+        // Five minutes, five, ten, twenty... up to six hours, and no more.
+        assert_eq!(waits, [5, 5, 10, 20, 40, 80, 160, 320, 360]);
+        assert_eq!(identity_wait(every, u32::MAX), every * IDENTITY_WAIT_MAX);
+    }
 }

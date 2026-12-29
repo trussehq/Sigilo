@@ -150,6 +150,20 @@ pub struct IdentityKeyFor {
     pub ciphertext: VLBytes,
 }
 
+/// [`SelfMessage::kind`] of an [`IdentityDeclined`].
+pub const SELF_IDENTITY_DECLINED: u8 = 8;
+
+/// A trusted device tells the one that asked for the identity key that the user said no (spec/01 §1.5), and the
+/// other trusted devices that there is nothing left to ask. Signed with the identity key, so that a shared
+/// terminal, which reads the self group, can't silence a request, and naming the `public_key` of the request it
+/// declines, so that an old no can't be played against a new ask.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSize, TlsSerialize, TlsDeserialize, TlsDeserializeBytes)]
+pub struct IdentityDeclined {
+    pub device_id: [u8; 16],
+    pub public_key: VLBytes,
+    pub signature: VLBytes,
+}
+
 /// [`SelfMessage::kind`] of a [`BoxKeyRequest`].
 pub const SELF_BOX_REQUEST: u8 = 4;
 
@@ -465,6 +479,15 @@ mod tests {
         assert_eq!(message.kind, SELF_READD);
         assert_eq!(ReAdd::tls_deserialize_exact(message.body.as_slice()).unwrap(), readd);
         assert!(SelfMessage::tls_deserialize_exact([9u8]).is_err());
+        let declined = IdentityDeclined {
+            device_id: [5; 16],
+            public_key: VLBytes::new(vec![6; 32]),
+            signature: VLBytes::new(vec![7; 64]),
+        };
+        let message =
+            SelfMessage::tls_deserialize_exact(SelfMessage::encode(SELF_IDENTITY_DECLINED, &declined)).unwrap();
+        assert_eq!(message.kind, SELF_IDENTITY_DECLINED);
+        assert_eq!(IdentityDeclined::tls_deserialize_exact(message.body.as_slice()).unwrap(), declined);
         let request = DeviceApprovalRequest {
             version: 0,
             user_id: [1; 16],

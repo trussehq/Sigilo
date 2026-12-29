@@ -401,14 +401,14 @@ impl Device {
     }
 
     /// The identity key pinned for this user.
-    fn pinned_identity(&self) -> Result<ed25519_dalek::VerifyingKey, Error> {
+    pub(crate) fn pinned_identity(&self) -> Result<ed25519_dalek::VerifyingKey, Error> {
         let pinned: Vec<u8> =
             self.db.query_row("SELECT identity_key FROM pins WHERE user_id = ?", [self.user_id], |r| r.get(0))?;
         ed25519_dalek::VerifyingKey::from_bytes(&array(pinned)?).map_err(|_| Error::Refused("bad identity key"))
     }
 
     /// What a [`BoxKeyRequest`] or a [`BoxKeyFor`] says, for signing: the user and the device it is for come first.
-    fn box_key_text(&self, label: &[u8], device_id: &[u8; 16], parts: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn box_key_text(&self, label: &[u8], device_id: &[u8; 16], parts: &[&[u8]]) -> Vec<u8> {
         let mut text = [label, &self.user_id, device_id].concat();
         for part in parts {
             text.extend_from_slice(&(part.len() as u32).to_be_bytes());

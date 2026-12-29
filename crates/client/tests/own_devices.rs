@@ -488,6 +488,142 @@ async fn a_terminal_cant_ask_for_the_identity_key_in_the_name_of_another_device(
     assert_eq!(answered.identity_requests[0].device_id, terminal.device.device_id());
 }
 
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_trusted_device_says_no_and_only_a_trusted_device_can() {
+    use sigilo_proto::mls::{IdentityDeclined, SelfMessage, SELF_IDENTITY_DECLINED};
+    use tls_codec::{Deserialize as _, VLBytes};
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    let mut laptop = enroll(&services, &mut phone).await;
+    laptop.device.keep_identity_key(&phone.identity).unwrap();
+    let own = terminal.device.self_group().unwrap().unwrap();
+    let tablet_id = tablet.device.device_id();
+
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    // The terminal reads the request, and can't say no to it, nor make a no up: the signature is the identity key's.
+    let seen = terminal.device.answer_other_devices(&terminal.directory, &mut terminal.connection).await.unwrap();
+    let asked = seen.identity_requests[0].clone();
+    assert_eq!(asked.device_id, tablet_id);
+    let refused = terminal.device.decline_identity_key(&mut terminal.connection, &asked).await;
+    assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
+    let forged = IdentityDeclined {
+        device_id: tablet_id,
+        public_key: asked.public_key.clone(),
+        signature: VLBytes::new(vec![0; 64]),
+    };
+    let message = SelfMessage::encode(SELF_IDENTITY_DECLINED, &forged);
+    terminal.device.send(&mut terminal.connection, &own, &message).await.unwrap();
+
+    // Another trusted device reads the request, the forged no and the real one in one go, and is left with the no.
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert!(answered.identity_declined.is_empty());
+    let for_tablet = answered.identity_requests.iter().find(|r| r.device_id == tablet_id).unwrap().clone();
+    phone.device.decline_identity_key(&mut phone.connection, &for_tablet).await.unwrap();
+    let answered = laptop.device.answer_other_devices(&laptop.directory, &mut laptop.connection).await.unwrap();
+    assert!(answered.identity_requests.iter().all(|r| r.device_id != tablet_id), "{:?}", answered.identity_requests);
+    assert_eq!(answered.identity_declined, vec![for_tablet.clone()]);
+
+    // The tablet is told, the forged no first and the real one after it.
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert_eq!(answered.identity_declined, vec![for_tablet.clone()]);
+    // A yes that comes after the no can't be opened: the tablet forgot the key it was sealed to.
+    phone.device.send_identity_key(&mut phone.connection, &for_tablet).await.unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(!answered.identity_key_received);
+    assert!(tablet.device.identity_key().unwrap().is_none());
+
+    // The terminal plays the real no again, bytes and all, and the tablet isn't stopped by it, now or after a new ask.
+    let read = terminal.device.receive(&mut terminal.connection, &own).await.unwrap();
+    let no = read
+        .iter()
+        .find(|r| {
+            r.device_id == phone.device.device_id()
+                && SelfMessage::tls_deserialize_exact(&r.content).is_ok_and(|m| m.kind == SELF_IDENTITY_DECLINED)
+        })
+        .expect("the no the phone sent");
+    terminal.device.send(&mut terminal.connection, &own, &no.content).await.unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(answered.identity_declined.is_empty());
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    terminal.device.send(&mut terminal.connection, &own, &no.content).await.unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(answered.identity_declined.is_empty());
+
+    // Nor by the real signature put under the new ask's key: it says no to the old one only.
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    let fresh = answered.identity_requests.iter().find(|r| r.device_id == tablet_id).unwrap().clone();
+    assert_ne!(fresh.public_key, for_tablet.public_key);
+    let old = IdentityDeclined::tls_deserialize_exact(
+        SelfMessage::tls_deserialize_exact(&no.content).unwrap().body.as_slice(),
+    )
+    .unwrap();
+    let moved =
+        IdentityDeclined { device_id: tablet_id, public_key: fresh.public_key.clone(), signature: old.signature };
+    terminal
+        .device
+        .send(&mut terminal.connection, &own, &SelfMessage::encode(SELF_IDENTITY_DECLINED, &moved))
+        .await
+        .unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(answered.identity_declined.is_empty());
+
+    // The new ask is a new question: a yes to it arrives.
+    phone.device.send_identity_key(&mut phone.connection, &fresh).await.unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(answered.identity_key_received);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_for_the_identity_key_waits_in_the_self_group_across_an_epoch_for_a_trusted_device_that_was_off() {
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    let tablet_id = tablet.device.device_id();
+
+    // The tablet asks, then the self group changes (the tablet itself brings a terminal in), then it asks again
+    // with a fresher key; the phone, which never read in between, finds both in order.
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    let _terminal = enroll(&services, &mut tablet).await;
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    let asks: Vec<_> = answered.identity_requests.iter().filter(|r| r.device_id == tablet_id).collect();
+    assert_eq!(asks.len(), 2);
+    phone.device.send_identity_key(&mut phone.connection, asks[1]).await.unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(answered.identity_key_received);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn what_the_self_group_says_is_answered_even_if_another_operation_read_it_first() {
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    let own = phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+
+    // Operations read the group on their way to something else (adding a device, asking for a key) and don't
+    // hand back what they read: the phone reads the request without looking at it, and still answers it.
+    phone.device.receive(&mut phone.connection, &own).await.unwrap();
+    phone.device.add_user(&phone.directory, &mut phone.connection, &own, phone.user_id).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.identity_requests.len(), 1);
+    assert_eq!(answered.identity_requests[0].device_id, tablet.device.device_id());
+    // Once: what was answered isn't answered again.
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert!(answered.identity_requests.is_empty());
+}
+
 /// The writer keys the delivery service holds for a box.
 async fn writer_keys_in(box_id: [u8; 16]) -> Vec<Vec<u8>> {
     let database = std::env::var("SIGILO_TEST_DATABASE_URL").unwrap();
