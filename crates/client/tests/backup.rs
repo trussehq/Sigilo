@@ -8,7 +8,8 @@ use sigilo_client::{
     add_box_writer, delete_box, delete_box_entries_of, new_recovery_key, read_box, recovery_access, remove_box_writer,
     BoxEntryType, BoxRestored, Connection, Device, Error,
 };
-use sigilo_proto::frames::Status;
+use sigilo_proto::frames::{ClientFrame, RequestType, Response, Status};
+use tls_codec::{Deserialize, Serialize, VLBytes};
 
 /// Where a restored device lives: a database of its own.
 fn fresh() -> (tempfile::TempDir, std::path::PathBuf, [u8; 32]) {
@@ -498,4 +499,74 @@ async fn an_entry_whose_upload_never_happened_is_not_there_and_doesnt_stop_a_rea
     assert!(matches!(broken, Err(Error::Transport(_))), "{broken:?}");
     services.store.unreadable.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(who_what(&entries(&mut ana.connection, &new).await), who_what(&kept));
+}
+
+/// A link to the delivery service that, for the first request of each of these types, passes it through and
+/// changes the answer for "rate limited". The requests go as they came: the service wants their numbers in
+/// order, and they are signed.
+async fn rate_limited_link(delivery: &str, kinds: &[RequestType]) -> String {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
+    let (delivery, mut left) = (delivery.to_string(), kinds.iter().map(|k| *k as u8).collect::<Vec<_>>());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut near = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut far, _) = tokio_tungstenite::connect_async(&delivery).await.unwrap();
+        let mut asked = std::collections::HashMap::new();
+        loop {
+            tokio::select! {
+                from_client = near.next() => {
+                    let Some(Ok(Message::Binary(frame))) = from_client else { return };
+                    let request = ClientFrame::tls_deserialize_exact(&frame).unwrap();
+                    asked.insert(request.request_id, request.request_type as u8);
+                    far.send(Message::Binary(frame)).await.unwrap();
+                }
+                from_server = far.next() => {
+                    let Some(Ok(message)) = from_server else { return };
+                    let limit = match &message {
+                        Message::Binary(bytes) => Response::tls_deserialize_exact(bytes).ok().and_then(|r| {
+                            let kind = asked.remove(&r.request_id)?;
+                            let at = left.iter().position(|k| *k == kind)?;
+                            left.remove(at);
+                            Some(r.request_id)
+                        }),
+                        _ => None,
+                    };
+                    let message = match limit {
+                        Some(request_id) => {
+                            let answer = Response { request_id, status: Status::RateLimited, body: VLBytes::new(Vec::new()) };
+                            Message::Binary(answer.tls_serialize_detached().unwrap().into())
+                        }
+                        None => message,
+                    };
+                    near.send(message).await.unwrap();
+                }
+            }
+        }
+    });
+    url
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn reading_a_box_waits_out_a_rate_limit_on_the_list_and_on_an_entry() {
+    let services = services().await;
+    let mut ana = Person::new(&services, "ana").await;
+    ana.device.keep_identity_key(&ana.identity).unwrap();
+    let access = recovery_access(&new_recovery_key()).unwrap();
+    ana.device.create_box(&mut ana.connection, &access).await.unwrap();
+    let wrote = ana.device.back_up(&mut ana.connection).await.unwrap();
+    assert!(wrote >= 2, "{wrote}");
+
+    // The service says "rate limited" to the first list and to the first entry asked for: a read of a box with
+    // hundreds of entries gets that every minute, and goes on.
+    let url = rate_limited_link(&services.delivery, &[RequestType::ListBox, RequestType::GetBoxEntry]).await;
+    let mut limited = Connection::connect(&url).await.unwrap();
+    let started = std::time::Instant::now();
+    let items = read_box(&mut limited, &access).await.unwrap();
+    assert!(items.len() >= 2, "{}", items.len());
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4), "it waited twice: {:?}", started.elapsed());
 }
