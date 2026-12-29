@@ -1122,6 +1122,8 @@ impl Actor {
                 let key = new_recovery_key();
                 let changed = self.device.change_recovery_key(connection, &recovery_access(&key)?).await?;
                 self.backup_closed = false;
+                // If writing this device's own entries to the new box failed on the way, the next tick tries again.
+                self.dirty = true;
                 Ok(json!({ "key": hex(&key), "oldBackupDeleted": changed.old_box_deleted }))
             }
             Request::UseRecoveryKey { key } => {

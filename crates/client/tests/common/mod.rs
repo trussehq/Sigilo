@@ -316,6 +316,10 @@ pub struct FakeStore {
     pub objects: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     /// Set it and deleting fails, as when the storage is down.
     pub failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How many uploads still go through: the next one fails, and every one after it, until it is set high again.
+    pub uploads_left: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    /// Set it and reading fails (not a missing object: the storage errors), as when the storage is down.
+    pub unreadable: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeStore {
@@ -328,25 +332,41 @@ impl FakeStore {
         };
         type Objects = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>;
         let objects = Objects::default();
+        let uploads_left = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(i64::MAX));
+        let left = uploads_left.clone();
+        let unreadable = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let broken = unreadable.clone();
         let router = Router::new()
             .route(
                 "/o/{*key}",
-                get(|State(o): State<Objects>, Path(key): Path<String>| async move {
-                    match o.lock().unwrap().get(&key) {
-                        Some(bytes) => (StatusCode::OK, bytes.clone()),
-                        None => (StatusCode::NOT_FOUND, Vec::new()),
+                get(move |State(o): State<Objects>, Path(key): Path<String>| {
+                    let broken = broken.clone();
+                    async move {
+                        if broken.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+                        }
+                        match o.lock().unwrap().get(&key) {
+                            Some(bytes) => (StatusCode::OK, bytes.clone()),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
                     }
                 })
-                .put(|State(o): State<Objects>, Path(key): Path<String>, body: Bytes| async move {
-                    o.lock().unwrap().insert(key, body.to_vec());
-                    StatusCode::OK
+                .put(move |State(o): State<Objects>, Path(key): Path<String>, body: Bytes| {
+                    let left = left.clone();
+                    async move {
+                        if left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) <= 0 {
+                            return StatusCode::INTERNAL_SERVER_ERROR;
+                        }
+                        o.lock().unwrap().insert(key, body.to_vec());
+                        StatusCode::OK
+                    }
                 }),
             )
             .with_state(objects.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/o/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        Self { base, objects, failing: Default::default() }
+        Self { base, objects, failing: Default::default(), uploads_left, unreadable }
     }
 
     pub fn count(&self, prefix: &str) -> usize {

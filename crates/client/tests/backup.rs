@@ -327,3 +327,110 @@ async fn changing_the_recovery_key_moves_the_box_and_shuts_out_the_old_key_and_i
     let refused = terminal_again.change_recovery_key(&mut c, &recovery_access(&new_recovery_key()).unwrap()).await;
     assert!(matches!(refused, Err(Error::Refused("this device can't read the box"))));
 }
+
+/// What a box holds, by who wrote it, what it is and which one, with its counter: the same list as long as nothing
+/// was written.
+async fn entries(
+    connection: &mut Connection,
+    access: &sigilo_client::BoxReadAccess,
+) -> Vec<([u8; 16], u8, [u8; 16], u64)> {
+    let mut found: Vec<_> = read_box(connection, access)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.credential.device_id, i.entry_type as u8, i.slot, i.counter))
+        .collect();
+    found.sort();
+    found
+}
+
+/// [`entries`] without the counters, which grow whenever a device writes again.
+fn who_what(list: &[([u8; 16], u8, [u8; 16], u64)]) -> Vec<([u8; 16], u8, [u8; 16])> {
+    list.iter().map(|e| (e.0, e.1, e.2)).collect()
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_change_of_recovery_key_that_fails_halfway_leaves_the_old_box_whole_and_no_new_one() {
+    let services = services().await;
+    let mut ana = Person::new(&services, "ana").await;
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    ana.device.create_group(&mut ana.connection).await.unwrap();
+    ana.device.keep_identity_key(&ana.identity).unwrap();
+    let old = recovery_access(&new_recovery_key()).unwrap();
+    ana.device.create_box(&mut ana.connection, &old).await.unwrap();
+    ana.device.back_up(&mut ana.connection).await.unwrap();
+    // A terminal of the user writes two entries, which are what has to be copied.
+    let mut terminal = ana.another_device(&services, "terminal").await;
+    terminal.device.join_box(&mut terminal.connection, &old, false).await.unwrap();
+    terminal.device.create_group(&mut terminal.connection).await.unwrap();
+    assert_eq!(terminal.device.back_up(&mut terminal.connection).await.unwrap(), 2);
+    let kept = entries(&mut ana.connection, &old).await;
+    let objects = services.store.count("boxes/");
+
+    // One copy goes through and the next upload fails, and then the first try with nothing getting through.
+    for through in [1, 0] {
+        services.store.uploads_left.store(through, std::sync::atomic::Ordering::SeqCst);
+        let first = recovery_access(&new_recovery_key()).unwrap();
+        let failed = ana.device.change_recovery_key(&mut ana.connection, &first).await;
+        assert!(matches!(failed, Err(Error::Transport(_))), "{failed:?}");
+        services.store.uploads_left.store(i64::MAX, std::sync::atomic::Ordering::SeqCst);
+
+        // The device is where it was, the old box is whole and open, and the new one isn't there at all.
+        assert_eq!(ana.device.box_read_access().unwrap(), Some(old.clone()));
+        assert_eq!(entries(&mut ana.connection, &old).await, kept);
+        let gone = read_box(&mut ana.connection, &first).await;
+        assert!(matches!(gone, Err(Error::Server(Status::BadSignature))), "{gone:?}");
+        assert_eq!(services.store.count("boxes/"), objects);
+    }
+    // The user's other devices still write to the old box.
+    terminal.device.create_group(&mut terminal.connection).await.unwrap();
+    assert_eq!(terminal.device.back_up(&mut terminal.connection).await.unwrap(), 1);
+    assert_eq!(entries(&mut ana.connection, &old).await.len(), kept.len() + 1);
+
+    // Trying again with another key does it, and nothing was lost to the failures.
+    let before = entries(&mut ana.connection, &old).await;
+    let second = recovery_access(&new_recovery_key()).unwrap();
+    let changed = ana.device.change_recovery_key(&mut ana.connection, &second).await.unwrap();
+    assert!(changed.old_box_deleted);
+    assert_eq!(changed.copied, 3);
+    let after = entries(&mut ana.connection, &second).await;
+    assert_eq!(who_what(&after), who_what(&before));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn an_entry_whose_upload_never_happened_is_not_there_and_doesnt_stop_a_read() {
+    use sigilo_proto::frames::{PutBoxEntry, RequestType};
+
+    let services = services().await;
+    let mut ana = Person::new(&services, "ana").await;
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    ana.device.keep_identity_key(&ana.identity).unwrap();
+    let access = recovery_access(&new_recovery_key()).unwrap();
+    ana.device.create_box(&mut ana.connection, &access).await.unwrap();
+    ana.device.back_up(&mut ana.connection).await.unwrap();
+    let kept = entries(&mut ana.connection, &access).await;
+
+    // A writer that registered an entry and was killed before it uploaded it, and couldn't take it back.
+    let writer = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    add_box_writer(&mut ana.connection, &access, &writer.verifying_key().to_bytes()).await.unwrap();
+    let put = PutBoxEntry { box_id: access.box_id, entry_id: rand::random(), size: 1024 };
+    ana.connection.request(RequestType::PutBoxEntry, &put, Some(&writer)).await.unwrap();
+
+    // It isn't there: a read, the revocation of a device and a change of key all go on.
+    assert_eq!(entries(&mut ana.connection, &access).await, kept);
+    let deleted = delete_box_entries_of(&mut ana.connection, &access, [9; 16]).await.unwrap();
+    assert_eq!(deleted, 0);
+    let new = recovery_access(&new_recovery_key()).unwrap();
+    let changed = ana.device.change_recovery_key(&mut ana.connection, &new).await.unwrap();
+    assert!(changed.old_box_deleted);
+
+    // A storage that fails is not an entry that isn't there: the read says so, and doesn't hand back less (a key
+    // change that did would copy the box without them and then delete the old one).
+    services.store.unreadable.store(true, std::sync::atomic::Ordering::SeqCst);
+    let broken = read_box(&mut ana.connection, &new).await;
+    assert!(matches!(broken, Err(Error::Transport(_))), "{broken:?}");
+    services.store.unreadable.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(who_what(&entries(&mut ana.connection, &new).await), who_what(&kept));
+}

@@ -85,9 +85,14 @@ async fn list_items(connection: &mut Connection, access: &BoxReadAccess) -> Resu
                 Err(Error::Server(Status::NotFound)) => continue,
                 Err(e) => return Err(e),
             };
-            // An entry whose upload never finished isn't there: the writer deletes it, or it stays unread.
-            let Ok(response) = client.get(url(&answer)?).send().await else { continue };
-            let Ok(blob) = response.error_for_status().map_err(http)?.bytes().await else { continue };
+            // An entry whose upload never finished isn't there (the storage says 404): the writer deletes it, or it
+            // stays unread. Any other failure is an error and not a missing entry: a read that skipped an entry
+            // would copy the box without it and then delete the old one.
+            let response = client.get(url(&answer)?).send().await.map_err(http)?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
+            }
+            let blob = response.error_for_status().map_err(http)?.bytes().await.map_err(http)?;
             let Ok(entry) = backup::open_entry(
                 &crypto,
                 CIPHERSUITE.hpke_config(),
@@ -355,14 +360,26 @@ impl Device {
         // This device's key in the new box. It is kept only once everything is there: until then a failure leaves the
         // device on the old box, and trying again makes another new box.
         let writer = SigningKey::from_bytes(&rand::random());
-        add_box_writer(connection, new, &writer.verifying_key().to_bytes()).await?;
-        let write = new.write_access(&self.crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
         // What this device wrote itself isn't copied: it writes it again below, and nothing is left twice.
         let mine = self.device_id();
         let others: Vec<&BoxItem> = items.iter().filter(|i| i.credential.device_id != mine).collect();
-        for item in &others {
-            put_entry(&self.crypto, connection, &write, &writer, &item.entry).await?;
+        let copied = async {
+            add_box_writer(connection, new, &writer.verifying_key().to_bytes()).await?;
+            let write = new.write_access(&self.crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
+            for item in &others {
+                put_entry(&self.crypto, connection, &write, &writer, &item.entry).await?;
+            }
+            Ok::<_, Error>(write)
         }
+        .await;
+        let write = match copied {
+            Ok(write) => write,
+            Err(e) => {
+                // The box this device made is no use to anybody, and nobody has its key: it isn't left to expire.
+                let _ = delete_box(connection, new).await;
+                return Err(e);
+            }
+        };
         let tx = self.db.unchecked_transaction()?;
         // The counter goes on from where it was, so that what this device writes next outranks what it copied.
         tx.execute(
@@ -888,6 +905,10 @@ impl Device {
 
 /// Seals an entry to a box and puts it there as the writer. Returns the entry's ID. An upload that fails takes the
 /// entry back, so that it doesn't count.
+///
+/// shortcut: if the answer to `PutBoxEntry` is lost, or the connection dies before the entry is taken back, the
+/// delivery service keeps an entry whose object isn't there and nobody deletes it: readers skip it ([`list_items`])
+/// and it takes a little of the box's room, until the box is deleted or its key changes.
 async fn put_entry(
     crypto: &CryptoProvider,
     connection: &mut Connection,
