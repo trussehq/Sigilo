@@ -850,7 +850,7 @@ impl Device {
         // Kept, so that asking can wait for a mailbox and a token, and survive a restart.
         for group in &skipped {
             device.db.execute(
-                "INSERT OR REPLACE INTO join_knocks VALUES (?, ?)",
+                "INSERT OR REPLACE INTO join_knocks (queue_id, knock_key) VALUES (?, ?)",
                 params![group.queue_id, group.knock_key],
             )?;
         }

@@ -257,3 +257,86 @@ async fn a_device_that_was_in_the_group_and_was_taken_out_is_not_asked_for_again
     s.ana.receive(&s.group).await.unwrap();
     assert!(s.ana.device.join_requests().unwrap().is_empty(), "{:?}", s.ana.device.join_requests());
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_is_asked_again_until_the_device_is_in_and_the_member_keeps_one() {
+    let mut s = scene().await;
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    // No time between knocks, so that the next one is due at once.
+    new.restored.device.set_knock_every(0);
+    let (queue, id) = (new.restored.skipped[0].clone(), new.restored.device.device_id());
+    for _ in 0..2 {
+        assert_eq!(new.restored.device.pending_join_requests().unwrap(), vec![queue.clone()]);
+        new.restored
+            .device
+            .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+            .await
+            .unwrap();
+    }
+    // Two knocks, one request: the second takes the first's place.
+    s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(s.ana.device.join_requests().unwrap().len(), 1);
+
+    s.ana.device.accept_join_request(&s.ana.directory, &mut s.ana.connection, &s.group, id).await.unwrap();
+    assert_eq!(new.restored.device.join(&mut new.connection, new.mailbox).await.unwrap(), vec![s.group.clone()]);
+    // It is in the group: nothing is left to ask, though nothing says it isn't due.
+    assert!(new.restored.device.pending_join_requests().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_knock_is_not_sent_again_before_its_time_and_not_after_the_last_try() {
+    let s = scene().await;
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    let queue = new.restored.skipped[0].clone();
+    // The default wait is days: right after a knock there is nothing to send, so a restart spends no token.
+    assert_eq!(new.restored.device.pending_join_requests().unwrap().len(), 1);
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+    assert!(new.restored.device.pending_join_requests().unwrap().is_empty());
+    assert!(new.restored.device.abandoned_join_requests().unwrap().is_empty());
+
+    // Nobody answers: it knocks as many times as it will, and then gives up, once.
+    new.restored.device.set_knock_every(0);
+    let mut knocks = 1;
+    while !new.restored.device.pending_join_requests().unwrap().is_empty() {
+        assert!(knocks < 20, "it never gives up");
+        new.restored
+            .device
+            .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+            .await
+            .unwrap();
+        knocks += 1;
+    }
+    assert!(knocks > 1);
+    assert_eq!(new.restored.device.abandoned_join_requests().unwrap(), vec![queue.queue_id]);
+    assert!(new.restored.device.abandoned_join_requests().unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_the_user_said_no_to_is_not_kept_again_by_its_next_knock() {
+    let mut s = scene().await;
+    let mut new = restore(&s.services, &s.bruno_box).await;
+    new.restored.device.set_knock_every(0);
+    let (queue, id) = (new.restored.skipped[0].clone(), new.restored.device.device_id());
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    s.ana.device.decline_join_request(&s.group, id).unwrap();
+
+    new.restored
+        .device
+        .request_to_join(&mut new.connection, new.mailbox, queue.queue_id, &queue.knock_key, &[])
+        .await
+        .unwrap();
+    s.ana.receive(&s.group).await.unwrap();
+    assert!(s.ana.device.join_requests().unwrap().is_empty());
+}

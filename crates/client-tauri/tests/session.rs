@@ -5,8 +5,11 @@
 mod common;
 
 use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use common::*;
@@ -352,6 +355,8 @@ async fn a_revoked_computer_is_out_of_the_list_and_of_every_group_at_once() {
 struct Cable {
     url: String,
     links: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// How many more connections it lets through.
+    room: Arc<AtomicUsize>,
 }
 
 impl Cable {
@@ -361,8 +366,14 @@ impl Cable {
         let url = format!("ws://{}/v0/ws", listener.local_addr().unwrap());
         let links: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let open = links.clone();
+        let room = Arc::new(AtomicUsize::new(usize::MAX));
+        let gate = room.clone();
         tokio::spawn(async move {
             while let Ok((mut near, _)) = listener.accept().await {
+                // Past the room it has, a connection is closed at once: the client sees the service gone.
+                if gate.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err() {
+                    continue;
+                }
                 let server = server.clone();
                 open.lock().unwrap().push(tokio::spawn(async move {
                     let mut far = TcpStream::connect(server).await.unwrap();
@@ -370,7 +381,16 @@ impl Cable {
                 }));
             }
         });
-        Self { url, links }
+        Self { url, links, room }
+    }
+
+    /// Lets `connections` more through, and none after them until [`Cable::open`].
+    fn allow(&self, connections: usize) {
+        self.room.store(connections, Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.allow(usize::MAX);
     }
 
     fn cut(&self) {
@@ -538,14 +558,25 @@ async fn an_approved_computer_gets_the_identity_key_when_the_user_says_it_is_a_p
     assert_eq!(second.refused(Request::RequestIdentityKey).await, "refused");
 }
 
-#[tokio::test]
-#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
-async fn a_group_the_backup_can_not_bring_back_asks_to_be_let_in_and_a_member_does_when_the_user_says_so() {
+/// Ana (who made the group, and is the only one who may let anybody in) and Bruno, whose backup keeps the key a
+/// group had before Ana took Carla out: a computer that comes back from it can't enter that group by itself.
+struct Locked {
+    services: Services,
+    ana: Running,
+    /// Keeps Ana's folder.
+    _ana_app: App,
+    bruno_is: String,
+    bruno_id: String,
+    group: String,
+    key: String,
+}
+
+async fn locked_out() -> Locked {
     let services = services().await;
     let (ana_is, bruno_is, carla_is) = (subject("ana"), subject("bruno"), subject("carla"));
     let new_app = |who: &String| App::new(config(&services.delivery, &services.directory), &services.host, who);
     let (ana_app, bruno_app, carla_app) = (new_app(&ana_is), new_app(&bruno_is), new_app(&carla_is));
-    let (mut ana, mut bruno, mut carla) = (ana_app.start().await, bruno_app.start().await, carla_app.start().await);
+    let (ana, mut bruno, mut carla) = (ana_app.start().await, bruno_app.start().await, carla_app.start().await);
     let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
     let bruno_id = ana.ask(Request::Lookup(bruno_is.clone())).await.as_str().unwrap().to_string();
     ana.ask(Request::AddUser { group: group.clone(), user_id: bruno_id.clone() }).await;
@@ -560,33 +591,134 @@ async fn a_group_the_backup_can_not_bring_back_asks_to_be_let_in_and_a_member_do
     ana.ask(Request::AddUser { group: group.clone(), user_id: carla_id.clone() }).await;
     carla.event("joined").await;
     ana.ask(Request::RemoveUser { group: group.clone(), user_id: carla_id }).await;
+    Locked { services, ana, _ana_app: ana_app, bruno_is, bruno_id, group, key }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_group_the_backup_can_not_bring_back_asks_to_be_let_in_and_a_member_does_when_the_user_says_so() {
+    let mut s = locked_out().await;
+    let (group, services) = (s.group.clone(), &s.services);
 
     // Bruno comes back on a new computer: two groups in the backup, one it can't enter by itself.
-    let new = new_app(&bruno_is);
-    let mut back = new.start_with(key).await;
+    let new = App::new(config(&services.delivery, &services.directory), &services.host, &s.bruno_is);
+    let mut back = new.start_with(s.key.clone()).await;
     assert_eq!(back.status["restored"], json!({ "groups": 1, "skipped": 1 }));
     let device = back.status["deviceId"].as_str().unwrap().to_string();
 
     // It asked on its own. Ana is told who asks, and nothing is added until she says so.
-    let asked = ana.event("joinRequested").await;
+    let asked = s.ana.event("joinRequested").await;
     assert_eq!(
         (&asked["group"], &asked["userId"], &asked["deviceId"]),
-        (&json!(group), &json!(bruno_id), &json!(device))
+        (&json!(group), &json!(s.bruno_id), &json!(device))
     );
     assert_eq!(asked["replaces"], json!([]));
     // Told once: the next upkeeps don't say it again while it waits.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    while let Ok(event) = ana.events.try_recv() {
+    while let Ok(event) = s.ana.events.try_recv() {
         assert_ne!(event["type"], "joinRequested", "{event}");
     }
     assert_eq!(
-        ana.refused(Request::AcceptJoinRequest { group: group.clone(), device_id: "09".repeat(16) }).await,
+        s.ana.refused(Request::AcceptJoinRequest { group: group.clone(), device_id: "09".repeat(16) }).await,
         "refused"
     );
-    ana.ask(Request::AcceptJoinRequest { group: group.clone(), device_id: device.clone() }).await;
+    s.ana.ask(Request::AcceptJoinRequest { group: group.clone(), device_id: device.clone() }).await;
     assert_eq!(back.event("joined").await["group"], *group);
-    ana.ask(Request::Send { group: group.clone(), message: text("bienvenido") }).await;
+    s.ana.ask(Request::Send { group: group.clone(), message: text("bienvenido") }).await;
     assert_eq!(back.event("messages").await["messages"][0]["text"], "bienvenido");
     // Answered: it is gone, and answering again is refused.
-    assert_eq!(ana.refused(Request::AcceptJoinRequest { group, device_id: device }).await, "refused");
+    assert_eq!(s.ana.refused(Request::AcceptJoinRequest { group, device_id: device }).await, "refused");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_the_plugin_could_not_send_goes_out_when_it_starts_again() {
+    let mut s = locked_out().await;
+    // The restore gets the one connection it needs; the session that follows finds the service gone.
+    let cable = Cable::to(&s.services.delivery).await;
+    let new = App::new(config(&cable.url, &s.services.directory), &s.services.host, &s.bruno_is);
+    cable.allow(1);
+    let mut first = new.start_with(s.key.clone()).await;
+    assert_eq!(first.status["restored"], json!({ "groups": 1, "skipped": 1 }));
+    let device = first.status["deviceId"].clone();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    while let Ok(event) = s.ana.events.try_recv() {
+        assert_ne!(event["type"], "joinRequested", "nothing could have been sent: {event}");
+    }
+    first.session.take().unwrap().stop().await;
+
+    // The service is back, and the same computer, with what it kept, asks.
+    cable.open();
+    let mut again = new.start().await;
+    assert_eq!(again.status["deviceId"], device);
+    assert!(again.status.get("restored").is_none());
+    let asked = s.ana.event("joinRequested").await;
+    assert_eq!((&asked["group"], &asked["deviceId"]), (&json!(s.group), &device));
+    s.ana
+        .ask(Request::AcceptJoinRequest { group: s.group.clone(), device_id: device.as_str().unwrap().to_string() })
+        .await;
+    assert_eq!(again.event("joined").await["group"], *s.group);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_waiting_for_an_answer_is_told_again_when_the_member_starts_again() {
+    let mut s = locked_out().await;
+    let new = App::new(config(&s.services.delivery, &s.services.directory), &s.services.host, &s.bruno_is);
+    let mut back = new.start_with(s.key.clone()).await;
+    let device = back.status["deviceId"].as_str().unwrap().to_string();
+    s.ana.event("joinRequested").await;
+
+    // Ana closes the application without answering, and opens it again: the request waited, and she is told again.
+    s.ana.session.take().unwrap().stop().await;
+    let mut ana = s._ana_app.start().await;
+    assert_eq!(ana.event("joinRequested").await["deviceId"], *device);
+    ana.ask(Request::AcceptJoinRequest { group: s.group.clone(), device_id: device }).await;
+    assert_eq!(back.event("joined").await["group"], *s.group);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_nobody_answers_is_sent_again_and_then_given_up() {
+    let mut s = locked_out().await;
+    let mut cfg = config(&s.services.delivery, &s.services.directory);
+    cfg.knock_every = Some(Duration::from_secs(1));
+    let new = App::new(cfg, &s.services.host, &s.bruno_is);
+    let started = Instant::now();
+    let mut back = new.start_with(s.key.clone()).await;
+    let device = back.status["deviceId"].as_str().unwrap().to_string();
+
+    // Ana is told once, whatever the number of knocks, and doesn't answer.
+    s.ana.event("joinRequested").await;
+    let given_up = back.event("joinUnanswered").await;
+    assert_eq!(given_up["queue"].as_str().unwrap().len(), 32);
+    // Six knocks, one second apart: the first at once, the last after five.
+    assert!(started.elapsed() >= Duration::from_secs(5), "{:?}", started.elapsed());
+    while let Ok(event) = s.ana.events.try_recv() {
+        assert_ne!(event["type"], "joinRequested", "told again: {event}");
+    }
+    // Giving up doesn't close the door: a member who says yes later still lets it in.
+    s.ana.ask(Request::AcceptJoinRequest { group: s.group.clone(), device_id: device }).await;
+    assert_eq!(back.event("joined").await["group"], *s.group);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_the_user_declined_is_not_asked_again() {
+    let mut s = locked_out().await;
+    let mut cfg = config(&s.services.delivery, &s.services.directory);
+    cfg.knock_every = Some(Duration::from_secs(1));
+    let new = App::new(cfg, &s.services.host, &s.bruno_is);
+    let mut back = new.start_with(s.key.clone()).await;
+    let device = back.status["deviceId"].as_str().unwrap().to_string();
+    s.ana.event("joinRequested").await;
+    s.ana.ask(Request::DeclineJoinRequest { group: s.group.clone(), device_id: device }).await;
+
+    // All six knocks go out; each would have shown the request again, if the no weren't kept.
+    back.event("joinUnanswered").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    while let Ok(event) = s.ana.events.try_recv() {
+        assert_ne!(event["type"], "joinRequested", "asked again: {event}");
+    }
+    assert!(!back.ask(Request::Groups).await.as_array().unwrap().iter().any(|g| g["id"] == *s.group));
 }

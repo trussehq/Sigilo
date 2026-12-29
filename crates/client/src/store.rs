@@ -113,8 +113,17 @@ CREATE TABLE IF NOT EXISTS join_requests (
     key_package BLOB NOT NULL, revocations BLOB NOT NULL,
     PRIMARY KEY (group_id, user_id, device_id)
 );
--- groups a restore couldn't come back to and this device hasn't knocked on yet (spec/04 §4.8)
-CREATE TABLE IF NOT EXISTS join_knocks (queue_id BLOB PRIMARY KEY, knock_key BLOB NOT NULL);
+-- groups a restore couldn't come back to, until this device is in them: when the last knock went and how many did
+-- (spec/04 §4.8)
+-- shortcut: no migration, the table is one commit old and nothing has shipped; ALTER TABLE once a release carries it.
+CREATE TABLE IF NOT EXISTS join_knocks (
+    queue_id BLOB PRIMARY KEY, knock_key BLOB NOT NULL,
+    sent_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
+);
+-- join requests the user said no to: never kept again (spec/04 §4.8)
+CREATE TABLE IF NOT EXISTS join_declined (
+    group_id BLOB NOT NULL, device_id BLOB NOT NULL, PRIMARY KEY (group_id, device_id)
+);
 -- users whose last leaf in a group this device removed only because a device was revoked
 CREATE TABLE IF NOT EXISTS emptied_by_revocation (
     group_id BLOB NOT NULL, user_id BLOB NOT NULL, PRIMARY KEY (group_id, user_id)

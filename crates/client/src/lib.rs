@@ -187,6 +187,8 @@ pub struct Device {
     credential: CredentialWithKey,
     pub user_id: [u8; 16],
     token_min_age: u64,
+    /// Seconds between two knocks on the same group (join.rs).
+    knock_every: u64,
     /// What was read and not taken yet, for an application that asked with [`Device::keep_received`].
     unread: Option<RefCell<Vec<(GroupId, Received)>>>,
 }
@@ -449,7 +451,16 @@ impl Device {
         tx.execute("INSERT INTO pins VALUES (?, ?)", params![user_id, identity.verifying_key().to_bytes().to_vec()])?;
         tx.commit()?;
         let credential = CredentialWithKey { credential, signature_key: signer.public().into() };
-        Ok(Self { db, crypto, signer, credential, user_id, token_min_age: TOKEN_MIN_AGE, unread: None })
+        Ok(Self {
+            db,
+            crypto,
+            signer,
+            credential,
+            user_id,
+            token_min_age: TOKEN_MIN_AGE,
+            knock_every: join::KNOCK_EVERY,
+            unread: None,
+        })
     }
 
     /// Opens a device made with [`Device::create`]. A wrong key is refused.
@@ -476,6 +487,7 @@ impl Device {
             credential,
             user_id: array(user_id)?,
             token_min_age: TOKEN_MIN_AGE,
+            knock_every: join::KNOCK_EVERY,
             unread: None,
         })
     }
@@ -603,6 +615,11 @@ impl Device {
         let id = group.group_id().as_slice();
         for (_, device) in devices(group) {
             self.db.execute("INSERT OR IGNORE INTO group_devices VALUES (?, ?)", params![id, device.device_id])?;
+            // A device that is in needs no one to let it in: another member's answer already came.
+            self.db.execute(
+                "DELETE FROM join_requests WHERE group_id = ? AND device_id = ?",
+                params![id, device.device_id],
+            )?;
         }
         self.db.execute("INSERT OR REPLACE INTO outer_secrets VALUES (?, ?, ?)", params![id, epoch, secret])?;
         self.db.execute(
@@ -2581,6 +2598,11 @@ impl Device {
     /// How long a token stays in the wallet before this device spends it. The default is an hour.
     pub fn set_token_min_age(&mut self, seconds: u64) {
         self.token_min_age = seconds;
+    }
+
+    /// How long this device waits before it knocks again on a group it was left out of. The default is five days.
+    pub fn set_knock_every(&mut self, seconds: u64) {
+        self.knock_every = seconds;
     }
 
     /// How many tokens are in the wallet, old enough or not.

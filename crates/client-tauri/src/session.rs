@@ -47,6 +47,9 @@ pub struct Config {
     pub key: Box<KeyProvider>,
     /// How often to look for invitations and requests of the user's other devices.
     pub poll_every: Duration,
+    /// How long a computer waits before it knocks again on a group a restore couldn't bring it back to (less than the
+    /// five days of the SDK: for tests). `None`: five days.
+    pub knock_every: Option<Duration>,
 }
 
 /// From a `user_id` to the 32 bytes that lock that user's database.
@@ -75,6 +78,7 @@ impl Config {
             data_dir: None,
             key: Box::new(key),
             poll_every: POLL,
+            knock_every: None,
         }
     }
 }
@@ -380,6 +384,9 @@ async fn sign_in(
     device.keep_received();
     if let Some(seconds) = config.issuer.as_ref().and_then(|i| i.min_age_seconds) {
         device.set_token_min_age(seconds);
+    }
+    if let Some(every) = config.knock_every {
+        device.set_knock_every(every.as_secs());
     }
     let issuer = config.issuer.as_ref().map(|i| Issuer::new(&i.url, &token, &i.issuer_name, &i.origin_name));
     let mut told = std::collections::HashSet::new();
@@ -733,6 +740,10 @@ impl Actor {
                 Err(Error::NoToken) => break,
                 Err(e) => return Err(e),
             }
+        }
+        // Asked as many times as it will: the user has to be added by hand, and the application says so.
+        for queue in self.device.abandoned_join_requests()? {
+            self.emit(json!({ "type": "joinUnanswered", "queue": hex(&queue) }));
         }
         Ok(())
     }

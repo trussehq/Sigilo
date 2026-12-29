@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// A knock stays seven days in the group's queue (spec/05 §5.4): knocking again before it is gone leaves one there
+/// for a member that comes online later, or that may add users later.
+pub(crate) const KNOCK_EVERY: u64 = 5 * DAY;
+/// Knocks on one group before this device gives up and the user has to be added by hand: about a month.
+const KNOCK_TRIES: i64 = 6;
+
 /// A device that asked to be added to a group, waiting for its members' user to answer. The client shows its user
 /// who is asking and which devices the request replaces, and doesn't add anything until the user says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,19 +50,44 @@ impl Device {
         let sealed = envelope::seal(&self.crypto, Kind::JoinRequest, knock_key, &queue_id, rand::random(), &content)
             .map_err(Error::mls)?;
         self.knock(connection, queue_id, &sealed).await?;
-        self.db.execute("DELETE FROM join_knocks WHERE queue_id = ?", [queue_id])?;
+        // A group this device keeps no row for (an app asking by itself) has nothing to update.
+        // shortcut: a clock set back delays the next knock and never adds one; fine until the plugin has its clock-skew message.
+        self.db.execute(
+            "UPDATE join_knocks SET sent_at = ?, attempts = attempts + 1 WHERE queue_id = ?",
+            params![now() as i64, queue_id],
+        )?;
         Ok(())
     }
 
-    /// The groups a restore couldn't come back to and this device hasn't asked yet. [`Device::request_to_join`]
-    /// takes each off the list.
+    /// The groups a restore couldn't come back to, to knock on now: this device isn't in them, the last knock has
+    /// had its time and there haven't been too many. [`Device::request_to_join`] marks each as asked.
     pub fn pending_join_requests(&self) -> Result<Vec<SkippedGroup>, Error> {
-        let mut statement = self.db.prepare("SELECT queue_id, knock_key FROM join_knocks ORDER BY rowid")?;
-        let rows: Vec<(Vec<u8>, Vec<u8>)> =
-            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        // Joined by any path (a Welcome after the user said yes, a re-add, a member who added it by hand).
+        self.db.execute("DELETE FROM join_knocks WHERE queue_id IN (SELECT queue_id FROM groups)", [])?;
+        let mut statement = self.db.prepare(
+            "SELECT queue_id, knock_key FROM join_knocks WHERE attempts < ?1 AND sent_at + ?2 <= ?3 ORDER BY rowid",
+        )?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = statement
+            .query_map(params![KNOCK_TRIES, self.knock_every as i64, now() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
         rows.into_iter()
             .map(|(queue_id, knock_key)| Ok(SkippedGroup { queue_id: array(queue_id)?, knock_key: array(knock_key)? }))
             .collect()
+    }
+
+    /// The groups nobody let this device into: it knocked as many times as it will and the last knock has had its
+    /// time. Each is dropped from the list, and the user has to be added by hand. Returns their queue IDs.
+    pub fn abandoned_join_requests(&self) -> Result<Vec<[u8; 16]>, Error> {
+        self.db.execute("DELETE FROM join_knocks WHERE queue_id IN (SELECT queue_id FROM groups)", [])?;
+        let mut statement =
+            self.db.prepare("SELECT queue_id FROM join_knocks WHERE attempts >= ?1 AND sent_at + ?2 <= ?3")?;
+        let queues: Vec<Vec<u8>> = statement
+            .query_map(params![KNOCK_TRIES, self.knock_every as i64, now() as i64], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for queue in &queues {
+            self.db.execute("DELETE FROM join_knocks WHERE queue_id = ?", [queue])?;
+        }
+        queues.into_iter().map(array).collect()
     }
 
     /// The requests waiting for an answer.
@@ -78,9 +109,11 @@ impl Device {
             .collect()
     }
 
-    /// The user said no: the request is dropped.
+    /// The user said no: the request is dropped, and so is any later one from that device (it can't tell a no from
+    /// silence, so it would ask again and again).
     pub fn decline_join_request(&self, group: &[u8], device_id: [u8; 16]) -> Result<(), Error> {
         self.db.execute("DELETE FROM join_requests WHERE group_id = ? AND device_id = ?", params![group, device_id])?;
+        self.db.execute("INSERT OR IGNORE INTO join_declined VALUES (?, ?)", params![group, device_id])?;
         Ok(())
     }
 
@@ -181,6 +214,7 @@ impl Device {
             Some(count != 0)
         };
         let gone = known("SELECT count(*) FROM group_devices WHERE group_id = ? AND device_id = ?", group)?
+            || known("SELECT count(*) FROM join_declined WHERE group_id = ? AND device_id = ?", group)?
             || known("SELECT count(*) FROM revoked_devices WHERE user_id = ? AND device_id = ?", &credential.user_id)?
             || members.iter().any(|(_, c)| c.device_id == credential.device_id);
         (!gone).then_some(credential)
