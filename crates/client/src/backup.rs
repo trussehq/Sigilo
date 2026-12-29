@@ -813,6 +813,13 @@ impl Device {
                 None => skipped.push(SkippedGroup { queue_id, knock_key }),
             }
         }
+        // Kept, so that asking can wait for a mailbox and a token, and survive a restart.
+        for group in &skipped {
+            device.db.execute(
+                "INSERT OR REPLACE INTO join_knocks VALUES (?, ?)",
+                params![group.queue_id, group.knock_key],
+            )?;
+        }
         Ok(BoxRestored { device, identity, groups, skipped })
     }
 

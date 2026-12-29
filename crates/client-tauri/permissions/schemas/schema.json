@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the accept_join_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-accept-join-request",
+          "markdownDescription": "Enables the accept_join_request command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the accept_join_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-accept-join-request",
+          "markdownDescription": "Denies the accept_join_request command without any pre-configured scope."
+        },
+        {
           "description": "Enables the add_user command without any pre-configured scope.",
           "type": "string",
           "const": "allow-add-user",
@@ -365,6 +377,18 @@
           "type": "string",
           "const": "deny-create-recovery-key",
           "markdownDescription": "Denies the create_recovery_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the decline_join_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-decline-join-request",
+          "markdownDescription": "Enables the decline_join_request command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the decline_join_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-decline-join-request",
+          "markdownDescription": "Denies the decline_join_request command without any pre-configured scope."
         },
         {
           "description": "Enables the devices command without any pre-configured scope.",
@@ -535,10 +559,10 @@
           "markdownDescription": "Denies the use_recovery_key command without any pre-configured scope."
         },
         {
-          "description": "Messaging as the signed-in user. Seven commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-request-identity-key`\n- `allow-send`",
+          "description": "Messaging as the signed-in user. Eight commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-accept-join-request` lets a computer into a group, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-request-identity-key`\n- `allow-decline-join-request`\n- `allow-send`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Messaging as the signed-in user. Seven commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-request-identity-key`\n- `allow-send`"
+          "markdownDescription": "Messaging as the signed-in user. Eight commands are left out, because each gives away or takes away more than a message can:\n`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-accept-join-request` lets a computer into a group, `allow-trust-new-identity` accepts\nthat a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the\nwhole backup, `allow-use-recovery-key` sends what the backup holds to whoever\nknows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a\nscreen that asks the user first.\n\n#### This default permission set includes:\n\n- `allow-connect`\n- `allow-disconnect`\n- `allow-set-token`\n- `allow-lookup`\n- `allow-create-group`\n- `allow-add-user`\n- `allow-remove-user`\n- `allow-leave-group`\n- `allow-groups`\n- `allow-history`\n- `allow-devices`\n- `allow-request-identity-key`\n- `allow-decline-join-request`\n- `allow-send`"
         }
       ]
     }

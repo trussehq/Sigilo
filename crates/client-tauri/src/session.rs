@@ -193,6 +193,16 @@ pub enum Request {
     SendIdentityKey {
         device_id: String,
     },
+    /// The user said yes to a computer that asked to be added to a group (`joinRequested`).
+    AcceptJoinRequest {
+        group: String,
+        device_id: String,
+    },
+    /// The user said no: the request is dropped.
+    DeclineJoinRequest {
+        group: String,
+        device_id: String,
+    },
     /// Takes one of the user's other devices out of the directory's list and out of every group.
     RevokeDevice {
         device_id: String,
@@ -397,6 +407,7 @@ async fn sign_in(
         asking_identity: false,
         identity_asked: None,
         identity_requests: Vec::new(),
+        join_told: Default::default(),
     }))
 }
 
@@ -437,7 +448,6 @@ async fn restore(
     restored.device.keep_box_read_access(&access)?;
     let own = restored.device.self_group()?;
     let groups = restored.groups.iter().filter(|g| Some(*g) != own.as_ref()).count();
-    // shortcut: a group whose secrets the backup lacks isn't asked for again: the plugin has no join requests yet.
     let came_back = json!({ "groups": groups, "skipped": restored.skipped.len() });
     Ok((restored.device, came_back))
 }
@@ -477,6 +487,8 @@ struct Actor {
     identity_asked: Option<Instant>,
     /// Computers of the user that ask for the identity key, the last request of each, until the user answers.
     identity_requests: Vec<IdentityRequest>,
+    /// Join requests the application was told about.
+    join_told: std::collections::HashSet<(Vec<u8>, [u8; 16])>,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -652,6 +664,12 @@ impl Actor {
         if let Err(e) = self.join(mailbox).await {
             self.failed(None, e);
         }
+        if let Err(e) = self.ask_to_join(mailbox).await {
+            self.failed(None, e);
+        }
+        if let Err(e) = self.tell_join_requests() {
+            self.failed(None, e);
+        }
         if slow || self.dirty {
             self.back_up().await;
         }
@@ -690,6 +708,35 @@ impl Actor {
                 self.dirty = true;
                 self.emit(json!({ "type": "joined", "group": hex(&group) }));
                 self.listen(&group).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the groups a restore couldn't come back to, once each, as soon as there is a token for it (spec/04 §4.8).
+    async fn ask_to_join(&mut self, mailbox: [u8; 16]) -> Result<(), Error> {
+        let Some(connection) = self.connection.as_mut() else { return Ok(()) };
+        for group in self.device.pending_join_requests()? {
+            match self.device.request_to_join(connection, mailbox, group.queue_id, &group.knock_key, &[]).await {
+                Ok(()) => {}
+                Err(Error::NoToken) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the application of each request to join a group that is waiting for the user's answer, once.
+    fn tell_join_requests(&mut self) -> Result<(), Error> {
+        for request in self.device.join_requests()? {
+            if self.join_told.insert((request.group.clone(), request.device_id)) {
+                self.emit(json!({
+                    "type": "joinRequested",
+                    "group": hex(&request.group),
+                    "userId": hex(&request.user_id),
+                    "deviceId": hex(&request.device_id),
+                    "replaces": request.replaces.iter().map(|d| hex(d)).collect::<Vec<_>>(),
+                }));
             }
         }
         Ok(())
@@ -935,6 +982,18 @@ impl Actor {
                 self.device.approve_device(&self.directory, &identity, &request).await?;
                 // Bring it into the groups as soon as it has KeyPackages.
                 self.own_devices_done = None;
+                Ok(Value::Null)
+            }
+            Request::AcceptJoinRequest { group, device_id } => {
+                let (group, device_id) = (unhex(&group)?, id(&device_id)?);
+                self.device.accept_join_request(&self.directory, connection, &group, device_id).await?;
+                self.join_told.remove(&(group, device_id));
+                Ok(Value::Null)
+            }
+            Request::DeclineJoinRequest { group, device_id } => {
+                let (group, device_id) = (unhex(&group)?, id(&device_id)?);
+                self.device.decline_join_request(&group, device_id)?;
+                self.join_told.remove(&(group, device_id));
                 Ok(Value::Null)
             }
             Request::RequestIdentityKey => {

@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-decline-join-request"
+description = "Enables the decline_join_request command without any pre-configured scope."
+commands.allow = ["decline_join_request"]
+
+[[permission]]
+identifier = "deny-decline-join-request"
+description = "Denies the decline_join_request command without any pre-configured scope."
+commands.deny = ["decline_join_request"]

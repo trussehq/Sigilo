@@ -1,7 +1,7 @@
 ## Default Permission
 
-Messaging as the signed-in user. Seven commands are left out, because each gives away or takes away more than a message can:
-`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-trust-new-identity` accepts
+Messaging as the signed-in user. Eight commands are left out, because each gives away or takes away more than a message can:
+`allow-approve-device` lets another device read everything from then on, `allow-send-identity-key` gives another one the key that approves devices, `allow-accept-join-request` lets a computer into a group, `allow-trust-new-identity` accepts
 that a contact is who the directory now says, `allow-create-recovery-key` and `allow-change-recovery-key` hand out the key that opens the
 whole backup, `allow-use-recovery-key` sends what the backup holds to whoever
 knows the key typed there, and `allow-revoke-device` locks one of the user's computers out for good. Grant them only to a
@@ -21,6 +21,7 @@ screen that asks the user first.
 - `allow-history`
 - `allow-devices`
 - `allow-request-identity-key`
+- `allow-decline-join-request`
 - `allow-send`
 
 ## Permission Table
@@ -31,6 +32,32 @@ screen that asks the user first.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`sigilo:allow-accept-join-request`
+
+</td>
+<td>
+
+Enables the accept_join_request command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-accept-join-request`
+
+</td>
+<td>
+
+Denies the accept_join_request command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>
@@ -184,6 +211,32 @@ Enables the create_recovery_key command without any pre-configured scope.
 <td>
 
 Denies the create_recovery_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:allow-decline-join-request`
+
+</td>
+<td>
+
+Enables the decline_join_request command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`sigilo:deny-decline-join-request`
+
+</td>
+<td>
+
+Denies the decline_join_request command without any pre-configured scope.
 
 </td>
 </tr>

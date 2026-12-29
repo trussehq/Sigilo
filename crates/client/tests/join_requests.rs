@@ -73,11 +73,14 @@ async fn a_device_the_box_can_not_bring_back_asks_and_a_member_adds_it_when_the_
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].queue_id, s.ana.device.queue_id(&s.group).unwrap());
     let id = new.restored.device.device_id();
+    // The device keeps what it takes to ask, until it has.
+    assert_eq!(new.restored.device.pending_join_requests().unwrap(), skipped);
     new.restored
         .device
         .request_to_join(&mut new.connection, new.mailbox, skipped[0].queue_id, &skipped[0].knock_key, &[])
         .await
         .unwrap();
+    assert!(new.restored.device.pending_join_requests().unwrap().is_empty());
 
     // Only a member that may add users keeps it, and shows it: Bruno's other device may not, under this policy.
     s.bruno.receive(&s.group).await.unwrap();

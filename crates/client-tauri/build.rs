@@ -17,6 +17,8 @@ const COMMANDS: &[&str] = &[
     "use_recovery_key",
     "request_identity_key",
     "send_identity_key",
+    "accept_join_request",
+    "decline_join_request",
     "devices",
     "revoke_device",
 ];

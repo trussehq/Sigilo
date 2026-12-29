@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "trusted",
-  "description": "A window that asks the user first, so it may approve a device, trust a new identity, make or change the recovery key, use a new one, give the identity key to another computer or revoke a device.",
+  "description": "A window that asks the user first, so it may approve a device, trust a new identity, make or change the recovery key, use a new one, give the identity key to another computer, let one into a group or revoke a device.",
   "windows": ["trusted"],
   "permissions": [
     "sigilo:default",
@@ -11,6 +11,7 @@
     "sigilo:allow-change-recovery-key",
     "sigilo:allow-use-recovery-key",
     "sigilo:allow-send-identity-key",
+    "sigilo:allow-accept-join-request",
     "sigilo:allow-revoke-device"
   ]
 }

@@ -525,3 +525,56 @@ async fn an_approved_computer_gets_the_identity_key_when_the_user_says_it_is_a_p
     assert_eq!(second.ask(Request::RevokeDevice { device_id: lost }).await, Value::Null);
     assert_eq!(second.refused(Request::RequestIdentityKey).await, "refused");
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_group_the_backup_can_not_bring_back_asks_to_be_let_in_and_a_member_does_when_the_user_says_so() {
+    let services = services().await;
+    let (ana_is, bruno_is, carla_is) = (subject("ana"), subject("bruno"), subject("carla"));
+    let new_app = |who: &String| App::new(config(&services.delivery, &services.directory), &services.host, who);
+    let (ana_app, bruno_app, carla_app) = (new_app(&ana_is), new_app(&bruno_is), new_app(&carla_is));
+    let (mut ana, mut bruno, mut carla) = (ana_app.start().await, bruno_app.start().await, carla_app.start().await);
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    let bruno_id = ana.ask(Request::Lookup(bruno_is.clone())).await.as_str().unwrap().to_string();
+    ana.ask(Request::AddUser { group: group.clone(), user_id: bruno_id.clone() }).await;
+    bruno.event("joined").await;
+    let key = bruno.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    // Making a group writes everything to the backup, the group Ana made included.
+    bruno.ask(Request::CreateGroup).await;
+    bruno.session.take().unwrap().stop().await;
+
+    // The group moves on with a new key while Bruno's backup keeps the old one: Carla comes and is taken out.
+    let carla_id = ana.ask(Request::Lookup(carla_is)).await.as_str().unwrap().to_string();
+    ana.ask(Request::AddUser { group: group.clone(), user_id: carla_id.clone() }).await;
+    carla.event("joined").await;
+    ana.ask(Request::RemoveUser { group: group.clone(), user_id: carla_id }).await;
+
+    // Bruno comes back on a new computer: two groups in the backup, one it can't enter by itself.
+    let new = new_app(&bruno_is);
+    let mut back = new.start_with(key).await;
+    assert_eq!(back.status["restored"], json!({ "groups": 1, "skipped": 1 }));
+    let device = back.status["deviceId"].as_str().unwrap().to_string();
+
+    // It asked on its own. Ana is told who asks, and nothing is added until she says so.
+    let asked = ana.event("joinRequested").await;
+    assert_eq!(
+        (&asked["group"], &asked["userId"], &asked["deviceId"]),
+        (&json!(group), &json!(bruno_id), &json!(device))
+    );
+    assert_eq!(asked["replaces"], json!([]));
+    // Told once: the next upkeeps don't say it again while it waits.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    while let Ok(event) = ana.events.try_recv() {
+        assert_ne!(event["type"], "joinRequested", "{event}");
+    }
+    assert_eq!(
+        ana.refused(Request::AcceptJoinRequest { group: group.clone(), device_id: "09".repeat(16) }).await,
+        "refused"
+    );
+    ana.ask(Request::AcceptJoinRequest { group: group.clone(), device_id: device.clone() }).await;
+    assert_eq!(back.event("joined").await["group"], *group);
+    ana.ask(Request::Send { group: group.clone(), message: text("bienvenido") }).await;
+    assert_eq!(back.event("messages").await["messages"][0]["text"], "bienvenido");
+    // Answered: it is gone, and answering again is refused.
+    assert_eq!(ana.refused(Request::AcceptJoinRequest { group, device_id: device }).await, "refused");
+}

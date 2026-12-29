@@ -136,6 +136,16 @@ async fn send_identity_key(plugin: State<'_, Plugin>, device_id: String) -> Resu
 }
 
 #[tauri::command]
+async fn accept_join_request(plugin: State<'_, Plugin>, group: String, device_id: String) -> Result<Value, Failure> {
+    plugin.request(Request::AcceptJoinRequest { group, device_id }).await
+}
+
+#[tauri::command]
+async fn decline_join_request(plugin: State<'_, Plugin>, group: String, device_id: String) -> Result<Value, Failure> {
+    plugin.request(Request::DeclineJoinRequest { group, device_id }).await
+}
+
+#[tauri::command]
 async fn devices(plugin: State<'_, Plugin>) -> Result<Value, Failure> {
     plugin.request(Request::Devices).await
 }
@@ -177,6 +187,8 @@ pub fn init<R: Runtime>(config: Config) -> TauriPlugin<R> {
             use_recovery_key,
             request_identity_key,
             send_identity_key,
+            accept_join_request,
+            decline_join_request,
             devices,
             revoke_device
         ])

@@ -43,7 +43,20 @@ impl Device {
             [self.key_package(mailbox)?, revocations.to_vec().tls_serialize_detached().map_err(Error::mls)?].concat();
         let sealed = envelope::seal(&self.crypto, Kind::JoinRequest, knock_key, &queue_id, rand::random(), &content)
             .map_err(Error::mls)?;
-        self.knock(connection, queue_id, &sealed).await
+        self.knock(connection, queue_id, &sealed).await?;
+        self.db.execute("DELETE FROM join_knocks WHERE queue_id = ?", [queue_id])?;
+        Ok(())
+    }
+
+    /// The groups a restore couldn't come back to and this device hasn't asked yet. [`Device::request_to_join`]
+    /// takes each off the list.
+    pub fn pending_join_requests(&self) -> Result<Vec<SkippedGroup>, Error> {
+        let mut statement = self.db.prepare("SELECT queue_id, knock_key FROM join_knocks ORDER BY rowid")?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> =
+            statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        rows.into_iter()
+            .map(|(queue_id, knock_key)| Ok(SkippedGroup { queue_id: array(queue_id)?, knock_key: array(knock_key)? }))
+            .collect()
     }
 
     /// The requests waiting for an answer.
