@@ -1408,6 +1408,11 @@ impl Device {
                     self.leave(provider, &mut mls)?;
                     return Ok(Applied::Removed);
                 }
+                // The device that joined uploads the new GroupInfo, and if it dies before it does, nobody else
+                // would: every member that reads the commit puts one there too (spec/04 §4.6).
+                if external {
+                    self.db.execute("UPDATE groups SET group_info_stale = 1 WHERE group_id = ?", [group])?;
+                }
                 self.merged(&mls, &row.queue, rotation)?;
                 Ok(Applied::Commit)
             }

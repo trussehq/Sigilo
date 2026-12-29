@@ -19,6 +19,7 @@ use tauri_plugin_sigilo::{
     Config, Failure, IssuerConfig, Outgoing,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinHandle,
@@ -277,6 +278,145 @@ async fn a_user_who_lost_the_only_computer_comes_back_with_the_recovery_key() {
     assert!(again.ask(Request::Groups).await.as_array().unwrap().iter().any(|g| g["id"] == *other_group));
 }
 
+/// Ana with two groups that Bruno is in and a recovery key, and a new computer that has to restore them through
+/// a cable that can be cut.
+struct Coming {
+    services: Services,
+    cable: Cable,
+    bruno: Running,
+    _bruno_app: App,
+    key: String,
+    groups: [String; 2],
+    lost_device: Value,
+    new: App,
+}
+
+async fn lost_with_two_groups() -> Coming {
+    let services = services().await;
+    let cable = Cable::to(&services.delivery).await;
+    let (ana_is, bruno_is) = (subject("ana"), subject("bruno"));
+    let lost = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let bruno_app = App::new(config(&services.delivery, &services.directory), &services.host, &bruno_is);
+    let (mut ana, mut bruno) = (lost.start().await, bruno_app.start().await);
+    let key = ana.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    let bruno_id = ana.ask(Request::Lookup(bruno_is)).await.as_str().unwrap().to_string();
+    let mut groups = Vec::new();
+    for _ in 0..2 {
+        let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+        ana.ask(Request::AddUser { group: group.clone(), user_id: bruno_id.clone() }).await;
+        bruno.event("joined").await;
+        groups.push(group);
+    }
+    let lost_device = ana.status["deviceId"].clone();
+    ana.session.take().unwrap().stop().await;
+    // Only the computer that comes back goes through the cable.
+    let new = App::new(config(&cable.url, &services.directory), &services.host, &ana_is);
+    let groups = [groups.remove(0), groups.remove(0)];
+    Coming { services, cable, bruno, _bruno_app: bruno_app, key, groups, lost_device, new }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_restore_cut_between_groups_leaves_no_database_and_the_next_one_brings_every_group_back() {
+    use sigilo_proto::frames::RequestType;
+
+    let mut c = lost_with_two_groups().await;
+    let objects = c.services.store.count("boxes/");
+    // The link goes down when the third group is about to be asked for: the first two are joined, the third isn't.
+    c.cable.cut_before(RequestType::GetGroupInfo, 3);
+    let failed = c.new.try_start(Some(c.key.clone())).await.err().expect("the link was cut");
+    assert_eq!(failed.code, "transport", "{}", failed.message);
+    // No database is left that the next start could take for a computer that came back, and the backup wasn't touched.
+    assert_eq!(std::fs::read_dir(c.new.dir.path()).unwrap().count(), 0);
+    assert_eq!(c.services.store.count("boxes/"), objects);
+
+    // The next try goes through the same cable and brings every group back.
+    let mut back = c.new.start_with(c.key.clone()).await;
+    assert_eq!(back.status["restored"], json!({ "groups": 2, "skipped": 0 }));
+    assert_ne!(back.status["deviceId"], c.lost_device);
+    // (The device the failed try added to the first group, which nobody will ever see again, stays there: it is
+    // taken out when devices that are never seen are, which isn't done yet.)
+    for group in &c.groups {
+        let message = format!("de vuelta en {}", &group[..4]);
+        back.ask(Request::Send { group: group.clone(), message: text(&message) }).await;
+        assert_eq!(c.bruno.event("messages").await["messages"][0]["text"], message.as_str());
+        c.bruno.ask(Request::Send { group: group.clone(), message: text("que bueno") }).await;
+        assert_eq!(back.event("messages").await["messages"][0]["text"], "que bueno");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_database_left_by_a_restore_that_never_finished_is_not_taken_for_a_computer_that_came_back() {
+    let services = services().await;
+    let app = App::new(config(&services.delivery, &services.directory), &services.host, &subject("ana"));
+    let mut ana = app.start().await;
+    let key = ana.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    let device = ana.status["deviceId"].clone();
+    ana.session.take().unwrap().stop().await;
+
+    // What a restore leaves when it is killed: a database that is there, and the note that it never finished.
+    let database = std::fs::read_dir(app.dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "db"))
+        .unwrap();
+    let mut marker = database.as_os_str().to_owned();
+    marker.push(".restoring");
+    std::fs::write(&marker, []).unwrap();
+
+    // Without the recovery key it is a computer waiting to be approved, not the one it was: the database is gone.
+    assert_eq!(app.start().await.status["state"], "needsApproval");
+    // With it, everything comes back from the backup as a new device, and the note is gone.
+    let back = app.start_with(key).await;
+    assert_eq!(back.status["restored"], json!({ "groups": 1, "skipped": 0 }));
+    assert_ne!(back.status["deviceId"], device);
+    assert_eq!(back.ask(Request::Groups).await[0]["id"], *group);
+    assert!(!std::path::Path::new(&marker).exists());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_restore_whose_link_is_closed_with_a_goodbye_halfway_fails_like_one_that_is_cut() {
+    use sigilo_proto::frames::RequestType;
+
+    let c = lost_with_two_groups().await;
+    // The service shuts the link down as it is about to be asked for the last group: that one isn't skipped, the
+    // whole restore fails and can be tried again.
+    c.cable.close_before(RequestType::GetGroupInfo, 3);
+    let failed = c.new.try_start(Some(c.key.clone())).await.err().expect("the link was closed");
+    assert_eq!(failed.code, "transport", "{}", failed.message);
+    assert_eq!(std::fs::read_dir(c.new.dir.path()).unwrap().count(), 0);
+    let back = c.new.start_with(c.key.clone()).await;
+    assert_eq!(back.status["restored"], json!({ "groups": 2, "skipped": 0 }));
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_restore_cut_after_a_group_was_joined_and_before_it_was_published_still_brings_it_back() {
+    use sigilo_proto::frames::RequestType;
+
+    let mut c = lost_with_two_groups().await;
+    // The link goes down after the third group's commit is in the queue, and before the GroupInfo that goes with it.
+    c.cable.cut_before(RequestType::PutGroupInfo, 3);
+    let failed = c.new.try_start(Some(c.key.clone())).await.err().expect("the link was cut");
+    assert_eq!(failed.code, "transport", "{}", failed.message);
+    assert_eq!(std::fs::read_dir(c.new.dir.path()).unwrap().count(), 0);
+
+    // Bruno reads the commit that got in and puts the GroupInfo the failed try never did, so that the next try is
+    // built on the epoch the group is in: without it, that one loses to the commit that got in and the device is
+    // left out of the group without a word.
+    wait_for_members(&c.bruno, &c.groups[1], 3).await;
+    let back = c.new.start_with(c.key.clone()).await;
+    assert_eq!(back.status["restored"], json!({ "groups": 2, "skipped": 0 }));
+    for group in &c.groups {
+        let message = format!("de vuelta en {}", &group[..4]);
+        back.ask(Request::Send { group: group.clone(), message: text(&message) }).await;
+        assert_eq!(c.bruno.event("messages").await["messages"][0]["text"], message.as_str());
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_recovery_key_needs_a_user_with_something_to_come_back_to_and_a_device_that_holds_the_identity() {
@@ -415,6 +555,48 @@ struct Cable {
     links: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// How many more connections it lets through.
     room: Arc<AtomicUsize>,
+    /// Cuts the link once, when the client is about to send the `n`th request of a type ([`Cable::cut_before`]).
+    fuse: Arc<Mutex<Option<Fuse>>>,
+}
+
+/// The request type to cut before, how many of them to let through first plus one, and whether the cut says
+/// goodbye (a WebSocket close frame) or just drops the link.
+type Fuse = (u8, usize, bool);
+
+/// The type of the request a client's WebSocket frame holds: its payload is the request ID (8 bytes) and then the
+/// type, and a client masks it.
+///
+/// shortcut: it reads the first bytes of what the client wrote, which is the start of a frame for the small
+/// requests the tests cut before; upgrade it if a test cuts before one big enough to arrive in pieces.
+fn request_type(chunk: &[u8]) -> Option<u8> {
+    // Binary frames only: the HTTP upgrade that starts a connection begins with "GET".
+    if chunk.first()? & 0x0f != 2 {
+        return None;
+    }
+    let head = 2 + match chunk.get(1)? & 0x7f {
+        126 => 2,
+        127 => 8,
+        _ => 0,
+    };
+    let mask = chunk.get(head..head + 4)?;
+    // Byte 8 of the payload: 8 is a multiple of 4, so it is masked with the first byte of the mask.
+    Some(chunk.get(head + 4 + 8)? ^ mask[0])
+}
+
+/// Whether this is the request the fuse waits for, and if so whether the cut is a polite one.
+fn cut_here(fuse: &Mutex<Option<Fuse>>, chunk: &[u8]) -> Option<bool> {
+    let mut fuse = fuse.lock().unwrap();
+    let polite = match fuse.as_mut() {
+        Some((kind, left, polite)) if request_type(chunk) == Some(*kind) => {
+            *left -= 1;
+            (*left == 0).then_some(*polite)
+        }
+        _ => None,
+    };
+    if polite.is_some() {
+        *fuse = None;
+    }
+    polite
 }
 
 impl Cable {
@@ -426,20 +608,48 @@ impl Cable {
         let open = links.clone();
         let room = Arc::new(AtomicUsize::new(usize::MAX));
         let gate = room.clone();
+        let fuse: Arc<Mutex<Option<Fuse>>> = Arc::default();
+        let burnt = fuse.clone();
         tokio::spawn(async move {
-            while let Ok((mut near, _)) = listener.accept().await {
+            while let Ok((near, _)) = listener.accept().await {
                 // Past the room it has, a connection is closed at once: the client sees the service gone.
                 if gate.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err() {
                     continue;
                 }
-                let server = server.clone();
+                let (server, fuse) = (server.clone(), burnt.clone());
                 open.lock().unwrap().push(tokio::spawn(async move {
-                    let mut far = TcpStream::connect(server).await.unwrap();
-                    let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+                    let far = TcpStream::connect(server).await.unwrap();
+                    let ((mut from_client, mut to_client), (mut from_server, mut to_server)) =
+                        (near.into_split(), far.into_split());
+                    // The request that trips the fuse never reaches the service, and the link closes.
+                    let up = async {
+                        let mut chunk = vec![0u8; 1 << 16];
+                        loop {
+                            let n = from_client.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return false;
+                            }
+                            if let Some(polite) = cut_here(&fuse, &chunk[..n]) {
+                                return polite;
+                            }
+                            if to_server.write_all(&chunk[..n]).await.is_err() {
+                                return false;
+                            }
+                        }
+                    };
+                    let polite = tokio::select! {
+                        polite = up => polite,
+                        _ = tokio::io::copy(&mut from_server, &mut to_client) => false,
+                    };
+                    if polite {
+                        // A close frame with nothing in it, as the service sends when it shuts down.
+                        let _ = to_client.write_all(&[0x88, 0x00]).await;
+                        let _ = to_client.shutdown().await;
+                    }
                 }));
             }
         });
-        Self { url, links, room }
+        Self { url, links, room, fuse }
     }
 
     /// Lets `connections` more through, and none after them until [`Cable::open`].
@@ -449,6 +659,17 @@ impl Cable {
 
     fn open(&self) {
         self.allow(usize::MAX);
+    }
+
+    /// Cuts the link, once, just before the client sends the `nth` request of this type from now on: the service
+    /// has answered every request before it and never hears that one.
+    fn cut_before(&self, kind: sigilo_proto::frames::RequestType, nth: usize) {
+        *self.fuse.lock().unwrap() = Some((kind as u8, nth, false));
+    }
+
+    /// Like [`Cable::cut_before`], but the link is closed with a goodbye and not dropped.
+    fn close_before(&self, kind: sigilo_proto::frames::RequestType, nth: usize) {
+        *self.fuse.lock().unwrap() = Some((kind as u8, nth, true));
     }
 
     fn cut(&self) {

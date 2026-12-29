@@ -47,6 +47,7 @@ What the code does today against the specification, and what it leaves for later
 - `history`, `file` and `settings` entries, and the handover of the history writer (09 §9.3). *shortcut*
 - Which writer key belongs to which device is the app's to know: the box doesn't say (`delete_box_entries_of` takes a device ID, `remove_box_writer` a key). A personal device remembers, locally, the (at most three) keys it registered per terminal, to keep the box to that; no API exposes them yet, so revoking a terminal doesn't take its keys out by itself.
 - `Device::restore` takes over the device it is told to. Whether that device is lost, and not stolen or in use, is for the app to decide (04 §4.6).
+- A restore that fails halfway leaves, in each group it had joined, a leaf of a device that never appears in the directory, and in the box one writer key nobody can remove (it can't tell which one was its own after the database is deleted), which counts against the box's 64. The next try is a new device and works. *shortcut*; the plugin deletes the half-made database, and one that a kill or a timeout leaves is deleted at the next `connect` (`<database>.restoring`).
 - A group whose queue key rotated after the last entry isn't rejoined by a restore: it is left in `skipped` and the device asks with a join request.
 
 **Join requests (04 §4.8)**

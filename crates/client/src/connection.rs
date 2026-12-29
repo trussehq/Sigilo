@@ -125,7 +125,9 @@ async fn receive(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> Res
             return Ok(bytes.to_vec());
         }
     }
-    Err(Error::Refused("connection closed"))
+    // The link is gone, which is not the service refusing anything: callers that treat a refusal as "no" (a restore
+    // that skips a group it can't open) must not take it for one.
+    Err(Error::Transport("connection closed".into()))
 }
 
 #[cfg(test)]

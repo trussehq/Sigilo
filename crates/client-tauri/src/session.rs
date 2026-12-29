@@ -340,6 +340,13 @@ async fn sign_in(
     let path = data_dir.join(format!("{}.db", hex(&user_id)));
     let key = (config.key)(&user_id).map_err(|e| Failure::new("key", e))?;
     let mut restored = None;
+    // A restore that was cut short (a timeout, a crash) left a database that is missing what the backup had: it is
+    // not a device that came back, and it holds nothing that isn't in the backup.
+    let unfinished = restore_marker(&path);
+    if unfinished.exists() {
+        remove_database(&path);
+        let _ = std::fs::remove_file(&unfinished);
+    }
     let mut device = match Device::open(&path, &key) {
         Ok(device) => device,
         // No device in it yet. A wrong key ends up here too and is refused again below.
@@ -444,12 +451,15 @@ async fn restore(
         .map_err(|_| Failure::new("transport", "the delivery service didn't answer"))??;
     // What is here has no device in it, or the key above is wrong (and this fails): either way it holds nothing to
     // lose, and a restore that stopped half way would leave a device that is missing groups.
+    let marker = restore_marker(path);
+    std::fs::write(&marker, []).map_err(|e| Failure::new("store", e.to_string()))?;
     Device::request_approval(path, key, user_id)?;
     remove_database(path);
     let restored = match Device::restore(path, key, &mut connection, &access, None).await {
         Ok(restored) => restored,
         Err(e) => {
             remove_database(path);
+            let _ = std::fs::remove_file(&marker);
             return Err(match e {
                 // An unknown box and a wrong key answer alike (spec/05).
                 Error::Server(Status::BadSignature) => {
@@ -465,7 +475,15 @@ async fn restore(
     let own = restored.device.self_group()?;
     let groups = restored.groups.iter().filter(|g| Some(*g) != own.as_ref()).count();
     let came_back = json!({ "groups": groups, "skipped": restored.skipped.len() });
+    let _ = std::fs::remove_file(&marker);
     Ok((restored.device, came_back))
+}
+
+/// The file that says a restore into `path` hasn't finished: written before it starts, removed when it ends.
+fn restore_marker(path: &std::path::Path) -> PathBuf {
+    let mut marker = path.as_os_str().to_owned();
+    marker.push(".restoring");
+    marker.into()
 }
 
 fn remove_database(path: &std::path::Path) {

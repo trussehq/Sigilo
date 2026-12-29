@@ -781,6 +781,10 @@ impl Device {
     ///
     /// Only what the oldest identity entry vouches for counts: a device that can write to the box could write an
     /// identity entry of its own, but it can't write an older one.
+    ///
+    /// shortcut: if it fails halfway, the writer key it registered stays in the box (nothing says which one was its
+    /// own once the database is gone) and, in each group it had joined, so does the leaf of a device the directory
+    /// never saw; the next try is another new device, and it works. Upgrade when devices nobody sees are removed.
     pub async fn restore(
         path: &Path,
         key: &[u8; 32],
