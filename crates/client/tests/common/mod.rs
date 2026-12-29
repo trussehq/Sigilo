@@ -196,7 +196,7 @@ impl Person {
 }
 
 pub fn from(sender: [u8; 16], content: &[u8]) -> Received {
-    Received { sender, content: content.to_vec(), event: sigilo_client::Event::Message }
+    Received { sender, device_id: [0; 16], content: content.to_vec(), event: sigilo_client::Event::Message }
 }
 
 /// The delivery service with tokens on, and the issuer that makes them. The names are what both are configured with.

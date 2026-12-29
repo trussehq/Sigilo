@@ -80,6 +80,12 @@ CREATE TABLE IF NOT EXISTS identity_requests (public_key BLOB PRIMARY KEY, secre
 CREATE TABLE IF NOT EXISTS box_key_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
 -- the writer keys this device made to ask for a place in the new box, until the answer comes (spec/09 §9.6)
 CREATE TABLE IF NOT EXISTS box_writer_requests (public_key BLOB PRIMARY KEY, secret BLOB NOT NULL);
+-- the writer keys this personal device registered in a box for a terminal's request, so that it keeps at most three
+-- per device (spec/09 §9.6)
+CREATE TABLE IF NOT EXISTS box_writers_given (
+    box_id BLOB NOT NULL, device_id BLOB NOT NULL, writer_key BLOB NOT NULL,
+    PRIMARY KEY (box_id, writer_key)
+);
 -- anonymous tokens fetched and not yet spent (spec/07)
 CREATE TABLE IF NOT EXISTS tokens (token BLOB PRIMARY KEY, fetched_at INTEGER NOT NULL);
 -- the backup box this device writes to (spec/09): its writer key, and the seeds only a personal device keeps

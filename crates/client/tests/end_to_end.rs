@@ -77,7 +77,7 @@ impl Phone {
 }
 
 fn from(sender: [u8; 16], content: &[u8]) -> Received {
-    Received { sender, content: content.to_vec(), event: sigilo_client::Event::Message }
+    Received { sender, device_id: [0; 16], content: content.to_vec(), event: sigilo_client::Event::Message }
 }
 
 #[tokio::test]

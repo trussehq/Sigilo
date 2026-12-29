@@ -457,3 +457,144 @@ async fn a_terminal_gets_a_place_in_the_new_box_from_a_personal_device_and_from_
         0
     );
 }
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_terminal_cant_ask_for_the_identity_key_in_the_name_of_another_device() {
+    use sigilo_proto::mls::{IdentityRequest, SelfMessage, SELF_IDENTITY_REQUEST};
+    use tls_codec::VLBytes;
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    let own = terminal.device.self_group().unwrap().unwrap();
+
+    // Every device of the self group reads every message: the terminal asks as the tablet, with a key of its own,
+    // so that the user, shown "the tablet asks", would seal the identity key to the terminal.
+    terminal.device.receive(&mut terminal.connection, &own).await.unwrap();
+    let forged = IdentityRequest { device_id: tablet.device.device_id(), public_key: VLBytes::new(vec![5; 32]) };
+    let message = SelfMessage::encode(SELF_IDENTITY_REQUEST, &forged);
+    terminal.device.send(&mut terminal.connection, &own, &message).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert!(answered.identity_requests.is_empty(), "{:?}", answered.identity_requests);
+
+    // What each device says for itself still arrives.
+    terminal.device.request_identity_key(&mut terminal.connection).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.identity_requests.len(), 1);
+    assert_eq!(answered.identity_requests[0].device_id, terminal.device.device_id());
+}
+
+/// The writer keys the delivery service holds for a box.
+async fn writer_keys_in(box_id: [u8; 16]) -> Vec<Vec<u8>> {
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&database).await.unwrap();
+    sqlx::query_scalar("SELECT writer_key FROM box_writers WHERE box_id = $1")
+        .bind(&box_id[..])
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+}
+
+async fn writers_in(box_id: [u8; 16]) -> usize {
+    writer_keys_in(box_id).await.len()
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_terminal_has_three_writer_keys_in_the_box_at_most_and_asks_for_itself_only() {
+    use sigilo_client::{new_recovery_key, recovery_access};
+    use sigilo_proto::mls::{BoxWriteFor, BoxWriterRequest, SelfMessage, SELF_BOX_WRITER, SELF_BOX_WRITER_REQUEST};
+    use tls_codec::{Deserialize, VLBytes};
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    let own = phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut terminal = enroll(&services, &mut phone).await;
+    let mut other_terminal = enroll(&services, &mut phone).await;
+    let access = recovery_access(&new_recovery_key()).unwrap();
+    phone.device.create_box(&mut phone.connection, &access).await.unwrap();
+    let box_id = access.box_id;
+    let before = writers_in(box_id).await;
+
+    // A terminal that asks again and again, as one that never gets its answer does: every request is answered, and
+    // what stays registered for it is the three it can still use, the newest.
+    let mut given: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..5 {
+        terminal.device.request_box_writer(&mut terminal.connection).await.unwrap();
+        let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+        assert_eq!(answered.box_writers_added, 1);
+        given.extend(
+            terminal
+                .device
+                .receive(&mut terminal.connection, &own)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|m| SelfMessage::tls_deserialize_exact(&m.content).ok())
+                .filter(|m| m.kind == SELF_BOX_WRITER)
+                .filter_map(|m| BoxWriteFor::tls_deserialize_exact(m.body.as_slice()).ok())
+                .filter(|a| a.device_id == terminal.device.device_id())
+                .map(|a| a.writer_key.as_slice().to_vec()),
+        );
+    }
+    assert_eq!(writers_in(box_id).await, before + 3);
+    assert_eq!(given.len(), 5);
+    let held = writer_keys_in(box_id).await;
+    assert_eq!(given.iter().map(|k| held.contains(k)).collect::<Vec<_>>(), [false, false, true, true, true]);
+
+    // A terminal that asks in the name of another device is not answered, and takes no place in the box.
+    let forged = BoxWriterRequest {
+        device_id: terminal.device.device_id(),
+        writer_key: VLBytes::new(SigningKey::from_bytes(&rand::random()).verifying_key().to_bytes().to_vec()),
+    };
+    other_terminal.device.receive(&mut other_terminal.connection, &own).await.unwrap();
+    let message = SelfMessage::encode(SELF_BOX_WRITER_REQUEST, &forged);
+    other_terminal.device.send(&mut other_terminal.connection, &own, &message).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 0);
+    assert_eq!(writers_in(box_id).await, before + 3);
+
+    // What each device asks for itself is still answered, and the terminal's own three are not touched.
+    other_terminal.device.request_box_writer(&mut other_terminal.connection).await.unwrap();
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 1);
+    assert_eq!(writers_in(box_id).await, before + 4);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_full_box_and_a_bad_key_leave_a_request_unanswered_and_the_rest_of_the_self_group_read() {
+    use sigilo_client::{new_recovery_key, recovery_access};
+    use sigilo_proto::mls::{BoxWriterRequest, SelfMessage, SELF_BOX_WRITER_REQUEST};
+    use tls_codec::VLBytes;
+
+    // The box holds the phone's own key and one more.
+    let services = services_with(sigilo_server::Limits { box_writers: 2, ..Default::default() }, None).await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    let own = phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut terminal = enroll(&services, &mut phone).await;
+    let mut other = enroll(&services, &mut phone).await;
+    let access = recovery_access(&new_recovery_key()).unwrap();
+    phone.device.create_box(&mut phone.connection, &access).await.unwrap();
+
+    terminal.device.request_box_writer(&mut terminal.connection).await.unwrap();
+    // Not a point of the curve: the delivery service refuses it as malformed.
+    let not_a_key = (0u8..).map(|n| [n; 32]).find(|k| ed25519_dalek::VerifyingKey::from_bytes(k).is_err()).unwrap();
+    other.device.receive(&mut other.connection, &own).await.unwrap();
+    let junk = BoxWriterRequest { device_id: other.device.device_id(), writer_key: VLBytes::new(not_a_key.to_vec()) };
+    other.device.send(&mut other.connection, &own, &SelfMessage::encode(SELF_BOX_WRITER_REQUEST, &junk)).await.unwrap();
+    // The box is full now: this one finds no room.
+    terminal.device.request_box_writer(&mut terminal.connection).await.unwrap();
+    // And behind the three, a request that is answered at any time.
+    other.device.request_identity_key(&mut other.connection).await.unwrap();
+
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 1);
+    assert_eq!(answered.identity_requests.len(), 1);
+}

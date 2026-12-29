@@ -178,6 +178,9 @@ pub async fn delete_box_entries_of(
 const BOX_REQUEST_LABEL: &[u8] = b"Sigilo v0 box key request";
 const BOX_KEY_LABEL: &[u8] = b"Sigilo v0 box key";
 const BOX_WRITER_LABEL: &[u8] = b"Sigilo v0 box writer";
+/// The writer keys a personal device keeps registered in a box for one other device: the three a terminal keeps of its
+/// own requests, so that nothing it can still use is taken out, and no more than it can use.
+const WRITER_KEYS_PER_DEVICE: i64 = 3;
 
 /// What [`Device::change_recovery_key`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,25 +557,33 @@ impl Device {
     }
 
     /// Registers the writer key of a [`BoxWriterRequest`] in the box this device reads, and says so to the device
-    /// that asked. Returns whether it did. A request from a device that isn't in the self group, or that this
-    /// device can't register for (it reads a box that is gone), is dropped.
+    /// that asked. Returns whether it did. `sender` is the device the group says sent it: a device asks for itself,
+    /// and a request that names another is dropped. So is one from a device that isn't in the self group, one this
+    /// device can't register for (it reads a box that is gone, or that has its limit of writers) and one that
+    /// isn't a key. At most [`WRITER_KEYS_PER_DEVICE`] keys stay registered for a device: older ones are taken out.
     pub(crate) async fn answer_box_writer(
         &mut self,
         connection: &mut Connection,
         own: &[u8],
+        sender: [u8; 16],
         request: &BoxWriterRequest,
     ) -> Result<bool, Error> {
         use ed25519_dalek::Signer as _;
         let (Some(access), Some(identity)) = (self.box_read_access()?, self.identity_key()?) else { return Ok(false) };
         let Ok(writer) = <[u8; 32]>::try_from(request.writer_key.as_slice()) else { return Ok(false) };
-        if request.device_id == self.device_id()
+        if request.device_id != sender
+            || request.device_id == self.device_id()
             || !self.view(own)?.members.iter().any(|(_, c)| c.device_id == request.device_id)
         {
             return Ok(false);
         }
         match add_box_writer(connection, &access, &writer).await {
             Ok(()) => {}
-            Err(Error::Server(Status::BadSignature)) => return Ok(false),
+            // The box is gone, has all the writers it may, or this isn't a key: nothing to answer, and the rest of
+            // the self group is read all the same.
+            Err(Error::Server(Status::BadSignature | Status::QuotaExceeded | Status::Malformed)) => {
+                return Ok(false);
+            }
             Err(e) => return Err(e),
         }
         let write = access.write_access(&self.crypto, CIPHERSUITE.hpke_config()).map_err(backup_error)?;
@@ -589,6 +600,29 @@ impl Device {
             signature: VLBytes::new(identity.sign(&text).to_bytes().to_vec()),
         };
         self.send(connection, own, &SelfMessage::encode(SELF_BOX_WRITER, &body)).await?;
+        // shortcut: only the keys this device registered are known to it, so a personal device that was off keeps
+        // no row for what another one registered; upgrade when the box can list its writers.
+        self.db.execute(
+            "INSERT OR IGNORE INTO box_writers_given VALUES (?, ?, ?)",
+            params![access.box_id, request.device_id, writer],
+        )?;
+        let old: Vec<Vec<u8>> = {
+            let mut statement = self.db.prepare(
+                "SELECT writer_key FROM box_writers_given WHERE box_id = ? AND device_id = ? \
+                 ORDER BY rowid DESC LIMIT -1 OFFSET ?",
+            )?;
+            let rows =
+                statement.query_map(params![access.box_id, request.device_id, WRITER_KEYS_PER_DEVICE], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        for key in old {
+            // A key that can't be taken out now is tried again with the next request of that device.
+            remove_box_writer(connection, &access, &array(key.clone())?).await?;
+            self.db.execute(
+                "DELETE FROM box_writers_given WHERE box_id = ? AND writer_key = ?",
+                params![access.box_id, key],
+            )?;
+        }
         Ok(true)
     }
 

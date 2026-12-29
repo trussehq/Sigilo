@@ -45,7 +45,7 @@ What the code does today against the specification, and what it leaves for later
 - The recovery key as words, and reading it back: the SDK hands over 32 bytes and the app shows them (09 §9.1).
 - Changing the recovery key (09 §9.6): the new access reaches the user's personal devices through the self group (kinds 4 and 5), and a shared terminal gets its writer key registered in the new box (kinds 6 and 7). The SDK doesn't ask on its own: the application calls `request_box_key` (personal) or `request_box_writer` (terminal); the plugin does the first, and has no terminal with a backup.
 - `history`, `file` and `settings` entries, and the handover of the history writer (09 §9.3). *shortcut*
-- Which writer key belongs to which device is the app's to know: the box doesn't say (`delete_box_entries_of` takes a device ID, `remove_box_writer` a key).
+- Which writer key belongs to which device is the app's to know: the box doesn't say (`delete_box_entries_of` takes a device ID, `remove_box_writer` a key). A personal device remembers, locally, the (at most three) keys it registered per terminal, to keep the box to that; no API exposes them yet, so revoking a terminal doesn't take its keys out by itself.
 - `Device::restore` takes over the device it is told to. Whether that device is lost, and not stolen or in use, is for the app to decide (04 §4.6).
 - A group whose queue key rotated after the last entry isn't rejoined by a restore: it is left in `skipped` and the device asks with a join request.
 

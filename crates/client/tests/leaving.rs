@@ -45,7 +45,7 @@ fn sorted(mut ids: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
 }
 
 fn left(user_id: [u8; 16]) -> Received {
-    Received { sender: user_id, content: Vec::new(), event: Event::Left }
+    Received { sender: user_id, device_id: [0; 16], content: Vec::new(), event: Event::Left }
 }
 
 #[tokio::test]

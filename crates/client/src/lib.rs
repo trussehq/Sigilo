@@ -123,12 +123,23 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Received {
+    /// The sender's user.
     pub sender: [u8; 16],
+    /// The sender's device, as the group authenticates it: what a message says about who sent it isn't to be trusted.
+    pub device_id: [u8; 16],
     pub content: Vec<u8>,
     pub event: Event,
 }
+
+// What was said and by which user is what callers compare; the device is for those who must tell devices apart.
+impl PartialEq for Received {
+    fn eq(&self, other: &Self) -> bool {
+        (self.sender, &self.content, self.event) == (other.sender, &other.content, other.event)
+    }
+}
+impl Eq for Received {}
 
 /// What a [`Received`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1323,7 +1334,12 @@ impl Device {
             ProcessedMessageContent::ApplicationMessage(content) if ephemeral => {
                 // Nothing is kept: a device that didn't hear it never will.
                 let content = content.into_bytes();
-                Ok(Applied::Message(Received { sender: sender.user_id, content, event: Event::Ephemeral }))
+                Ok(Applied::Message(Received {
+                    sender: sender.user_id,
+                    device_id: sender.device_id,
+                    content,
+                    event: Event::Ephemeral,
+                }))
             }
             ProcessedMessageContent::ApplicationMessage(content) => {
                 let content = content.into_bytes();
@@ -1331,7 +1347,12 @@ impl Device {
                     "INSERT INTO messages (group_id, seq, sender, content) VALUES (?, ?, ?, ?)",
                     params![group, item.seq as i64, sender.user_id, content],
                 )?;
-                Ok(Applied::Message(Received { sender: sender.user_id, content, event: Event::Message }))
+                Ok(Applied::Message(Received {
+                    sender: sender.user_id,
+                    device_id: sender.device_id,
+                    content,
+                    event: Event::Message,
+                }))
             }
             // A commit that expires would reach some members and not others: it only goes in lasting envelopes.
             ProcessedMessageContent::StagedCommitMessage(_) if ephemeral => Err(Failure::Skip),
@@ -2176,7 +2197,12 @@ impl Device {
         Ok(if new == 0 {
             Applied::Skipped
         } else {
-            Applied::Message(Received { sender: credential.user_id, content: Vec::new(), event: Event::Left })
+            Applied::Message(Received {
+                sender: credential.user_id,
+                device_id: credential.device_id,
+                content: Vec::new(),
+                event: Event::Left,
+            })
         })
     }
 
@@ -2372,8 +2398,8 @@ impl Device {
     ) -> Result<Answered, Error> {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
         let mut answered = Answered::default();
-        for message in self.receive(connection, &own).await? {
-            let Some(message) = SelfMessage::tls_deserialize_exact(&message.content).ok() else { continue };
+        for received in self.receive(connection, &own).await? {
+            let Some(message) = SelfMessage::tls_deserialize_exact(&received.content).ok() else { continue };
             match message.kind {
                 SELF_READD => {
                     let Ok(readd) = ReAdd::tls_deserialize_exact(message.body.as_slice()) else { continue };
@@ -2385,8 +2411,9 @@ impl Device {
                 }
                 SELF_IDENTITY_REQUEST => {
                     let Ok(request) = IdentityRequest::tls_deserialize_exact(message.body.as_slice()) else { continue };
-                    // Only a device of the self group, which is every sender here, and not this one.
-                    if request.device_id != self.device_id() {
+                    // A device asks for itself: the group says who sent this, `device_id` is only what the sender
+                    // says, and every device of the self group, a shared terminal too, can write anything.
+                    if request.device_id != self.device_id() && request.device_id == received.device_id {
                         answered.identity_requests.push(request);
                     }
                 }
@@ -2410,7 +2437,7 @@ impl Device {
                         continue;
                     };
                     answered.box_writers_added +=
-                        usize::from(self.answer_box_writer(connection, &own, &request).await?);
+                        usize::from(self.answer_box_writer(connection, &own, received.device_id, &request).await?);
                 }
                 SELF_BOX_WRITER => {
                     let Ok(answer) = BoxWriteFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
