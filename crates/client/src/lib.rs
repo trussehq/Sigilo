@@ -1825,7 +1825,13 @@ pub struct Answered {
     pub box_writers_added: usize,
     /// This device got a place in the new box, and writes to it now.
     pub box_writer_received: bool,
+    /// What stopped it, if it did (the directory didn't answer, the connection closed): the rest of the fields are
+    /// what it did before that. The message that failed is out of the inbox, and the ones after it wait there.
+    pub stopped: Option<Error>,
 }
+
+/// What [`Device::remove_with_proofs`] finds when the leaves it was to remove are gone already.
+const ALREADY_OUT: &str = "the leaves to remove are gone already";
 
 /// A group's leaves, this device's own among them, and the host removal key in its policy.
 struct View {
@@ -2004,11 +2010,22 @@ impl Device {
         revoked.dedup();
         let received = self
             .change(connection, group, |this, provider, mls, _| {
-                let leaves = proofs.iter().map(|(leaf, _)| *leaf).collect();
-                let data = CommitData { proofs: proofs.into_iter().map(|(_, proof)| proof).collect() };
+                // `change` read the group first: another member may have taken some of these out since they were
+                // chosen, and a removal of a leaf that is gone isn't a commit.
+                let present: Vec<_> = devices(mls).into_iter().map(|(leaf, _)| leaf).collect();
+                let (leaves, proofs): (Vec<_>, Vec<_>) =
+                    proofs.into_iter().filter(|(l, _)| present.contains(l)).unzip();
+                if leaves.is_empty() {
+                    return Err(Error::Refused(ALREADY_OUT));
+                }
+                let data = CommitData { proofs };
                 this.stage_removal(provider, mls, leaves, data.tls_serialize_detached().map_err(Error::mls)?)
             })
-            .await?;
+            .await;
+        let received = match received {
+            Err(Error::Refused(ALREADY_OUT)) => return Ok(Vec::new()),
+            other => other?,
+        };
         self.note_emptied(group, &revoked)?;
         Ok(received)
     }
@@ -2435,15 +2452,29 @@ impl Device {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
         let mut answered = Answered::default();
         self.receive(connection, &own).await?;
-        // One at a time, each out of the inbox before it is answered: one that fails isn't tried again forever.
+        // What was answered before one that fails stays answered: the application is told of it all the same.
+        answered.stopped = self.answer_inbox(directory, connection, &own, &mut answered).await.err();
+        Ok(answered)
+    }
+
+    /// The inbox of the self group, one message at a time, each out of the inbox before it is answered: one that
+    /// fails isn't tried again forever, and the ones after it wait for the next call.
+    async fn answer_inbox(
+        &mut self,
+        directory: &Directory,
+        connection: &mut Connection,
+        own: &[u8],
+        answered: &mut Answered,
+    ) -> Result<(), Error> {
         while let Some((from, content)) = self.next_self_message()? {
             let Some(message) = SelfMessage::tls_deserialize_exact(&content).ok() else { continue };
             match message.kind {
                 SELF_READD => {
                     let Ok(readd) = ReAdd::tls_deserialize_exact(message.body.as_slice()) else { continue };
-                    match self.re_add(directory, connection, readd.group_id.as_slice(), readd.device_id, &own).await {
+                    match self.re_add(directory, connection, readd.group_id.as_slice(), readd.device_id, own).await {
                         Ok(()) => answered.readded.push(readd.group_id.as_slice().to_vec()),
-                        Err(Error::Refused(_) | Error::Removed) => {}
+                        // This device can't read that group either: the one that asks asks again, or another answers.
+                        Err(Error::Refused(_) | Error::Removed | Error::KeyOutdated) => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -2470,16 +2501,16 @@ impl Device {
                 SELF_IDENTITY_KEY => {
                     let Ok(sealed) = IdentityKeyFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
                     answered.identity_key_received |=
-                        sealed.device_id == self.device_id() && self.take_identity_key(&own, &sealed)?;
+                        sealed.device_id == self.device_id() && self.take_identity_key(own, &sealed)?;
                 }
                 SELF_BOX_REQUEST => {
                     let Ok(request) = BoxKeyRequest::tls_deserialize_exact(message.body.as_slice()) else { continue };
-                    answered.box_keys_sent += usize::from(self.answer_box_request(connection, &own, &request).await?);
+                    answered.box_keys_sent += usize::from(self.answer_box_request(connection, own, &request).await?);
                 }
                 SELF_BOX_KEY => {
                     let Ok(sealed) = BoxKeyFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
                     if sealed.device_id == self.device_id() {
-                        answered.box_key_received |= self.take_box_key(connection, &own, &sealed).await?;
+                        answered.box_key_received |= self.take_box_key(connection, own, &sealed).await?;
                     }
                 }
                 SELF_BOX_WRITER_REQUEST => {
@@ -2487,7 +2518,7 @@ impl Device {
                         continue;
                     };
                     answered.box_writers_added +=
-                        usize::from(self.answer_box_writer(connection, &own, from, &request).await?);
+                        usize::from(self.answer_box_writer(connection, own, from, &request).await?);
                 }
                 SELF_BOX_WRITER => {
                     let Ok(answer) = BoxWriteFor::tls_deserialize_exact(message.body.as_slice()) else { continue };
@@ -2498,7 +2529,7 @@ impl Device {
                 _ => {}
             }
         }
-        Ok(answered)
+        Ok(())
     }
 
     /// The oldest thing the self group said that this device hasn't looked at, and forgets it.

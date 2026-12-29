@@ -857,8 +857,12 @@ impl Device {
                         joined = Some(group);
                         break;
                     }
+                    // A GroupInfo that doesn't read is no reason to stop: any member of the group can publish one.
                     Err(
-                        Error::Server(Status::BadSignature | Status::NotFound) | Error::KeyOutdated | Error::Refused(_),
+                        Error::Server(Status::BadSignature | Status::NotFound)
+                        | Error::KeyOutdated
+                        | Error::Refused(_)
+                        | Error::Mls(_),
                     ) => {}
                     Err(e) => return Err(e),
                 }

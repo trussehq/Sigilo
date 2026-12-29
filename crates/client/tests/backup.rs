@@ -81,6 +81,71 @@ async fn a_lost_phone_comes_back_from_the_recovery_key_and_talks_again() {
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_group_info_nobody_can_read_leaves_that_group_for_the_user_to_ask_about_and_not_the_rest() {
+    use sigilo_proto::{
+        backup::BoxGroupBody,
+        crypto::resync_secret,
+        envelope::{seal, Kind},
+    };
+    use tls_codec::Deserialize as _;
+
+    let services = services().await;
+    let (mut ana, mut bruno) = (Person::new(&services, "ana").await, Person::new(&services, "bruno").await);
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    let (spoiled, fine) = (
+        ana.device.create_group(&mut ana.connection).await.unwrap(),
+        ana.device.create_group(&mut ana.connection).await.unwrap(),
+    );
+    for group in [&spoiled, &fine] {
+        ana.device.add_user(&ana.directory, &mut ana.connection, group, bruno.user_id).await.unwrap();
+    }
+    bruno.join().await;
+    ana.device.keep_identity_key(&ana.identity).unwrap();
+    let access = recovery_access(&new_recovery_key()).unwrap();
+    ana.device.create_box(&mut ana.connection, &access).await.unwrap();
+    ana.device.back_up(&mut ana.connection).await.unwrap();
+
+    // Bruno is a member, and the slot takes what a member puts in it: something that is no GroupInfo, sealed with
+    // the key of the queue as it is now.
+    let queue = ana.device.queue_id(&spoiled).unwrap();
+    let secret = read_box(&mut ana.connection, &access)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|i| i.entry_type == BoxEntryType::Group)
+        .filter_map(|i| BoxGroupBody::tls_deserialize_exact(&i.body).ok())
+        .find(|b| b.queue_id[..] == queue[..])
+        .expect("the group is in the box")
+        .rotation_secret;
+    let crypto = openmls_libcrux_crypto::CryptoProvider::new().unwrap();
+    let junk = seal(
+        &crypto,
+        Kind::GroupInfo,
+        &resync_secret(&crypto, secret.as_slice()),
+        &queue,
+        rand::random(),
+        b"not a GroupInfo",
+    )
+    .unwrap();
+    let pool = sqlx::PgPool::connect(&std::env::var("SIGILO_TEST_DATABASE_URL").unwrap()).await.unwrap();
+    let changed = sqlx::query("UPDATE group_infos SET envelope = $2 WHERE queue_id = $1")
+        .bind(queue)
+        .bind(junk)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+
+    // The restore brings back the group that reads, and says which one it couldn't.
+    let (restored, _connection, _dir) = restore(&services, &access, Some(ana.device.device_id())).await;
+    assert!(restored.groups.contains(&fine));
+    assert!(!restored.groups.contains(&spoiled));
+    let skipped: Vec<_> = restored.skipped.iter().map(|g| g.queue_id.to_vec()).collect();
+    assert_eq!(skipped, vec![queue]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_new_device_can_come_back_from_the_box_as_another_device_of_the_user() {
     let services = services().await;
     let (mut ana, mut bruno) = (Person::new(&services, "ana").await, Person::new(&services, "bruno").await);

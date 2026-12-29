@@ -162,6 +162,83 @@ async fn a_device_that_lost_a_group_while_it_was_off_is_put_back_by_another_devi
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn what_was_answered_before_a_request_that_fails_is_not_lost_and_what_comes_after_waits() {
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let group = phone.device.create_group(&mut phone.connection).await.unwrap();
+    let mut tablet = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+
+    // The tablet asks for the identity key; then the terminal asks to be put back in a group, which the phone
+    // can't do while the directory doesn't answer; then the terminal asks for the key too.
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    terminal.device.ask_to_be_added_again(&mut terminal.connection, &group).await.unwrap();
+    terminal.device.request_identity_key(&mut terminal.connection).await.unwrap();
+    let away = Directory::new("http://127.0.0.1:1", "x");
+    let answered = phone.device.answer_other_devices(&away, &mut phone.connection).await.unwrap();
+    assert!(answered.stopped.is_some());
+    let asked: Vec<_> = answered.identity_requests.iter().map(|r| r.device_id).collect();
+    assert_eq!(asked, vec![tablet.device.device_id()], "what came before it is there, and not what comes after");
+
+    // The next time, the one that failed is gone and the one after it is answered.
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert!(answered.stopped.is_none(), "{:?}", answered.stopped);
+    assert!(answered.readded.is_empty());
+    let asked: Vec<_> = answered.identity_requests.iter().map(|r| r.device_id).collect();
+    assert_eq!(asked, vec![terminal.device.device_id()]);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_request_to_put_a_device_back_in_a_group_this_one_cant_read_either_doesnt_stop_the_rest() {
+    let services = services().await;
+    let mut ana = Person::new(&services, "ana").await;
+    let (mut bruno, mut carla) = (Person::new(&services, "bruno").await, Person::new(&services, "carla").await);
+    ana.device.keep_identity_key(&ana.identity).unwrap();
+    ana.device.create_self_group(&mut ana.connection).await.unwrap();
+    let group = ana.device.create_group(&mut ana.connection).await.unwrap();
+    for other in [&bruno, &carla] {
+        ana.device.add_user(&ana.directory, &mut ana.connection, &group, other.user_id).await.unwrap();
+    }
+    let mut tablet = enroll(&services, &mut ana).await;
+    let mut terminal = enroll(&services, &mut ana).await;
+    ana.device.add_own_devices(&ana.directory, &mut ana.connection).await.unwrap();
+    let tablet_group = tablet.join().await;
+    bruno.join().await;
+    carla.join().await;
+    tablet.receive(&tablet_group).await.unwrap();
+
+    // The tablet is off while two people leave, for longer than the delivery service keeps the keys that were replaced.
+    for leaver in [bruno.user_id, carla.user_id] {
+        ana.device.remove(&mut ana.connection, &group, leaver, None).await.unwrap();
+    }
+    let database = std::env::var("SIGILO_TEST_DATABASE_URL").unwrap();
+    let pool = sqlx::PgPool::connect(&database).await.unwrap();
+    let queue = ana.device.queue_id(&group).unwrap().to_vec();
+    for expire in [
+        "UPDATE queues SET prev_valid_until = 0 WHERE queue_id = $1",
+        "UPDATE old_queue_keys SET valid_until = 0 WHERE queue_id = $1",
+    ] {
+        sqlx::query(expire).bind(&queue).execute(&pool).await.unwrap();
+    }
+    assert!(matches!(tablet.receive(&tablet_group).await, Err(Error::KeyOutdated)));
+
+    // The tablet asks for the identity key and gets it; then the terminal asks to be put back in that group, which
+    // the tablet can't do: it can't read it either.
+    tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    let answered = ana.device.answer_other_devices(&ana.directory, &mut ana.connection).await.unwrap();
+    ana.device.send_identity_key(&mut ana.connection, &answered.identity_requests[0]).await.unwrap();
+    terminal.device.ask_to_be_added_again(&mut terminal.connection, &group).await.unwrap();
+    let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
+    assert!(answered.stopped.is_none(), "{:?}", answered.stopped);
+    assert!(answered.identity_key_received);
+    assert!(answered.readded.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn the_identity_key_reaches_only_the_personal_device_that_asked_and_the_user_allowed() {
     let services = services().await;
     let mut phone = Person::new(&services, "ana").await;

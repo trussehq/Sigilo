@@ -854,7 +854,9 @@ impl Actor {
             }
         }
         let Some(own) = self.device.self_group()? else { return Ok(()) };
-        let answered = self.device.answer_other_devices(&self.directory, connection).await?;
+        let mut answered = self.device.answer_other_devices(&self.directory, connection).await?;
+        // What it answered before it stopped is told to the application first.
+        let stopped = answered.stopped.take();
         for declined in answered.identity_declined {
             if !self.nos.hear(declined.device_id, declined.public_key.as_slice()) {
                 continue;
@@ -888,6 +890,9 @@ impl Actor {
             self.backup_closed = false;
             self.dirty = true;
             (self.events)(json!({ "type": "backupReopened" }));
+        }
+        if let Some(stopped) = stopped {
+            return Err(stopped);
         }
         if due(self.own_devices_done, self.config.poll_every * OWN_DEVICES_EVERY) {
             let user = self.device.user_id;
@@ -956,11 +961,6 @@ impl Actor {
             Ok(Ok(())) => {
                 self.identity_asked = Some(Instant::now());
                 self.identity_asks += 1;
-            }
-            // The key came, and what said so was lost on the way (an error in the same read): it is held, and it stops.
-            Ok(Err(Error::Refused(_))) if self.device.identity_key().is_ok_and(|key| key.is_some()) => {
-                self.asking_identity = false;
-                (self.events)(json!({ "type": "identityKeyReceived" }));
             }
             // No group of the user's computers yet, or no token old enough: at the next tick.
             Ok(Err(Error::Refused(_) | Error::NoToken)) => {}

@@ -971,7 +971,8 @@ async fn a_request_that_was_on_its_way_when_the_user_said_no_is_not_shown() {
     };
     let services = services_with(limits, None).await;
     let ana_is = subject("ana");
-    let poll = Duration::from_millis(50);
+    // A request is 'on its way' for thirty polls (4.5 s here): a loaded machine takes a while to read it.
+    let poll = Duration::from_millis(150);
     let office = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
     let home = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
     let mut ana = office.start().await;

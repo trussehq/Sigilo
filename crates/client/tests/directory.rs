@@ -128,3 +128,104 @@ async fn revoked_and_removed_devices_are_taken_out_of_the_groups() {
     let again = ana.device.add_user(&ana.directory, &mut ana.connection, &group, carla.user_id).await;
     assert_eq!(again.unwrap(), []);
 }
+
+/// A directory that answers like `real`, except that its first answer waits until `open` is told to go, and says
+/// through `arrived` that someone is waiting.
+async fn directory_that_waits_once(
+    real: &str,
+    arrived: std::sync::Arc<tokio::sync::Notify>,
+    open: std::sync::Arc<tokio::sync::Notify>,
+) -> String {
+    use axum::{
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, Method, StatusCode, Uri},
+        routing::any,
+        Router,
+    };
+    use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+
+    struct Proxy {
+        real: String,
+        arrived: Arc<tokio::sync::Notify>,
+        open: Arc<tokio::sync::Notify>,
+        waited: AtomicBool,
+    }
+    async fn forward(
+        State(proxy): State<Arc<Proxy>>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, Bytes) {
+        if !proxy.waited.swap(true, Ordering::SeqCst) {
+            proxy.arrived.notify_one();
+            proxy.open.notified().await;
+        }
+        let url = format!("{}{}", proxy.real, uri.path_and_query().map_or("", |p| p.as_str()));
+        let mut request = reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap(), url)
+            .body(body);
+        for name in ["authorization", "content-type"] {
+            if let Some(value) = headers.get(name) {
+                request = request.header(name, value.as_bytes());
+            }
+        }
+        let answer = request.send().await.unwrap();
+        (StatusCode::from_u16(answer.status().as_u16()).unwrap(), answer.bytes().await.unwrap())
+    }
+
+    let proxy =
+        Arc::new(Proxy { real: real.trim_end_matches('/').into(), arrived, open, waited: AtomicBool::new(false) });
+    let router = Router::new().fallback(any(forward)).with_state(proxy);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn two_members_that_take_out_the_same_revoked_device_dont_make_the_slower_one_fail() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let services = services().await;
+    let (mut ana, mut bruno, mut carla) = (
+        Person::new(&services, "ana").await,
+        Person::new(&services, "bruno").await,
+        Person::new(&services, "carla").await,
+    );
+    let group = ana.device.create_group(&mut ana.connection).await.unwrap();
+    for user in [bruno.user_id, carla.user_id] {
+        ana.device.add_user(&ana.directory, &mut ana.connection, &group, user).await.unwrap();
+    }
+    let (bruno_group, _) = (bruno.join().await, carla.join().await);
+    let mut carla2 = carla.another_device(&services, "tablet").await;
+    ana.device.add_user(&ana.directory, &mut ana.connection, &group, carla.user_id).await.unwrap();
+    carla2.join().await;
+    bruno.receive(&bruno_group).await.unwrap();
+    carla.directory.revoke(&carla.identity, carla.user_id, carla2.device.device_id(), now()).await.unwrap();
+
+    // Bruno has read the group and asked the directory what was revoked; before the directory answers, Ana takes
+    // the revoked device out. When the answer comes, the leaf Bruno meant to remove isn't there.
+    let (arrived, open) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let slow = Directory::new(
+        &directory_that_waits_once(&services.directory, arrived.clone(), open.clone()).await,
+        &services.host.token(&bruno.subject, false),
+    );
+    let bruno_removes = bruno.device.remove_revoked_devices(&slow, &mut bruno.connection, &bruno_group);
+    let ana_removes = async {
+        arrived.notified().await;
+        let done = ana.device.remove_revoked_devices(&ana.directory, &mut ana.connection, &group).await;
+        open.notify_one();
+        done
+    };
+    let (bruno_done, ana_done) = tokio::join!(bruno_removes, ana_removes);
+    ana_done.unwrap();
+    // It read Ana's commit, and had nothing left to remove.
+    bruno_done.unwrap();
+    // The group goes on.
+    ana.send(&group, b"sin la tablet").await;
+    assert_eq!(bruno.receive(&bruno_group).await.unwrap(), [from(ana.user_id, b"sin la tablet")]);
+}

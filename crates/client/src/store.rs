@@ -121,7 +121,6 @@ CREATE TABLE IF NOT EXISTS join_requests (
 );
 -- groups a restore couldn't come back to, until this device is in them: when the last knock went and how many did
 -- (spec/04 §4.8)
--- shortcut: no migration, the table is one commit old and nothing has shipped; ALTER TABLE once a release carries it.
 CREATE TABLE IF NOT EXISTS join_knocks (
     queue_id BLOB PRIMARY KEY, knock_key BLOB NOT NULL,
     sent_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0
@@ -191,5 +190,19 @@ pub fn open(path: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
     db.pragma_update(None, "secure_delete", "ON").map_err(store_error)?;
     SqliteStorageProvider::<Json, &mut Connection>::new(&mut db).run_migrations().map_err(store_error)?;
     db.execute_batch(SCHEMA).map_err(store_error)?;
+    // `CREATE TABLE IF NOT EXISTS` leaves a table of an older version as it was: the columns added since go here.
+    add_column(&db, "join_knocks", "sent_at", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(&db, "join_knocks", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(db)
+}
+
+/// Adds `column` to `table` if it isn't there. Only for names and definitions written in this file.
+fn add_column(db: &Connection, table: &str, column: &str, definition: &str) -> Result<(), Error> {
+    let there: i64 = db
+        .query_row("SELECT count(*) FROM pragma_table_info(?) WHERE name = ?", [table, column], |r| r.get(0))
+        .map_err(store_error)?;
+    if there == 0 {
+        db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}")).map_err(store_error)?;
+    }
+    Ok(())
 }
