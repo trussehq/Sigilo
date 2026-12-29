@@ -624,6 +624,58 @@ async fn what_the_self_group_says_is_answered_even_if_another_operation_read_it_
     assert!(answered.identity_requests.is_empty());
 }
 
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_personal_device_that_is_behind_on_the_backup_does_not_answer_a_terminal_and_a_current_one_does() {
+    use sigilo_client::{new_recovery_key, read_box, recovery_access};
+    use sigilo_proto::frames::Status;
+
+    let services = services().await;
+    let mut phone = Person::new(&services, "ana").await;
+    phone.device.keep_identity_key(&phone.identity).unwrap();
+    phone.device.create_self_group(&mut phone.connection).await.unwrap();
+    let mut stale = enroll(&services, &mut phone).await;
+    let mut terminal = enroll(&services, &mut phone).await;
+    let old = recovery_access(&new_recovery_key()).unwrap();
+    phone.device.create_box(&mut phone.connection, &old).await.unwrap();
+    phone.device.back_up(&mut phone.connection).await.unwrap();
+    stale.device.keep_identity_key(&stale.identity).unwrap();
+    stale.device.join_box(&mut stale.connection, &old, true).await.unwrap();
+    terminal.device.join_box(&mut terminal.connection, &old, false).await.unwrap();
+
+    // The key changes and only the phone hears of it: the old box is gone, `stale` still reads it, and the
+    // terminal is shut out.
+    let new = recovery_access(&new_recovery_key()).unwrap();
+    assert!(phone.device.change_recovery_key(&mut phone.connection, &new).await.unwrap().old_box_deleted);
+    assert_eq!(stale.device.box_read_access().unwrap(), Some(old.clone()));
+    let gone = read_box(&mut stale.connection, &old).await;
+    assert!(matches!(gone, Err(Error::Server(Status::BadSignature))), "{gone:?}");
+    terminal.device.create_group(&mut terminal.connection).await.unwrap();
+    let closed = terminal.device.back_up(&mut terminal.connection).await;
+    assert!(matches!(closed, Err(Error::Server(Status::BadSignature))), "{closed:?}");
+    terminal.device.request_box_writer(&mut terminal.connection).await.unwrap();
+
+    // Only the device that is behind reads the request: its box is gone, so it registers nothing and says nothing.
+    let answered = stale.device.answer_other_devices(&stale.directory, &mut stale.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 0);
+    let answered = terminal.device.answer_other_devices(&terminal.directory, &mut terminal.connection).await.unwrap();
+    assert!(!answered.box_writer_received);
+    assert_eq!(terminal.device.box_write_access().unwrap().unwrap().box_id, old.box_id);
+    let closed = terminal.device.back_up(&mut terminal.connection).await;
+    assert!(matches!(closed, Err(Error::Server(Status::BadSignature))), "{closed:?}");
+
+    // The current device answers, and the terminal writes in the new box.
+    let answered = phone.device.answer_other_devices(&phone.directory, &mut phone.connection).await.unwrap();
+    assert_eq!(answered.box_writers_added, 1);
+    let answered = terminal.device.answer_other_devices(&terminal.directory, &mut terminal.connection).await.unwrap();
+    assert!(answered.box_writer_received);
+    assert!(terminal.device.box_read_access().unwrap().is_none());
+    assert_eq!(terminal.device.box_write_access().unwrap().unwrap().box_id, new.box_id);
+    assert!(terminal.device.back_up(&mut terminal.connection).await.unwrap() > 0);
+    let items = read_box(&mut phone.connection, &new).await.unwrap();
+    assert!(items.iter().any(|i| i.credential.device_id == terminal.device.device_id()));
+}
+
 /// The writer keys the delivery service holds for a box.
 async fn writer_keys_in(box_id: [u8; 16]) -> Vec<Vec<u8>> {
     let database = std::env::var("SIGILO_TEST_DATABASE_URL").unwrap();

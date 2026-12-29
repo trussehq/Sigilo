@@ -578,6 +578,10 @@ impl Device {
     /// and a request that names another is dropped. So is one from a device that isn't in the self group, one this
     /// device can't register for (it reads a box that is gone, or that has its limit of writers) and one that
     /// isn't a key. At most [`WRITER_KEYS_PER_DEVICE`] keys stay registered for a device: older ones are taken out.
+    ///
+    /// shortcut: a device that still reads a box that wasn't deleted ([`ChangedKey::old_box_deleted`] was false)
+    /// registers the terminal there and answers with it, and the terminal can't tell it from the current one; the
+    /// old box can't be deleted later yet, so upgrade when it can.
     pub(crate) async fn answer_box_writer(
         &mut self,
         connection: &mut Connection,

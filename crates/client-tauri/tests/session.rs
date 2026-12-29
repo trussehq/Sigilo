@@ -368,6 +368,47 @@ async fn a_revoked_computer_is_out_of_the_list_and_of_every_group_at_once() {
     assert_eq!(home.try_start(None).await.err().expect("revoked").code, "revoked");
 }
 
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_computer_revoked_while_it_was_off_is_refused_at_sign_in_before_it_reaches_anything() {
+    let services = services().await;
+    // The computer that will be revoked reaches the delivery service through a cable that counts its connections.
+    let cable = Cable::to(&services.delivery).await;
+    let (ana_is, bruno_is) = (subject("ana"), subject("bruno"));
+    let office = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let home = App::new(config(&cable.url, &services.directory), &services.host, &ana_is);
+    let bruno_app = App::new(config(&services.delivery, &services.directory), &services.host, &bruno_is);
+    let (ana, mut bruno) = (office.start().await, bruno_app.start().await);
+    let group = ana.ask(Request::CreateGroup).await.as_str().unwrap().to_string();
+    ana.ask(Request::AddUser { group: group.clone(), user_id: bruno.user_id() }).await;
+    bruno.event("joined").await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    second.event("joined").await;
+    wait_for_members(&bruno, &group, 3).await;
+    let other = second.status["deviceId"].as_str().unwrap().to_string();
+
+    // The computer goes off, and only then is it revoked. The group moves on without it.
+    second.session.take().unwrap().stop().await;
+    let before = cable.links.lock().unwrap().len();
+    assert!(before > 0, "it did connect while it was on");
+    ana.ask(Request::RevokeDevice { device_id: other }).await;
+    wait_for_members(&bruno, &group, 2).await;
+
+    // Back on, it is refused before it reaches anything. `start` is called here to keep the channel of events.
+    let (sender, mut events) = mpsc::unbounded_channel::<Value>();
+    let sink = Box::new(move |event| drop(sender.send(event)));
+    let refused =
+        Session::start(home.config.clone(), home.dir.path().to_path_buf(), home.token.clone(), None, sink).await;
+    assert_eq!(refused.err().expect("revoked").code, "revoked");
+    // No event was told and nothing is left running that could tell one later.
+    let end = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.expect("the channel is let go");
+    assert!(end.is_none(), "{end:?}");
+    // It never connected to the delivery service: no mailbox, token, KeyPackages or self group.
+    assert_eq!(cable.links.lock().unwrap().len(), before);
+}
+
 /// Forwards to the delivery service until cut.
 struct Cable {
     url: String,
