@@ -43,3 +43,21 @@ fn a_database_from_before_a_member_looked_at_the_group_info_slot_opens_with_the_
     drop(Device::open(&path, &key).unwrap());
     open().execute_batch("SELECT group_info_check_at FROM groups").unwrap();
 }
+
+#[test]
+fn a_database_from_before_a_device_knew_whether_its_external_commit_won_opens_with_the_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, key) = (dir.path().join("device.db"), [7u8; 32]);
+    drop(Device::create(&path, &key, &ed25519_dalek::SigningKey::from_bytes(&rand::random()), [1; 16]).unwrap());
+    let open = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "key", format!("x'{}'", key.map(|b| format!("{b:02x}")).concat())).unwrap();
+        db
+    };
+
+    open()
+        .execute_batch("ALTER TABLE groups DROP COLUMN epoch_seq; ALTER TABLE groups DROP COLUMN unconfirmed")
+        .unwrap();
+    drop(Device::open(&path, &key).unwrap());
+    open().execute_batch("SELECT epoch_seq, unconfirmed FROM groups").unwrap();
+}

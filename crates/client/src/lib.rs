@@ -213,6 +213,10 @@ struct GroupRow {
     pending_external: Option<Vec<u8>>,
     group_info_stale: bool,
     active: bool,
+    /// The queue's sequence number of the commit that began this device's epoch; `None`: not known.
+    epoch_seq: Option<u64>,
+    /// An external commit of ours whose win isn't confirmed yet (spec/04 §4.6).
+    unconfirmed: bool,
 }
 
 enum Applied {
@@ -569,7 +573,7 @@ impl Device {
         self.db
             .query_row(
                 "SELECT queue_id, knock_key, rotation_secret, next_rotation_secret, cursor, pending_commit, \
-                 pending_external, group_info_stale, active FROM groups WHERE group_id = ?",
+                 pending_external, group_info_stale, active, epoch_seq, unconfirmed FROM groups WHERE group_id = ?",
                 [group],
                 |r| {
                     Ok((
@@ -583,6 +587,8 @@ impl Device {
                             pending_external: r.get(6)?,
                             group_info_stale: r.get(7)?,
                             active: r.get(8)?,
+                            epoch_seq: r.get::<_, Option<i64>>(9)?.map(|seq| seq as u64),
+                            unconfirmed: r.get(10)?,
                         },
                     ))
                 },
@@ -1022,7 +1028,7 @@ impl Device {
 
     /// Returns what arrived and whether this device's own pending commit won.
     async fn sync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(Vec<Received>, bool), Error> {
-        let (mut received, mut won, mut published) = (Vec::new(), false, false);
+        let (mut received, mut won, mut published, mut read_any) = (Vec::new(), false, false, false);
         loop {
             if !self.group_row(group)?.active {
                 return Err(Error::Removed);
@@ -1032,8 +1038,10 @@ impl Device {
             // An external commit that moved this device on and isn't in the queue yet.
             if let Some(commit) = &row.pending_external {
                 let seq = self.publish_kind(connection, group, &row, Kind::ExternalCommit, commit).await?;
+                // Its epoch began here. Whether it won isn't known until something another device sent opens in it.
                 self.db.execute(
-                    "UPDATE groups SET cursor = ?, pending_external = NULL WHERE group_id = ?",
+                    "UPDATE groups SET cursor = ?1, pending_external = NULL, epoch_seq = ?1, unconfirmed = 1 \
+                     WHERE group_id = ?2",
                     params![seq as i64, group],
                 )?;
                 continue;
@@ -1069,10 +1077,18 @@ impl Device {
                     published = true;
                     continue;
                 }
+                // Something arrived that this device can't open since its external commit: either members that
+                // hadn't read the commit yet, or the branch that beat it. The slot tells which (spec/04 §4.6).
+                if read_any && row.unconfirmed && self.lost_the_race(connection, &row, group).await? {
+                    read_any = false;
+                    self.resync(connection, group).await?;
+                    continue;
+                }
                 self.upload_group_info(connection, group).await?;
                 self.deliver_welcome(connection, group).await?;
                 return Ok((received, won));
             }
+            read_any = true;
             for item in items {
                 match self.apply(group, &item)? {
                     Applied::Message(message) => received.push(message),
@@ -1133,6 +1149,8 @@ impl Device {
             .map_err(Error::mls)?
             .tls_serialize_detached()
             .map_err(Error::mls)?;
+        // The sequence number the epoch began at goes in front, 0 if this device doesn't know it (spec/04 §4.6).
+        let info = [&row.epoch_seq.unwrap_or(0).to_be_bytes()[..], &info].concat();
         let secret = self.resync_secrets(&row).swap_remove(0);
         let envelope =
             envelope::seal(&self.crypto, Kind::GroupInfo, &secret, &row.queue.queue_id, rand::random(), &info)
@@ -1164,28 +1182,55 @@ impl Device {
             Err(Error::Server(Status::BadSignature)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        let opened = self.resync_secrets(row).iter().find_map(|secret| {
-            envelope::open(&self.crypto, secret, &row.queue.queue_id, &envelope)
+        let mine = self.load(&self.provider(), group)?.epoch();
+        Ok(match self.slot_of(row, &envelope) {
+            None => true,
+            Some((began, epoch)) => {
+                // An earlier epoch, or this one begun by a commit that came after ours: the branch that lost.
+                epoch < mine || (epoch == mine && row.epoch_seq.is_some_and(|ours| began > ours))
+            }
+        })
+    }
+
+    /// The sequence number the slot's epoch began at (0: the device that put it there didn't know) and the epoch.
+    /// `None` if nothing opens it or it isn't a GroupInfo.
+    fn slot_of(&self, row: &GroupRow, envelope: &[u8]) -> Option<(u64, GroupEpoch)> {
+        let (_, content) = self.resync_secrets(row).iter().find_map(|secret| {
+            envelope::open(&self.crypto, secret, &row.queue.queue_id, envelope)
                 .ok()
                 .filter(|(k, _)| *k == Kind::GroupInfo)
-        });
-        let epoch =
-            opened.and_then(|(_, info)| MlsMessageIn::tls_deserialize_exact(info).ok()).and_then(
-                |message| match message.extract() {
-                    MlsMessageBodyIn::GroupInfo(info) => Some(info.group_context().epoch()),
-                    _ => None,
-                },
-            );
-        let mine = self.load(&self.provider(), group)?.epoch();
-        Ok(epoch.is_none_or(|epoch| epoch < mine))
+        })?;
+        let (began, info) = content.split_first_chunk::<8>()?;
+        let MlsMessageBodyIn::GroupInfo(info) = MlsMessageIn::tls_deserialize_exact(info).ok()?.extract() else {
+            return None;
+        };
+        Some((u64::from_be_bytes(*began), info.group_context().epoch()))
+    }
+
+    /// Whether the slot shows that this device's external commit lost: a GroupInfo of the epoch it is in, begun by a
+    /// commit that came earlier in the queue than the device's own. Two branches can't begin the same epoch at the
+    /// same place, and the queue's order says which one the group took (spec/04 §4.6).
+    async fn lost_the_race(&self, connection: &mut Connection, row: &GroupRow, group: &[u8]) -> Result<bool, Error> {
+        let Some(ours) = row.epoch_seq else { return Ok(false) };
+        let request = frames::GetGroupInfo { queue_id: row.queue.queue_id };
+        let envelope = match connection.request(RequestType::GetGroupInfo, &request, Some(&self.auth(row))).await {
+            Ok(envelope) => envelope,
+            Err(Error::Server(Status::NotFound | Status::BadSignature)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let Some((began, epoch)) = self.slot_of(row, &envelope) else { return Ok(false) };
+        Ok(epoch == self.load(&self.provider(), group)?.epoch() && began != 0 && began < ours)
     }
 
     /// Comes back to a group after being away for longer than its queue keeps things: takes the
     /// GroupInfo from the slot and sends an external commit that replaces this device's old leaf with
     /// a new one, with the same signature key (spec/04 §4.6). What was said meanwhile isn't recovered.
     ///
-    /// shortcut: the device doesn't check that its commit beat a competing one for the same epoch. If
-    /// it lost, nothing it reads opens and the next `receive` resyncs again; spec/04 §4.10 asks how to know.
+    /// The device can't read the commit that may have beaten its own, so `lost_the_race` finds out from the
+    /// slot, once it has read something it can't open.
+    ///
+    /// shortcut: that needs the slot to hold the GroupInfo of the branch that won; if the member that won is offline and
+    /// none of the members picked reads the stale commit, the device stays deaf until the next commit puts one there.
     async fn resync(&mut self, connection: &mut Connection, group: &[u8]) -> Result<(), Error> {
         let row = self.group_row(group)?;
         self.external_join(connection, &row).await.map(drop)
@@ -1211,6 +1256,8 @@ impl Device {
                 .filter(|(k, _)| *k == Kind::GroupInfo)
         });
         let (_, info) = opened.ok_or(Error::KeyOutdated)?;
+        // After the sequence number the epoch began at, which this device doesn't need.
+        let info = info.get(8..).ok_or(Error::Refused("not a GroupInfo"))?;
         let MlsMessageBodyIn::GroupInfo(info) =
             MlsMessageIn::tls_deserialize_exact(info).map_err(Error::mls)?.extract()
         else {
@@ -1302,14 +1349,21 @@ impl Device {
         let tx = self.db.unchecked_transaction()?;
         let applied = match self.apply_inner(&self.provider(), group, item) {
             Ok(applied) => applied,
-            Err(Failure::Skip) => {
+            Err(failure @ (Failure::Skip | Failure::StaleExternal)) => {
                 drop(tx);
                 self.db.execute("UPDATE groups SET cursor = ? WHERE group_id = ?", params![item.seq as i64, group])?;
+                if matches!(failure, Failure::StaleExternal) {
+                    let members = self.load(&self.provider(), group)?.members().count();
+                    self.look_at_slot_later(group, members)?;
+                }
                 return Ok(Applied::Skipped);
             }
             Err(Failure::Fatal(e)) => return Err(e),
         };
         self.db.execute("UPDATE groups SET cursor = ? WHERE group_id = ?", params![item.seq as i64, group])?;
+        if matches!(applied, Applied::Commit | Applied::OwnCommit) {
+            self.db.execute("UPDATE groups SET epoch_seq = ? WHERE group_id = ?", params![item.seq as i64, group])?;
+        }
         if let Applied::Message(message) = &applied {
             // Whichever operation reads the self group first, `answer_other_devices` finds what it said.
             self.db.execute(
@@ -1358,10 +1412,8 @@ impl Device {
         let opened = secrets.iter().find_map(|secret| {
             envelope::open(&self.crypto, secret, &row.queue.queue_id, item.envelope.as_slice()).ok()
         });
-        let (message, ephemeral) = match opened {
-            Some((kind @ (Kind::Message | Kind::ExternalCommit | Kind::Ephemeral), message)) => {
-                (message, kind == Kind::Ephemeral)
-            }
+        let (message, kind) = match opened {
+            Some((kind @ (Kind::Message | Kind::ExternalCommit | Kind::Ephemeral), message)) => (message, kind),
             Some(_) => return Err(Failure::Skip),
             // Nobody in the group sealed it: a device outside knocked (spec/04 §4.8). It is kept for the user to
             // answer, or ignored, and either way the cursor moves on.
@@ -1373,6 +1425,7 @@ impl Device {
                 return Ok(Applied::Skipped);
             }
         };
+        let ephemeral = kind == Kind::Ephemeral;
         let mut mls = self.load(provider, group)?;
         // Not an MLS message but a device saying it leaves: it starts with MLS's reserved version (spec/03 §3.1).
         if !ephemeral && message.starts_with(&[0, 0]) {
@@ -1398,9 +1451,15 @@ impl Device {
                     "a KeyPackage is outside its lifetime: check this device's clock",
                 )))
             }
+            Err(_) if kind == Kind::ExternalCommit => return Err(Failure::StaleExternal),
             Err(_) => return Err(Failure::Skip),
         };
         let sender = device_credential(processed.credential()).ok_or(Failure::Skip)?;
+        // What another device sent opened with this epoch's secrets, so it is in the epoch this device is in: if this
+        // device's external commit began it, the commit won (spec/04 §4.6).
+        if sender.device_id != self.device_id() {
+            self.db.execute("UPDATE groups SET unconfirmed = 0 WHERE group_id = ?", [group])?;
+        }
         let aad = processed.aad().to_vec();
         let external = matches!(processed.sender(), Sender::NewMemberCommit);
         match processed.into_content() {
@@ -1463,18 +1522,25 @@ impl Device {
                 // shortcut: if the device that joined dies and none of the members picked reads the commit, the
                 // slot stays old until the next commit (about one time in 150 with five). Upgrade by taking the
                 // members in turn.
-                if external && rand::random::<u32>() % (mls.members().count() as u32) < GROUP_INFO_BACKUPS {
-                    let due = now() + self.group_info_wait + rand::random::<u64>() % (self.group_info_wait + 1);
-                    self.db.execute(
-                        "UPDATE groups SET group_info_check_at = ? WHERE group_id = ?",
-                        params![due as i64, group],
-                    )?;
+                if external {
+                    self.look_at_slot_later(group, mls.members().count())?;
                 }
                 self.merged(&mls, &row.queue, rotation)?;
                 Ok(Applied::Commit)
             }
             _ => Err(Failure::Skip),
         }
+    }
+
+    /// Picks this device, by chance, to look at the slot a few seconds from now (spec/04 §4.6): about
+    /// [`GROUP_INFO_BACKUPS`] of the group's `members` do, all of a group that small.
+    fn look_at_slot_later(&self, group: &[u8], members: usize) -> Result<(), Error> {
+        if rand::random::<u32>() % (members as u32) < GROUP_INFO_BACKUPS {
+            let due = now() + self.group_info_wait + rand::random::<u64>() % (self.group_info_wait + 1);
+            self.db
+                .execute("UPDATE groups SET group_info_check_at = ? WHERE group_id = ?", params![due as i64, group])?;
+        }
+        Ok(())
     }
 
     /// All four checks of spec/01 §1.3, before using something (not for commit validity).
@@ -1843,6 +1909,9 @@ struct Staged {
 enum Failure {
     /// It can't be applied: skip it and move on.
     Skip,
+    /// An external commit that can't be applied, most likely one that lost: skip it, and look at the slot, where its
+    /// device may have put a GroupInfo of a branch that didn't win (spec/04 §4.6).
+    StaleExternal,
     Fatal(Error),
 }
 

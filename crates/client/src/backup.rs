@@ -874,6 +874,8 @@ impl Device {
                     pending_external: None,
                     group_info_stale: true,
                     active: true,
+                    epoch_seq: None,
+                    unconfirmed: false,
                 };
                 match device.external_join(connection, &row).await {
                     Ok(group) => {

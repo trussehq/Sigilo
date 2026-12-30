@@ -157,6 +157,11 @@ CREATE TABLE IF NOT EXISTS groups (
     -- when this device looks at the slot after somebody else's external commit, and puts a GroupInfo there only if it
     -- is still old (spec/04 §4.6); NULL: it doesn't
     group_info_check_at INTEGER,
+    -- the queue's sequence number of the commit that began this device's epoch; NULL: not known (spec/04 §4.6)
+    epoch_seq INTEGER,
+    -- 1 after an external commit of ours, until something another device sent opens in our epoch: until then this
+    -- device doesn't know it won (spec/04 §4.6)
+    unconfirmed INTEGER NOT NULL DEFAULT 0,
     -- an external commit of ours that already moved this device on, not yet published (spec/04 §4.6)
     pending_external BLOB,
     -- a commit of ours, staged and not yet seen back in the queue
@@ -197,6 +202,8 @@ pub fn open(path: &Path, key: &[u8; 32]) -> Result<Connection, Error> {
     add_column(&db, "join_knocks", "sent_at", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&db, "join_knocks", "attempts", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&db, "groups", "group_info_check_at", "INTEGER")?;
+    add_column(&db, "groups", "epoch_seq", "INTEGER")?;
+    add_column(&db, "groups", "unconfirmed", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(db)
 }
 

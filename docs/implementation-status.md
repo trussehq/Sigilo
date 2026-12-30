@@ -65,7 +65,7 @@ What the code does today against the specification, and what it leaves for later
 - Nothing proves the issuer gives everyone the same key if the issuer and the directory both lie. It needs a party neither controls, such as a transparency log (07 §7.4).
 
 **Groups (04)**
-- A device that sent an external commit doesn't check that it won (04 §4.10, item 6). *shortcut*
+- A device that sent an external commit finds out it lost from the GroupInfo slot, not by reading the commit that beat it (04 §4.6, §4.10 item 6): the slot has to hold a GroupInfo of the winning branch. If the member that won is offline and none of the members picked to look reads the stale commit, the device stays deaf until the next commit puts one there; and what it sends before it has read anything is lost if it lost. *shortcut*
 - Of a group's policy, the SDK changes `admins`, `add_members`, `remove_members` and `change_settings`; not `max_leaves` or `disappearing_seconds`, and it doesn't move a group to a new queue or change a profile (04 §4.5, §4.7).
 - A leave that no member reads within the queue's retention stays as a leaf until someone removes it, and nothing removes unused devices yet (04 §4.9, §4.5).
 - A queue keeps at most its 100 newest old keys (05 §5.6). *shortcut*

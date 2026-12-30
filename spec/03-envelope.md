@@ -57,7 +57,7 @@ ciphertext = AEAD.Seal(key, nonce, aad, PaddedContent)
 ```
 
 - `key` and `nonce` come from the kind's outer secret and the envelope's `salt` (02, section 2.4).
-- `content` is the TLS encoding of the `MLSMessage`, or of the `JoinRequest` for `join_request`. For `group_info`, it's an `MLSMessage` with a `GroupInfo` that MUST include the `ratchet_tree` extension.
+- `content` is the TLS encoding of the `MLSMessage`, or of the `JoinRequest` for `join_request`. For `group_info`, it's the 8-byte, big-endian sequence number of the queue item that began the epoch (04, section 4.6; 0 if the sender doesn't know it) followed by an `MLSMessage` with a `GroupInfo` that MUST include the `ratchet_tree` extension.
 - The zero padding makes `34 + |PaddedContent| + AEAD tag length` equal to the chosen bucket.
 - `queue_id` in the `aad` binds the envelope to its queue, so the delivery service can't move it to another queue unnoticed.
 

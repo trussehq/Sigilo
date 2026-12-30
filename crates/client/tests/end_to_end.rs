@@ -537,3 +537,103 @@ async fn a_reply_names_the_message_by_the_id_both_sides_compute() {
     assert_eq!(history[0].sender, pa.user_id);
     assert_eq!(content::read(&history[0].content, history[0].sender, &group).unwrap().0, sent);
 }
+
+/// Whether the device doesn't know yet that its external commit won (read from its database).
+fn unconfirmed(phone: &Phone) -> bool {
+    let db = rusqlite::Connection::open(&phone.path).unwrap();
+    db.pragma_update(None, "key", format!("x'{}'", phone.key.map(|b| format!("{b:02x}")).concat())).unwrap();
+    db.query_row("SELECT unconfirmed FROM groups", [], |r| r.get::<_, bool>(0)).unwrap()
+}
+
+/// How many external commits the queue holds.
+async fn external_commits(pool: &PgPool, queue: &[u8]) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM queue_items WHERE queue_id = $1 AND get_byte(envelope, 1) = 3")
+        .bind(queue)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_whose_external_commit_lost_the_race_finds_out_and_comes_back() {
+    let (url, pool) = server().await;
+    let (mut ac, mut bc, mut cc) = (
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+        Connection::connect(&url).await.unwrap(),
+    );
+    let ((_pa, mut alice), (_pb, mut bob), (_pc, mut carol)) = (Phone::new(1), Phone::new(2), Phone::new(3));
+    alice.set_group_info_wait(0);
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    let queue = alice.queue_id(&group).unwrap().to_vec();
+
+    // Bob is away for longer than the queue keeps.
+    alice.send(&mut ac, &group, b"mientras dormias").await.unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    sqlx::query("UPDATE queue_items SET expires_at = 0 WHERE queue_id = $1").bind(&queue).execute(&pool).await.unwrap();
+    // Alice commits, and the slot has the GroupInfo of her epoch. Then it has again what Bob finds when he comes
+    // back at the wrong moment: the epoch before, with her commit already in the queue.
+    let before = slot(&pool, &queue).await.unwrap();
+    join((&mut alice, &mut ac), &group, (&mut carol, &mut cc)).await;
+    let hers = slot(&pool, &queue).await.unwrap();
+    assert_ne!(hers, before);
+    sqlx::query("UPDATE group_infos SET envelope = $1 WHERE queue_id = $2")
+        .bind(&before)
+        .bind(&queue)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Bob's external commit comes after Alice's, for the same epoch: it loses, and he puts his GroupInfo in the slot.
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    let bobs_slot = slot(&pool, &queue).await.unwrap();
+    assert_ne!(bobs_slot, before);
+    assert_eq!(external_commits(&pool, &queue).await, 1);
+
+    // Alice reads it, sees that it is stale and that the slot holds a GroupInfo of her epoch that began later than hers:
+    // she puts hers back.
+    alice.receive(&mut ac, &group).await.unwrap();
+    assert_ne!(slot(&pool, &queue).await.unwrap(), bobs_slot);
+    alice.send(&mut ac, &group, b"ya estoy en la nueva").await.unwrap();
+
+    // What Alice says doesn't open for Bob, and the slot shows him why: he comes back with a second external commit.
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    assert_eq!(external_commits(&pool, &queue).await, 2);
+    alice.receive(&mut ac, &group).await.unwrap();
+    alice.send(&mut ac, &group, b"bienvenido de nuevo").await.unwrap();
+    let heard = bob.receive(&mut bc, &bobs).await.unwrap();
+    assert!(heard.iter().any(|r| r.content == b"bienvenido de nuevo"), "{heard:?}");
+    bob.send(&mut bc, &bobs, b"te escucho").await.unwrap();
+    let heard = alice.receive(&mut ac, &group).await.unwrap();
+    assert!(heard.iter().any(|r| r.content == b"te escucho"), "{heard:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_device_whose_external_commit_won_goes_on_without_coming_back_again() {
+    let (url, pool) = server().await;
+    let (mut ac, mut bc) = (Connection::connect(&url).await.unwrap(), Connection::connect(&url).await.unwrap());
+    let ((_pa, mut alice), (pb, mut bob)) = (Phone::new(1), Phone::new(2));
+    alice.set_group_info_wait(0);
+    let group = alice.create_group(&mut ac).await.unwrap();
+    let bobs = join((&mut alice, &mut ac), &group, (&mut bob, &mut bc)).await;
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    let queue = alice.queue_id(&group).unwrap().to_vec();
+    alice.send(&mut ac, &group, b"mientras dormias").await.unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    sqlx::query("UPDATE queue_items SET expires_at = 0 WHERE queue_id = $1").bind(&queue).execute(&pool).await.unwrap();
+
+    bob.receive(&mut bc, &bobs).await.unwrap();
+    assert!(unconfirmed(&pb), "nobody has said anything in his epoch yet");
+    alice.receive(&mut ac, &group).await.unwrap();
+    // Something that doesn't open for Bob while he hasn't heard anyone, a message of the epoch before, doesn't make him
+    // go back: the slot holds his own epoch's GroupInfo, begun where his commit is.
+    alice.send(&mut ac, &group, b"hola de nuevo").await.unwrap();
+    let heard = bob.receive(&mut bc, &bobs).await.unwrap();
+    assert!(heard.iter().any(|r| r.content == b"hola de nuevo"), "{heard:?}");
+    assert!(!unconfirmed(&pb), "what Alice sent opened in his epoch");
+    assert_eq!(external_commits(&pool, &queue).await, 1);
+}
