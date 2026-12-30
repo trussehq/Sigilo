@@ -90,6 +90,24 @@ impl Running {
         async move { self.wait_for(&[kind], caller).await.remove(0) }
     }
 
+    /// Everything that comes up to the next event of this type, that one last.
+    async fn until(&mut self, kind: &str) -> Vec<Value> {
+        let mut seen = Vec::new();
+        let wait = async {
+            loop {
+                let event = self.events.recv().await.expect("the session is running");
+                assert_ne!(event["type"], "error", "{event}");
+                let done = event["type"] == kind;
+                seen.push(event);
+                if done {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait).await.unwrap_or_else(|_| panic!("no {kind} event"));
+        seen
+    }
+
     /// The next event of each of these types, in the order given, whichever order they come in; the others are
     /// passed over. For events that two independent paths bring, so that neither is promised to come first.
     #[track_caller]
@@ -1075,8 +1093,11 @@ async fn a_group_the_backup_can_not_bring_back_asks_to_be_let_in_and_a_member_do
     assert_eq!(back.status["restored"], json!({ "groups": 1, "skipped": 1 }));
     let device = back.status["deviceId"].as_str().unwrap().to_string();
 
-    // It asked on its own. Ana is told who asks, and nothing is added until she says so.
-    let asked = s.ana.event("joinRequested").await;
+    // It asked on its own. Ana is told who asks, and nothing is added until she says so. The request doesn't go to
+    // the application as a message on its way.
+    let mut seen = s.ana.until("joinRequested").await;
+    let asked = seen.pop().unwrap();
+    assert!(seen.iter().all(|e| e["type"] != "messages"), "{seen:?}");
     assert_eq!(
         (&asked["group"], &asked["userId"], &asked["deviceId"]),
         (&json!(group), &json!(s.bruno_id), &json!(device))

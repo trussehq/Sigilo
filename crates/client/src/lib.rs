@@ -158,6 +158,10 @@ pub enum Event {
     /// The sender asked to leave the group (spec/04 §4.9). There is no content. Their device is taken out by the
     /// next member who sends a message or adds someone; the app doesn't have to do anything.
     Left,
+    /// A device outside the group asked to be added and this device's user may answer (spec/04 §4.8). `sender` and
+    /// `device_id` are the ones that ask; there is no content. The request is kept for [`Device::join_requests`], and
+    /// the same device can ask again, so the app tells the user once for each device.
+    JoinRequest,
 }
 
 /// What a group lets its members do (spec/04 §4.3). [`Device::rules`] reads it and [`Device::set_rules`] changes it.
@@ -1364,7 +1368,7 @@ impl Device {
         if matches!(applied, Applied::Commit | Applied::OwnCommit) {
             self.db.execute("UPDATE groups SET epoch_seq = ? WHERE group_id = ?", params![item.seq as i64, group])?;
         }
-        if let Applied::Message(message) = &applied {
+        if let Applied::Message(message @ Received { event: Event::Message, .. }) = &applied {
             // Whichever operation reads the self group first, `answer_other_devices` finds what it said.
             self.db.execute(
                 "INSERT INTO self_inbox (device_id, content) SELECT ?, ? WHERE ? IN (SELECT group_id FROM self_group)",
@@ -1421,8 +1425,15 @@ impl Device {
                 let knock =
                     envelope::open(&self.crypto, &row.queue.knock_key, &row.queue.queue_id, item.envelope.as_slice());
                 let Ok((Kind::JoinRequest, request)) = knock else { return Err(Failure::Skip) };
-                self.stash_join_request(group, &self.load(provider, group)?, &request)?;
-                return Ok(Applied::Skipped);
+                let asking = self.stash_join_request(group, &self.load(provider, group)?, &request)?;
+                return Ok(asking.map_or(Applied::Skipped, |device| {
+                    Applied::Message(Received {
+                        sender: device.user_id,
+                        device_id: device.device_id,
+                        content: Vec::new(),
+                        event: Event::JoinRequest,
+                    })
+                }));
             }
         };
         let ephemeral = kind == Kind::Ephemeral;

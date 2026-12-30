@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use sigilo_client::{
-    new_recovery_key, recovery_access, BoxReadAccess, BoxRestored, Connection, Device, Error, Revocation,
+    new_recovery_key, recovery_access, BoxReadAccess, BoxRestored, Connection, Device, Error, Event, Revocation,
 };
 
 struct Restored {
@@ -83,9 +83,13 @@ async fn a_device_the_box_can_not_bring_back_asks_and_a_member_adds_it_when_the_
     assert!(new.restored.device.pending_join_requests().unwrap().is_empty());
 
     // Only a member that may add users keeps it, and shows it: Bruno's other device may not, under this policy.
-    s.bruno.receive(&s.group).await.unwrap();
+    assert!(s.bruno.receive(&s.group).await.unwrap().is_empty());
     assert!(s.bruno.device.join_requests().unwrap().is_empty());
-    s.ana.receive(&s.group).await.unwrap();
+    // Ana's `receive` tells her: nothing in it but who asks.
+    let told = s.ana.receive(&s.group).await.unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!((told[0].sender, told[0].device_id, told[0].event), (s.bruno.user_id, id, Event::JoinRequest));
+    assert!(told[0].content.is_empty());
     let requests = s.ana.device.join_requests().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!((requests[0].user_id, requests[0].device_id), (s.bruno.user_id, id));
@@ -283,7 +287,23 @@ async fn requests_that_fail_a_check_are_ignored() {
     let mut c = Connection::connect(&s.services.delivery).await.unwrap();
     mallory.request_to_join(&mut c, mailbox, queue.queue_id, &[7; 32], &[]).await.unwrap();
 
-    s.ana.receive(&s.group).await.unwrap();
+    // A valid device of Bruno's that asks to take out a device of Ana's.
+    let mut bruno_again = restore(&s.services, &s.bruno_box).await;
+    let foreign = Revocation::sign(
+        &ed25519_dalek::SigningKey::from_bytes(&rand::random()),
+        s.ana.user_id,
+        s.ana.device.device_id(),
+        1_700_000_000,
+    );
+    bruno_again
+        .restored
+        .device
+        .request_to_join(&mut bruno_again.connection, bruno_again.mailbox, queue.queue_id, &queue.knock_key, &[foreign])
+        .await
+        .unwrap();
+
+    // Nothing was kept, so nothing is told either.
+    assert!(s.ana.receive(&s.group).await.unwrap().is_empty());
     assert!(s.ana.device.join_requests().unwrap().is_empty(), "{:?}", s.ana.device.join_requests());
     // Ana's own group still works.
     s.ana.send(&s.group, b"sigo").await;

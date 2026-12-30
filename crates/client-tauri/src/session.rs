@@ -636,8 +636,21 @@ impl Actor {
             if own.as_ref() == Some(group) {
                 continue;
             }
-            let messages: Vec<Value> = chunk.iter().map(|(_, received)| event(group, received)).collect();
-            self.emit(json!({ "type": "messages", "group": hex(group), "messages": messages }));
+            // A request to join isn't a message: `joinRequested` tells it, now and not at the next upkeep.
+            let asked = chunk.iter().any(|(_, received)| received.event == Event::JoinRequest);
+            let messages: Vec<Value> = chunk
+                .iter()
+                .filter(|(_, received)| received.event != Event::JoinRequest)
+                .map(|(_, received)| event(group, received))
+                .collect();
+            if !messages.is_empty() {
+                self.emit(json!({ "type": "messages", "group": hex(group), "messages": messages }));
+            }
+            if asked {
+                if let Err(e) = self.tell_join_requests() {
+                    self.failed(Some(group), e);
+                }
+            }
         }
         // Whichever way this device found out that it's out: the SDK sometimes reads a group on its way to
         // something else and ends up out of it without saying so.

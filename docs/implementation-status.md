@@ -54,7 +54,7 @@ What the code does today against the specification, and what it leaves for later
 - `Device::answer_other_devices` doesn't lose what it answered when a later request fails: the error is in `Answered::stopped`, the failed message is out of the inbox and the rest wait there for the next call.
 
 **Join requests (04 §4.8)**
-- A request that arrives is kept when `receive` reads it. Nothing tells the app: it asks `join_requests()` after receiving.
+- A request that arrives is kept when `receive` reads it, and `receive` (and `next_event`, `take_received`) returns it as an `Event::JoinRequest` with the asking device's user and device ID and no content; `join_requests()` lists what waits. The same device asks up to six times, and each knock that is kept is told, so the app tells its user once for each device. The Tauri plugin does: `joinRequested` comes when the computer reads the request, not at the next upkeep.
 - Check 3 ("never in the group") is as far as this client knows: the devices it has seen as leaves, and the revocations it has verified.
 
 **Delivery service**

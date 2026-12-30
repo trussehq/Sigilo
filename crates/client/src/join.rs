@@ -235,9 +235,14 @@ impl Device {
     }
 
     /// Keeps a join request that passes the checks and that this device's user may answer under the group's policy:
-    /// everybody else's is ignored (spec/04 §4.8).
-    pub(crate) fn stash_join_request(&self, group: &[u8], mls: &MlsGroup, content: &[u8]) -> Result<(), Error> {
-        let Some((key_package, revocations)) = parse(content) else { return Ok(()) };
+    /// everybody else's is ignored (spec/04 §4.8). Returns the device that asks, if the request was kept.
+    pub(crate) fn stash_join_request(
+        &self,
+        group: &[u8],
+        mls: &MlsGroup,
+        content: &[u8],
+    ) -> Result<Option<mls::DeviceCredential>, Error> {
+        let Some((key_package, revocations)) = parse(content) else { return Ok(None) };
         let members = devices(mls);
         let may_add = mls
             .extensions()
@@ -248,10 +253,10 @@ impl Device {
                     || p.admins.as_slice().as_chunks::<16>().0.contains(&self.user_id)
             });
         let Some(credential) = self.vet_join(group, &members, &key_package).filter(|_| may_add) else {
-            return Ok(());
+            return Ok(None);
         };
         if revocations.iter().any(|r| r.user_id != credential.user_id) {
-            return Ok(());
+            return Ok(None);
         }
         self.db.execute(
             "INSERT OR REPLACE INTO join_requests (group_id, user_id, device_id, key_package, revocations) \
@@ -264,6 +269,6 @@ impl Device {
                 revocations.tls_serialize_detached().map_err(Error::mls)?
             ],
         )?;
-        Ok(())
+        Ok(Some(credential))
     }
 }
