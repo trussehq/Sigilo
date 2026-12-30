@@ -636,9 +636,12 @@ async fn a_trusted_device_says_no_and_only_a_trusted_device_can() {
     assert!(answered.identity_requests.iter().all(|r| r.device_id != tablet_id), "{:?}", answered.identity_requests);
     assert_eq!(answered.identity_declined, vec![for_tablet.clone()]);
 
-    // The tablet is told, the forged no first and the real one after it.
+    // The tablet is told, the forged no first and the real one after it, and keeps it for an application that wasn't
+    // listening.
+    assert!(!tablet.device.identity_declined().unwrap());
     let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
     assert_eq!(answered.identity_declined, vec![for_tablet.clone()]);
+    assert!(tablet.device.identity_declined().unwrap());
     // A yes that comes after the no can't be opened: the tablet forgot the key it was sealed to.
     phone.device.send_identity_key(&mut phone.connection, &for_tablet).await.unwrap();
     let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
@@ -658,6 +661,7 @@ async fn a_trusted_device_says_no_and_only_a_trusted_device_can() {
     let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
     assert!(answered.identity_declined.is_empty());
     tablet.device.request_identity_key(&mut tablet.connection).await.unwrap();
+    assert!(!tablet.device.identity_declined().unwrap(), "asking again takes the no away");
     terminal.device.send(&mut terminal.connection, &own, &no.content).await.unwrap();
     let answered = tablet.device.answer_other_devices(&tablet.directory, &mut tablet.connection).await.unwrap();
     assert!(answered.identity_declined.is_empty());

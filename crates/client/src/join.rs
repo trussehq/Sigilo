@@ -82,7 +82,9 @@ impl Device {
     }
 
     /// The groups nobody let this device into: it knocked as many times as it will and the last knock has had its
-    /// time. Each is dropped from the list, and the user has to be added by hand. Returns their queue IDs.
+    /// time, and the user has to be added by hand. Returns their queue IDs. A group stays on the list until this
+    /// device is in it, so that an application that wasn't listening the first time is told on the next one; the
+    /// application tells its user once for each.
     pub fn abandoned_join_requests(&self) -> Result<Vec<[u8; 16]>, Error> {
         self.db.execute("DELETE FROM join_knocks WHERE queue_id IN (SELECT queue_id FROM groups)", [])?;
         let mut statement =
@@ -90,9 +92,6 @@ impl Device {
         let queues: Vec<Vec<u8>> = statement
             .query_map(params![KNOCK_TRIES, self.knock_every as i64, now() as i64], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        for queue in &queues {
-            self.db.execute("DELETE FROM join_knocks WHERE queue_id = ?", [queue])?;
-        }
         queues.into_iter().map(array).collect()
     }
 

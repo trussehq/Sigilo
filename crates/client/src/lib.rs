@@ -202,6 +202,8 @@ pub struct Device {
     knock_every: u64,
     /// Seconds before a member looks at the GroupInfo slot after somebody else's external commit.
     group_info_wait: u64,
+    /// How many members, about, look at it (a group of at most this many: all of them).
+    group_info_backups: u32,
     /// What was read and not taken yet, for an application that asked with [`Device::keep_received`].
     unread: Option<RefCell<Vec<(GroupId, Received)>>>,
 }
@@ -477,6 +479,7 @@ impl Device {
             token_min_age: TOKEN_MIN_AGE,
             knock_every: join::KNOCK_EVERY,
             group_info_wait: GROUP_INFO_WAIT,
+            group_info_backups: GROUP_INFO_BACKUPS,
             unread: None,
         })
     }
@@ -507,6 +510,7 @@ impl Device {
             token_min_age: TOKEN_MIN_AGE,
             knock_every: join::KNOCK_EVERY,
             group_info_wait: GROUP_INFO_WAIT,
+            group_info_backups: GROUP_INFO_BACKUPS,
             unread: None,
         })
     }
@@ -1544,9 +1548,9 @@ impl Device {
     }
 
     /// Picks this device, by chance, to look at the slot a few seconds from now (spec/04 §4.6): about
-    /// [`GROUP_INFO_BACKUPS`] of the group's `members` do, all of a group that small.
+    /// `group_info_backups` of the group's `members` do, all of a group that small.
     fn look_at_slot_later(&self, group: &[u8], members: usize) -> Result<(), Error> {
-        if rand::random::<u32>() % (members as u32) < GROUP_INFO_BACKUPS {
+        if rand::random::<u32>() % (members as u32) < self.group_info_backups {
             let due = now() + self.group_info_wait + rand::random::<u64>() % (self.group_info_wait + 1);
             self.db
                 .execute("UPDATE groups SET group_info_check_at = ? WHERE group_id = ?", params![due as i64, group])?;
@@ -2694,6 +2698,7 @@ impl Device {
         let own = self.self_group()?.ok_or(Error::Refused("this device has no self group"))?;
         // The others read it in the epoch the group is in now.
         self.sync(connection, &own).await?;
+        self.db.execute("DELETE FROM settings WHERE name = 'identity_declined'", [])?;
         let pair = self
             .crypto
             .derive_hpke_keypair(CIPHERSUITE.hpke_config(), &rand::random::<[u8; 32]>())
@@ -2706,6 +2711,17 @@ impl Device {
         )?;
         let request = IdentityRequest { device_id: self.device_id(), public_key: VLBytes::new(pair.public) };
         self.send(connection, &own, &SelfMessage::encode(SELF_IDENTITY_REQUEST, &request)).await.map(drop)
+    }
+
+    /// Whether a trusted device of the user said no to this device's last request for the identity key, and this
+    /// device hasn't asked since and doesn't hold the key. [`Answered::identity_declined`] tells it once; this stays
+    /// true until the device asks again, so that an application that wasn't listening when the no came finds out.
+    pub fn identity_declined(&self) -> Result<bool, Error> {
+        let flag: Option<i64> = self
+            .db
+            .query_row("SELECT value FROM settings WHERE name = 'identity_declined'", [], |r| r.get(0))
+            .optional()?;
+        Ok(flag.is_some() && self.identity_key()?.is_none())
     }
 
     /// The user said no to the device that made `request`: tells it, and the user's other trusted devices, through
@@ -2748,6 +2764,8 @@ impl Device {
                 return Ok(None);
             }
             self.db.execute("DELETE FROM identity_requests", [])?;
+            // Kept until it asks again, for an application that wasn't listening when the no came.
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES ('identity_declined', 1)", [])?;
         }
         Ok(Some(IdentityRequest { device_id: declined.device_id, public_key: declined.public_key.clone() }))
     }
@@ -2872,6 +2890,13 @@ impl Device {
     /// puts one there if it is still old. The default is ten seconds, and up to as many more.
     pub fn set_group_info_wait(&mut self, seconds: u64) {
         self.group_info_wait = seconds;
+    }
+
+    /// How many members, about, look at the GroupInfo slot after somebody else's external commit: each decides by
+    /// chance, `count` out of the group's members, and all of them in a group of `count` or fewer. The default is five;
+    /// 0 is a device that never looks.
+    pub fn set_group_info_backups(&mut self, count: u32) {
+        self.group_info_backups = count;
     }
 
     /// How many tokens are in the wallet, old enough or not.

@@ -38,6 +38,7 @@ What the code does today against the specification, and what it leaves for later
 - What one message says about another (10 §10.4): applying edits, deletions and reactions is the app's.
 - A way into a mobile app: the Kotlin and Swift bindings (architecture §24).
 - In the Tauri plugin: attachments, reading the history while the directory is unreachable, sending ephemeral signals and changing a group's rules. The SDK does most of these; the plugin has no command for them.
+- A window that was gone when the plugin told something once doesn't hear it again. `identityDeclined` (until the computer asks again or holds the key) and `joinUnanswered` (until it is in the group) are told again by each session, so a window that reloads and calls `connect` gets them; `identityKeyReceived` and `backupReopened` are told only when they happen. *shortcut*
 - Running it in production: published images, more than one node, monitoring. The example in `deploy/` is one machine.
 - Simulation, fuzzing and canary tests, key transparency, reproducible builds, formal models and the hardened mode (architecture §13 and §21).
 

@@ -953,6 +953,90 @@ async fn a_computer_the_user_said_no_to_stops_asking_and_is_not_shown_again_unti
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_no_that_came_while_nobody_was_listening_is_told_when_the_application_connects_again() {
+    let limits = sigilo_server::Limits {
+        queue_reads_per_minute: 1_000_000,
+        mailbox_reads_per_minute: 1_000_000,
+        ..sigilo_server::Limits::default()
+    };
+    let services = services_with(limits, None).await;
+    let ana_is = subject("ana");
+    let poll = Duration::from_millis(50);
+    let office = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let home = App::with_poll(config(&services.delivery, &services.directory), &services.host, &ana_is, poll);
+    let mut ana = office.start().await;
+    let request = home.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let mut second = home.start().await;
+    let device = second.status["deviceId"].as_str().unwrap().to_string();
+    second.ask(Request::RequestIdentityKey).await;
+    assert_eq!(ana.event("identityRequested").await["deviceId"], *device);
+
+    // The window of the second computer is gone: what its session says goes nowhere. Ana says no, and the session reads
+    // it all the same.
+    second.events = mpsc::unbounded_channel().1;
+    ana.ask(Request::DeclineIdentityKey { device_id: device.clone() }).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    second.session.take().unwrap().stop().await;
+
+    // The window is back and connects again: the no is told, once in that session.
+    let mut back = home.start().await;
+    back.event("identityDeclined").await;
+    back.silence("identityDeclined", Duration::from_secs(1)).await;
+
+    // Asking anew takes it away: the connection after that has nothing to hear.
+    back.ask(Request::RequestIdentityKey).await;
+    back.session.take().unwrap().stop().await;
+    let mut next = home.start().await;
+    next.silence("identityDeclined", Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn what_a_computer_answered_before_a_request_that_failed_is_told_to_the_application() {
+    let services = services().await;
+    let cable = Cable::to(&services.delivery).await;
+    let ana_is = subject("ana");
+    let office = App::new(config(&cable.url, &services.directory), &services.host, &ana_is);
+    let mut ana = office.start().await;
+    let old = ana.ask(Request::CreateRecoveryKey).await.as_str().unwrap().to_string();
+    // A second personal computer, which stays on the old backup, and a third that was only approved.
+    let home = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let mut second = home.start_with(old).await;
+    let terminal = App::new(config(&services.delivery, &services.directory), &services.host, &ana_is);
+    let request = terminal.start().await.status["request"].as_str().unwrap().to_string();
+    ana.ask(Request::ApproveDevice { request }).await;
+    let approved = terminal.start().await;
+    let asked = approved.status["deviceId"].as_str().unwrap().to_string();
+    // Long enough for Ana's computer to put the approved one in the group of her computers, which it does on its own.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    ana.ask(Request::ChangeRecoveryKey).await;
+
+    // Ana's computer loses the service for a while. In the meantime the approved one asks for the identity key, and the
+    // second finds its backup closed and asks for the new access: two requests in the group, in that order.
+    cable.allow(0);
+    cable.cut();
+    ana.event("offline").await;
+    approved.ask(Request::RequestIdentityKey).await;
+    second.ask(Request::CreateGroup).await;
+    second.event("backupClosed").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // It is back, and the service goes again at the first thing it publishes, which is the answer to the second.
+    while ana.events.try_recv().is_ok() {}
+    cable.cut_before(sigilo_proto::frames::RequestType::Publish, 1);
+    cable.open();
+    let seen = ana.until("offline").await;
+    // What it answered before the one that failed is told before the connection is seen to be gone.
+    let told = seen.iter().position(|e| e["type"] == "identityRequested" && e["deviceId"] == *asked);
+    assert!(told.is_some_and(|at| at + 1 < seen.len()), "{seen:?}");
+
+    // The one that failed isn't tried again, and the second computer asks again: that one is answered.
+    second.event("backupReopened").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_no_from_one_trusted_computer_takes_the_request_off_the_others() {
     let services = services().await;
     let ana_is = subject("ana");
@@ -1190,6 +1274,34 @@ async fn a_request_nobody_answers_is_sent_again_and_then_given_up() {
     // Giving up doesn't close the door: a member who says yes later still lets it in.
     s.ana.ask(Request::AcceptJoinRequest { group: s.group.clone(), device_id: device }).await;
     assert_eq!(back.event("joined").await["group"], *s.group);
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_group_nobody_let_the_computer_into_is_told_again_when_the_application_connects_again() {
+    let mut s = locked_out().await;
+    let mut cfg = config(&s.services.delivery, &s.services.directory);
+    cfg.knock_every = Some(Duration::from_secs(1));
+    let new = App::new(cfg, &s.services.host, &s.bruno_is);
+    let mut back = new.start_with(s.key.clone()).await;
+    let device = back.status["deviceId"].as_str().unwrap().to_string();
+    s.ana.event("joinRequested").await;
+
+    // Told once in a session, whatever the number of upkeeps after it.
+    let given_up = back.event("joinUnanswered").await;
+    back.silence("joinUnanswered", Duration::from_secs(2)).await;
+
+    // The window reloads and connects again: the application may not have been listening, so it is told again.
+    back.session.take().unwrap().stop().await;
+    let mut again = new.start().await;
+    assert_eq!(again.event("joinUnanswered").await["queue"], given_up["queue"]);
+
+    // Once the computer is in the group, it isn't told any more.
+    s.ana.ask(Request::AcceptJoinRequest { group: s.group.clone(), device_id: device }).await;
+    assert_eq!(again.event("joined").await["group"], *s.group);
+    again.session.take().unwrap().stop().await;
+    let mut last = new.start().await;
+    last.silence("joinUnanswered", Duration::from_secs(2)).await;
 }
 
 #[tokio::test]

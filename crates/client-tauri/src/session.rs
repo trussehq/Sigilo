@@ -446,6 +446,8 @@ async fn sign_in(
         identity_requests: Vec::new(),
         nos: Nos::default(),
         join_told: Default::default(),
+        unanswered_told: Default::default(),
+        declined_told: false,
     }))
 }
 
@@ -549,6 +551,12 @@ struct Actor {
     nos: Nos,
     /// Join requests the application was told about.
     join_told: std::collections::HashSet<(Vec<u8>, [u8; 16])>,
+    /// The groups nobody let this computer into that the application was told about, in this session: a session that
+    /// starts again tells them again, because the application may not have been listening.
+    unanswered_told: std::collections::HashSet<[u8; 16]>,
+    /// Whether the application was told, in this session, that the user said no to this computer's request for the
+    /// identity key. A session that starts again tells it again until the computer asks anew.
+    declined_told: bool,
 }
 
 fn due(last: Option<Instant>, every: Duration) -> bool {
@@ -843,7 +851,9 @@ impl Actor {
         }
         // Asked as many times as it will: the user has to be added by hand, and the application says so.
         for queue in self.device.abandoned_join_requests()? {
-            self.emit(json!({ "type": "joinUnanswered", "queue": hex(&queue) }));
+            if self.unanswered_told.insert(queue) {
+                self.emit(json!({ "type": "joinUnanswered", "queue": hex(&queue) }));
+            }
         }
         Ok(())
     }
@@ -886,8 +896,15 @@ impl Actor {
                 .retain(|r| !(r.device_id == declined.device_id && r.public_key == declined.public_key));
             if declined.device_id == self.device.device_id() {
                 self.asking_identity = false;
+                self.declined_told = true;
                 (self.events)(json!({ "type": "identityDeclined" }));
             }
+        }
+        // A no that came while nobody was listening, in a session before this one: the SDK kept it.
+        if !self.declined_told && self.device.identity_declined()? {
+            self.declined_told = true;
+            self.asking_identity = false;
+            (self.events)(json!({ "type": "identityDeclined" }));
         }
         for request in answered.identity_requests {
             // A request sent before its computer read the no.
@@ -1160,6 +1177,7 @@ impl Actor {
                     return Err(Failure::new("refused", "this device holds the identity key already"));
                 }
                 self.asking_identity = true;
+                self.declined_told = false;
                 self.identity_asked = None;
                 self.identity_asks = 0;
                 self.ask_identity_key().await;

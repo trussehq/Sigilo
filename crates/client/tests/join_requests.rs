@@ -399,7 +399,8 @@ async fn a_knock_is_not_sent_again_before_its_time_and_not_after_the_last_try() 
     // The first knock and five more.
     assert_eq!(knocks, 6);
     assert_eq!(new.restored.device.abandoned_join_requests().unwrap(), vec![queue.queue_id]);
-    assert!(new.restored.device.abandoned_join_requests().unwrap().is_empty());
+    // It stays on the list, for an application that wasn't listening, until the device is in the group.
+    assert_eq!(new.restored.device.abandoned_join_requests().unwrap(), vec![queue.queue_id]);
 }
 
 #[tokio::test]

@@ -493,6 +493,22 @@ async fn a_member_that_reads_an_external_commit_fills_the_slot_when_the_device_t
 
 #[tokio::test]
 #[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
+async fn a_member_that_was_not_picked_leaves_an_old_slot_alone() {
+    // In a group of more than five members each one decides by chance; with none picked, this one doesn't look.
+    let (pool, queue, (_phone, mut alice), mut ac, group, before) = bob_came_back(0).await;
+    alice.set_group_info_backups(0);
+    sqlx::query("UPDATE group_infos SET envelope = $2 WHERE queue_id = $1")
+        .bind(&queue)
+        .bind(&before)
+        .execute(&pool)
+        .await
+        .unwrap();
+    alice.receive(&mut ac, &group).await.unwrap();
+    assert_eq!(slot(&pool, &queue).await.unwrap(), before, "Alice wasn't picked and the slot is still the old one");
+}
+
+#[tokio::test]
+#[ignore = "needs Postgres: set SIGILO_TEST_DATABASE_URL"]
 async fn a_member_that_reads_an_external_commit_waits_before_it_looks_at_the_slot() {
     let (pool, queue, (_phone, mut alice), mut ac, group, before) = bob_came_back(3600).await;
     sqlx::query("UPDATE group_infos SET envelope = $2 WHERE queue_id = $1")
